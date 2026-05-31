@@ -7,7 +7,7 @@ let package = Package(
     platforms: [
         .iOS(.v16),
         .tvOS(.v16),
-        .macOS(.v14),
+        .macOS(.v13),
     ],
     products: [
         .library(
@@ -25,13 +25,13 @@ let package = Package(
         // No network stack — we use custom AVIO + URLSession for HTTP streams.
         // Resolved over Git rather than a local path so consumers (and
         // Xcode Cloud) can build without a sibling FFmpegBuild checkout.
-        .package(url: "https://github.com/superuser404notfound/FFmpegBuild", branch: "main"),
+        .package(name: "MPVKit", path: "../../../Packages/MPVKit"),
     ],
     targets: [
         .target(
             name: "AetherEngine",
             dependencies: [
-                .product(name: "FFmpegBuild", package: "FFmpegBuild"),
+                .product(name: "MPVKit", package: "MPVKit"),
             ],
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
