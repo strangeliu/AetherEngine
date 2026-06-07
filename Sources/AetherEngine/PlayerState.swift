@@ -33,6 +33,10 @@ public enum PlaybackBackend: String, Sendable, Equatable {
     /// platform — primarily AV1 on tvOS where Apple ships no SW decoder
     /// and no Apple TV chip has HW AV1.
     case software
+    /// FFmpeg audio decode → AVSampleBufferAudioRenderer. The audio-only
+    /// path: no video pipeline, no display layer, no loopback. Used for
+    /// music and other audio-only sources.
+    case audio
 }
 
 /// Static snapshot of what the current display can present.
@@ -172,6 +176,18 @@ public struct LoadOptions: Sendable, Equatable {
     /// Default `false`.
     public var isLive: Bool
 
+    /// Route the source through the lean audio-only path: FFmpeg decodes
+    /// directly into `AVSampleBufferAudioRenderer`, skipping the video
+    /// probe, the display-criteria handshake, and the entire HLS /
+    /// segment-producer / muxer / loopback stack. Set this for music
+    /// playback. The engine also falls into the audio path automatically
+    /// when the probe finds no video stream, so a host that doesn't set
+    /// the flag still gets audio playback for audio-only sources; the
+    /// flag lets the host skip the (cheap) video probe entirely and
+    /// guarantees the audio path even for malformed containers that
+    /// advertise a phantom video stream. Default `false`.
+    public var audioOnly: Bool
+
     public init(
         omitCriteriaColorExtensions: Bool = false,
         suppressDisplayCriteria: Bool = false,
@@ -180,7 +196,8 @@ public struct LoadOptions: Sendable, Equatable {
         matchContentEnabled: Bool = true,
         panelIsInHDRMode: Bool = false,
         audioBridgeMode: AudioBridgeMode = .surroundCompat,
-        isLive: Bool = false
+        isLive: Bool = false,
+        audioOnly: Bool = false
     ) {
         self.omitCriteriaColorExtensions = omitCriteriaColorExtensions
         self.suppressDisplayCriteria = suppressDisplayCriteria
@@ -190,6 +207,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.panelIsInHDRMode = panelIsInHDRMode
         self.audioBridgeMode = audioBridgeMode
         self.isLive = isLive
+        self.audioOnly = audioOnly
     }
 }
 
@@ -246,6 +264,8 @@ public struct SourceProbe: Sendable {
     /// Subtitle tracks in source order, both embedded text and
     /// bitmap (PGS / DVB) variants.
     public let subtitleTracks: [TrackInfo]
+    /// Container metadata (tags + embedded cover art), normalized.
+    public let metadata: MediaMetadata
     /// Best-effort live-stream hint: `true` when the source advertises
     /// no duration AND the URL scheme suggests a network feed
     /// (http / https / udp / rtp / rtsp). False positives are possible
@@ -266,6 +286,7 @@ public struct SourceProbe: Sendable {
         isDolbyVision: Bool,
         audioTracks: [TrackInfo],
         subtitleTracks: [TrackInfo],
+        metadata: MediaMetadata = MediaMetadata(title: nil, artist: nil, album: nil, artworkData: nil),
         isLive: Bool = false
     ) {
         self.url = url
@@ -279,6 +300,7 @@ public struct SourceProbe: Sendable {
         self.isDolbyVision = isDolbyVision
         self.audioTracks = audioTracks
         self.subtitleTracks = subtitleTracks
+        self.metadata = metadata
         self.isLive = isLive
     }
 }
@@ -364,6 +386,53 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
         self.channels = channels
         self.isDefault = isDefault
         self.isAtmos = isAtmos
+    }
+}
+
+/// Container-level media metadata (tags + embedded cover art) for the
+/// loaded source. Every field is optional: audio files frequently ship
+/// with partial or no tags, and video files usually have none. Built
+/// via `MediaMetadata.from(...)`, which applies the album-artist fallback
+/// and drops empty strings.
+public struct MediaMetadata: Sendable, Equatable {
+    public let title: String?
+    public let artist: String?
+    public let album: String?
+    /// Embedded cover art bytes exactly as stored in the container
+    /// (typically JPEG or PNG); no format validation is performed.
+    /// nil when the source has no attached picture.
+    public let artworkData: Data?
+
+    public init(title: String?, artist: String?, album: String?, artworkData: Data?) {
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.artworkData = artworkData
+    }
+
+    /// True when at least one human-readable text field is present, so
+    /// hosts can decide between a metadata layout and a filename fallback.
+    public var hasDisplayMetadata: Bool {
+        title != nil || artist != nil || album != nil
+    }
+
+    /// Normalize raw demuxer values: trim whitespace, map empty to nil,
+    /// and fall back to `albumArtist` when `artist` is absent.
+    public static func from(
+        title: String?, artist: String?, album: String?,
+        albumArtist: String?, artworkData: Data?
+    ) -> MediaMetadata {
+        func clean(_ s: String?) -> String? {
+            guard let t = s?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !t.isEmpty else { return nil }
+            return t
+        }
+        return MediaMetadata(
+            title: clean(title),
+            artist: clean(artist) ?? clean(albumArtist),
+            album: clean(album),
+            artworkData: artworkData
+        )
     }
 }
 

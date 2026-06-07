@@ -12,6 +12,7 @@ import Libavutil
 #if canImport(UIKit)
 import UIKit
 #endif
+import MediaPlayer
 
 /// AetherEngine, format-agnostic video muxer that feeds AVPlayer.
 ///
@@ -59,6 +60,11 @@ public final class AetherEngine: ObservableObject {
     @Published public private(set) var progress: Float = 0
     @Published public private(set) var audioTracks: [TrackInfo] = []
     @Published public private(set) var subtitleTracks: [TrackInfo] = []
+    /// Container metadata (tags + embedded cover) for the loaded source.
+    /// nil while idle or when the source carries no metadata. Populated
+    /// during `load(url:)` from the probe demuxer, before backend dispatch,
+    /// so it is available for both audio and video sources.
+    @Published public private(set) var metadata: MediaMetadata?
     /// Active audio track's container stream index (matches `TrackInfo.id`),
     /// or `nil` while no audio is wired (audio-less source or before the
     /// first `load(url:)` resolves). Updated synchronously when
@@ -269,6 +275,28 @@ public final class AetherEngine: ObservableObject {
     /// Cancelled on stopInternal alongside `nativeCancellables`.
     private var softwareCancellables: Set<AnyCancellable> = []
 
+    /// The lean audio-only playback host. Non-nil only while an
+    /// audio-only session (music) is active. Mutually exclusive with
+    /// `nativeHost` / `softwareHost`: a load tears all of them down via
+    /// `stopInternal` before bringing one up.
+    private var audioHost: AudioPlaybackHost?
+
+    /// Combine subscriptions from `audioHost`'s @Published mirrors into
+    /// the engine's own surface. Cleared on stopInternal.
+    private var audioCancellables = Set<AnyCancellable>()
+
+    /// Native AVPlayer audio host. Created lazily on the first AVPlayer
+    /// audio load and then KEPT for the engine's lifetime, reused across
+    /// tracks via replaceCurrentItem. This is deliberate: its
+    /// MPNowPlayingSession must persist so the system sees one stable
+    /// Now-Playing app across a playlist. Recreating it per track (a fresh
+    /// session each time) prevented the background Siri Remote + system
+    /// Now-Playing UI from ever stabilising. `audioAVPlayerActive` gates
+    /// whether this host is the CURRENT backend.
+    private var audioAVPlayerHost: AudioAVPlayerHost?
+    private var audioAVPlayerActive = false
+    private var audioNativeCancellables = Set<AnyCancellable>()
+
     /// Periodic memory diagnostic. Emits the process's resident memory
     /// footprint and engine-internal counters every 30 s so we can
     /// see growth patterns instead of guessing about leaks. Started in
@@ -295,28 +323,32 @@ public final class AetherEngine: ObservableObject {
     // AetherEngine+FrameExtractor extension to vend a FrameExtractor.
     private(set) var loadedURL: URL?
 
-    /// Seconds to ADD to AVPlayer's HLS clock to recover the source
-    /// PTS of the currently displayed frame on the native path.
-    ///
-    /// The producer subtracts `videoShiftPts` from every packet's
-    /// pts/dts so seg-0's fragment tfdt aligns with the playlist's
-    /// cumulative-EXTINF origin. AVPlayer's clock therefore sits at
-    /// `source_pts - playlistShiftSeconds`. Subtitles come from an
-    /// independent side-demuxer (or pre-decoded sidecar) and land in
-    /// raw source PTS, so the cue lookup and the side-demuxer's seek
-    /// have to add this shift back to map between the two clocks.
+    /// Seconds the producer shifted AVPlayer's HLS clock away from
+    /// source PTS on the native path: it subtracts `videoShiftPts` from
+    /// every packet's pts/dts so seg-0's fragment tfdt aligns with the
+    /// playlist's cumulative-EXTINF origin, leaving AVPlayer's raw clock
+    /// at `source_pts - playlistShiftSeconds`. The engine folds this back
+    /// in before publishing, so `currentTime` (and `sourceTime`) already
+    /// carry source PTS on every path; see `nativeClockSeconds` for the
+    /// pre-fold raw value. Retained public for diagnostics.
     ///
     /// Updated by `HLSVideoEngine.onPlaylistShiftChanged` on every
     /// producer init / restart (matroska seek imprecision means the
     /// shift can differ session-to-session for the same source).
-    /// 0 on the SW path; the SW renderer's clock already tracks
-    /// source PTS directly.
+    /// 0 on the SW / audio paths, whose clocks track source PTS directly.
     @Published public private(set) var playlistShiftSeconds: Double = 0
 
-    /// Source PTS of the currently displayed frame, derived on every
-    /// `currentTime` or `playlistShiftSeconds` update. Hosts that
-    /// schedule against the source timeline (subtitle overlay, side-
-    /// demuxer seek) should read this instead of `currentTime`.
+    /// Raw AVPlayer HLS clock (`source_pts - playlistShiftSeconds`) on the
+    /// native path, before the shift is folded back into `currentTime`.
+    /// Held so `onPlaylistShiftChanged` can re-derive `currentTime` the
+    /// instant the shift changes mid-session, instead of waiting for the
+    /// next periodic time tick. Unused on the SW / audio paths (shift 0).
+    private var nativeClockSeconds: Double = 0
+
+    /// Source PTS of the currently displayed frame. Equal to `currentTime`
+    /// on every path now that the native clock is unified onto source time;
+    /// kept as a stable alias for callers that want to express source-
+    /// timeline intent explicitly (subtitle overlay, side-demuxer seek).
     @Published public private(set) var sourceTime: Double = 0
 
     /// The `LoadOptions` the host passed for the current session.
@@ -396,25 +428,34 @@ public final class AetherEngine: ObservableObject {
         // Console.app + the host handler from the very first call.
         FFmpegLogBridge.install()
 
-        // Configure audio session for multichannel playback. AVPlayer
-        // needs `.playback` + `.moviePlayback` + multichannel-content
-        // enabled before its first asset opens, otherwise output is
-        // forced to stereo. The `.longFormAudio` policy keeps audio
-        // alive across rapid app-switch flips.
+        // Declare the audio session's category + multichannel support,
+        // but do NOT activate the session or pin a preferred channel
+        // count here.
+        //
+        // Issue #24: activating the shared session once at process launch
+        // (the engine is a process-wide singleton) latches it against
+        // whatever the HDMI route reports at that instant. With tvOS
+        // "Continuous Audio Connection" off the link idles at stereo
+        // (output=2) at launch, the route gets pinned, and no later
+        // AVAudioSession call (setActive / setPreferred / deactivate +
+        // reactivate, all tried on device) can lift it — a 5.1 EAC3 asset
+        // then downmixes to stereo. The native video path wraps its
+        // AVPlayer in AVPlayerViewController, which owns and activates the
+        // session per playback; letting AVKit drive activation lets tvOS
+        // auto-negotiate the PCM <-> Dolby route switch against the live
+        // sink. The renderer paths (SoftwarePlaybackHost / Audio*Host) do
+        // their own activation via `activateRendererAudioSession()` since
+        // they render through AVSampleBufferAudioRenderer / a bare
+        // AVPlayer with no AVPlayerViewController to manage the session.
         #if os(iOS) || os(tvOS)
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormAudio)
             try session.setSupportsMultichannelContent(true)
-            try session.setActive(true)
         } catch {
             EngineLog.emit("[AetherEngine] AVAudioSession setup error: \(error)", category: .engine)
         }
-        let maxCh = session.maximumOutputNumberOfChannels
-        if maxCh > 2 {
-            try? session.setPreferredOutputNumberOfChannels(maxCh)
-        }
-        EngineLog.emit("[AetherEngine] AVAudioSession: maxChannels=\(maxCh), preferred=\(session.preferredOutputNumberOfChannels), output=\(session.outputNumberOfChannels)", category: .engine)
+        EngineLog.emit("[AetherEngine] AVAudioSession: category set, not activated (AVKit drives activation) maxChannels=\(session.maximumOutputNumberOfChannels) output=\(session.outputNumberOfChannels)", category: .engine)
         #endif
 
         setupLifecycleObservers()
@@ -486,6 +527,7 @@ public final class AetherEngine: ObservableObject {
             isDolbyVision: detectedFormat == .dolbyVision,
             audioTracks: demuxer.audioTrackInfos(),
             subtitleTracks: demuxer.subtitleTrackInfos(),
+            metadata: demuxer.mediaMetadata(),
             isLive: isLive
         )
     }
@@ -666,16 +708,24 @@ public final class AetherEngine: ObservableObject {
         options: LoadOptions = .init(),
         audioSourceStreamIndex: Int32? = nil
     ) async throws {
-        stopInternal()
+        // Preserve the native AVPlayer host across a native->native reload
+        // so AVKit's system Now-Playing registration survives the seam
+        // (issue #15). Captured before stopInternal resets playbackBackend.
+        // If this source instead routes to the software path, the SW branch
+        // in the dispatch below releases the preserved host.
+        let priorBackendWasNative = (playbackBackend == .native)
+        stopInternal(keepNativeHost: priorBackendWasNative)
         loadedURL = url
         loadedOptions = options
         isLive = options.isLive
         state = .loading
         currentTime = 0
+        nativeClockSeconds = 0
         duration = 0
         progress = 0
         audioTracks = []
         subtitleTracks = []
+        metadata = nil
         subtitleCueDiagnosticCount = 0
 
         // 1. Brief demuxer probe to grab format + frame rate + track
@@ -751,6 +801,7 @@ public final class AetherEngine: ObservableObject {
         sourceVideoFormat = detectedFormat
         audioTracks = probedAudioTracks
         subtitleTracks = probedSubtitleTracks
+        metadata = probeOpened ? probe.mediaMetadata() : nil
         // Mirror the audio stream HLSVideoEngine will actually pick.
         // When the host passed an override, that takes precedence; if
         // the override is invalid we fall back to the auto pick to
@@ -767,6 +818,57 @@ public final class AetherEngine: ObservableObject {
         activeAudioTrackIndex = resolvedInitialAudio >= 0 ? Int(resolvedInitialAudio) : nil
         let snappedRate = FrameRateSnap.snap(detectedRate ?? 0)
         EngineLog.emit("[AetherEngine] load url=\(url.absoluteString) source-format=\(detectedFormat) effective-format=\(effectiveFormat) rate=\(snappedRate.map { String(format: "%.3f", $0) } ?? "n/a")", category: .engine)
+
+        // 1.5 Audio-only fast path. When the host asked for audio-only
+        //     or the probe found no video stream, route to the lean
+        //     AudioPlaybackHost and return before the display-criteria
+        //     handshake and the video dispatch below ever run. The probe
+        //     opened its own AVFormatContext; close it since the audio
+        //     host opens its own Demuxer.
+        let hasVideoStream = probeOpened && probe.videoStreamIndex >= 0
+        if Self.shouldUseAudioOnlyPath(audioOnlyRequested: options.audioOnly, hasVideoStream: hasVideoStream) {
+            // Read the chosen audio stream's codec before closing the probe
+            // so AVPlayer-decodable audio takes the native path.
+            let audioCodecID: AVCodecID = (probeOpened && resolvedInitialAudio >= 0)
+                ? (probe.stream(at: resolvedInitialAudio)?.pointee.codecpar.pointee.codec_id ?? AV_CODEC_ID_NONE)
+                : AV_CODEC_ID_NONE
+            if probeOpened { probe.close() }
+            let useNativeAudio = Self.avPlayerCanDecodeAudio(audioCodecID)
+            EngineLog.emit("[AetherEngine] audio dispatch: codec=\(audioCodecID.rawValue) -> \(useNativeAudio ? "AVPlayer" : "FFmpeg")", category: .engine)
+            do {
+                if useNativeAudio {
+                    try await loadAudioNative(url: url, startPosition: startPosition, httpHeaders: options.httpHeaders)
+                    playbackBackend = .audio
+                    activeVideoDecoder = nil
+                    activeAudioDecoder = "AVPlayer"
+                    videoFormat = .sdr
+                    audioAVPlayerHost?.play()
+                    state = .playing
+                    startMemoryProbe()
+                } else {
+                    try await loadAudio(
+                        url: url,
+                        sourceHTTPHeaders: options.httpHeaders,
+                        startPosition: startPosition,
+                        audioSourceStreamIndex: resolvedInitialAudio >= 0 ? resolvedInitialAudio : nil
+                    )
+                    playbackBackend = .audio
+                    activeVideoDecoder = nil
+                    activeAudioDecoder = Self.softwareAudioDecoderLabel(
+                        audioTracks: probedAudioTracks,
+                        activeIndex: resolvedInitialAudio
+                    )
+                    videoFormat = .sdr
+                    audioHost?.play()
+                    state = .playing
+                    startMemoryProbe()
+                }
+            } catch {
+                state = .error("Failed to load: \(error.localizedDescription)")
+                throw error
+            }
+            return
+        }
 
         // 2. Display-criteria handshake. Drive from the effective format so
         //    a non-DV panel doesn't get asked to switch into dvh1 mode.
@@ -871,6 +973,16 @@ public final class AetherEngine: ObservableObject {
                 // AVFormatContext + AVIOReader for the entire SW
                 // playback session.
                 if probeOpened { probe.close() }
+                // A native->native reload may have preserved the previous
+                // AVPlayer host (issue #15), but this source routes to the
+                // software path. Release it now: the SW pipeline renders
+                // into its own layer and the host's currentAVPlayer sink
+                // relies on a nil publish to drop AVKit's now-stale player.
+                if nativeHost != nil {
+                    nativeHost?.tearDown()
+                    nativeHost = nil
+                    currentAVPlayer = nil
+                }
                 try await loadSoftware(
                     url: url,
                     sourceHTTPHeaders: options.httpHeaders,
@@ -987,7 +1099,12 @@ public final class AetherEngine: ObservableObject {
             Task { @MainActor in
                 guard let self = self else { return }
                 self.playlistShiftSeconds = seconds
-                self.sourceTime = self.currentTime + seconds
+                // Re-fold against the raw clock so the published source-PTS
+                // currentTime tracks the new shift immediately (e.g. after a
+                // restart that landed past the planned keyframe), rather than
+                // lagging until the next periodic time tick.
+                self.currentTime = self.nativeClockSeconds + seconds
+                self.sourceTime = self.currentTime
             }
         }
         // AVPlayer HLS playback over the loopback HTTP server. Detach
@@ -1000,27 +1117,52 @@ public final class AetherEngine: ObservableObject {
         }.value
         self.nativeVideoSession = session
 
-        let host = NativeAVPlayerHost()
+        // Reuse the existing native host across a native->native reload
+        // (episode change, audio-track switch) so the AVPlayer instance,
+        // and AVKit's MediaRemote system Now-Playing registration bound to
+        // it, survives the seam. Building a fresh AVPlayer here makes AVKit
+        // fail to re-register ("Code=14 client callback") and the iPhone
+        // Control Center widget goes blank (issue #15). stopInternal kept
+        // the host alive (keepNativeHost) and unloaded its old item; a
+        // brand-new host is built only on a cold load or after a
+        // native->SW transition released the previous one.
+        let host: NativeAVPlayerHost
+        if let existing = nativeHost {
+            host = existing
+        } else {
+            host = NativeAVPlayerHost()
+        }
         host.playerLayer.videoGravity = _videoGravity
-        // Replay any pre-load externalMetadata onto the freshly-created
-        // host so its AVPlayerItem picks it up before AVPlayer assigns
-        // the item. Hosts that called `engine.setExternalMetadata`
-        // before `engine.load` rely on this transfer.
+        // Replay any pre-load externalMetadata onto the host so its
+        // AVPlayerItem picks it up before AVPlayer assigns the item. Hosts
+        // that called `engine.setExternalMetadata` before `engine.load`
+        // rely on this transfer.
         if !pendingExternalMetadata.isEmpty {
             host.setExternalMetadata(pendingExternalMetadata)
         }
         self.nativeHost = host
-        // Publish before wiring up the @Published mirrors below so any
-        // host that subscribes via the same Combine sink sees the new
-        // AVPlayer instance before the first time / state update lands.
-        self.currentAVPlayer = host.avPlayer
+        // Publish before wiring up the @Published mirrors below so any host
+        // that subscribes via the same Combine sink sees the AVPlayer
+        // instance before the first time / state update lands. Only emit
+        // when the instance actually changed: re-publishing the same player
+        // would drive the host's currentAVPlayer sink to reassign
+        // AVPlayerViewController.player to the same instance, re-triggering
+        // the exact AVKit re-registration this reuse path exists to avoid.
+        if currentAVPlayer !== host.avPlayer {
+            self.currentAVPlayer = host.avPlayer
+        }
 
         nativeCancellables.removeAll()
         host.$currentTime
             .sink { [weak self] value in
                 guard let self = self else { return }
-                self.currentTime = value
-                self.sourceTime = value + self.playlistShiftSeconds
+                // Fold the producer's shift into the published clock so
+                // currentTime carries source PTS, unifying it with the
+                // SW / audio paths. nativeClockSeconds keeps the raw value
+                // for onPlaylistShiftChanged to re-derive against.
+                self.nativeClockSeconds = value
+                self.currentTime = value + self.playlistShiftSeconds
+                self.sourceTime = self.currentTime
             }
             .store(in: &nativeCancellables)
         host.$duration
@@ -1099,12 +1241,33 @@ public final class AetherEngine: ObservableObject {
     /// `loadNative`: host loads the URL itself (no HLS-fMP4 wrapper —
     /// the SW pipeline reads the source directly through its own
     /// Demuxer).
+    /// Activate the shared audio session for the renderer paths that have
+    /// no AVPlayerViewController to own activation: SoftwarePlaybackHost
+    /// (FFmpeg decode -> AVSampleBufferAudioRenderer) and the audio-only
+    /// hosts. The native AVPlayer video path deliberately does NOT call
+    /// this — AVKit activates per playback so tvOS can auto-negotiate the
+    /// HDMI route (issue #24). Restores the preferred-channel hint the
+    /// init path used to set, now scoped to the renderer paths.
+    private func activateRendererAudioSession() {
+        #if os(iOS) || os(tvOS)
+        let session = AVAudioSession.sharedInstance()
+        do { try session.setActive(true) }
+        catch {
+            EngineLog.emit("[AetherEngine] activateRendererAudioSession error: \(error)", category: .engine)
+        }
+        let maxCh = session.maximumOutputNumberOfChannels
+        if maxCh > 2 { try? session.setPreferredOutputNumberOfChannels(maxCh) }
+        EngineLog.emit("[AetherEngine] renderer audio session active: maxChannels=\(maxCh) preferred=\(session.preferredOutputNumberOfChannels) output=\(session.outputNumberOfChannels)", category: .engine)
+        #endif
+    }
+
     private func loadSoftware(
         url: URL,
         sourceHTTPHeaders: [String: String] = [:],
         startPosition: Double?,
         audioSourceStreamIndex: Int32?
     ) async throws {
+        activateRendererAudioSession()
         let host = SoftwarePlaybackHost()
         host.onFirstHDR10PlusDetected = { [weak self] in
             Task { @MainActor in self?.handleHDR10PlusDetected() }
@@ -1160,10 +1323,147 @@ public final class AetherEngine: ObservableObject {
         }.value
     }
 
+    /// Open an `AudioPlaybackHost` against an audio-only source and wire
+    /// its @Published mirror into the engine's surface. The lean path:
+    /// no HLS pipeline, no display layer, no display-criteria handshake.
+    /// Same lifecycle shape as `loadSoftware`.
+    private func loadAudio(
+        url: URL,
+        sourceHTTPHeaders: [String: String] = [:],
+        startPosition: Double?,
+        audioSourceStreamIndex: Int32?
+    ) async throws {
+        activateRendererAudioSession()
+        let host = AudioPlaybackHost()
+        self.audioHost = host
+        // Audio path tracks source PTS directly: no AVPlayer-clock shift.
+        self.playlistShiftSeconds = 0
+
+        audioCancellables.removeAll()
+        host.$currentTime
+            .sink { [weak self] value in
+                guard let self = self else { return }
+                self.currentTime = value
+                self.sourceTime = value
+            }
+            .store(in: &audioCancellables)
+        host.$duration
+            .sink { [weak self] value in
+                if value > 0 { self?.duration = value }
+            }
+            .store(in: &audioCancellables)
+        host.$isReady
+            .sink { [weak self] ready in
+                guard let self = self else { return }
+                if ready, self.state == .loading {
+                    self.state = .paused
+                }
+            }
+            .store(in: &audioCancellables)
+        host.$failureMessage
+            .compactMap { $0 }
+            .sink { [weak self] msg in self?.state = .error(msg) }
+            .store(in: &audioCancellables)
+        host.$didReachEnd
+            .filter { $0 }
+            .sink { [weak self] _ in
+                self?.state = .idle
+            }
+            .store(in: &audioCancellables)
+
+        // Detach the host's load (its body is synchronous despite the
+        // async signature) so the @MainActor runloop keeps ticking.
+        try await Task.detached(priority: .userInitiated) { [host] in
+            try await host.load(
+                url: url,
+                sourceHTTPHeaders: sourceHTTPHeaders,
+                startPosition: startPosition,
+                audioSourceStreamIndex: audioSourceStreamIndex
+            )
+        }.value
+    }
+
+    /// Open an `AudioAVPlayerHost` against an audio-only source AVPlayer can
+    /// decode natively, and wire its @Published mirror into the engine's
+    /// surface. The native, energy-efficient default for audio-only; the
+    /// FFmpeg `loadAudio` path is the fallback for codecs AVPlayer cannot
+    /// decode. Same lifecycle shape as loadAudio.
+    private func loadAudioNative(
+        url: URL,
+        startPosition: Double?,
+        httpHeaders: [String: String]
+    ) async throws {
+        // Reuse the persistent host (and its MPNowPlayingSession) across
+        // tracks; only create it the first time. host.load() below swaps the
+        // item via replaceCurrentItem on the same AVPlayer.
+        activateRendererAudioSession()
+        let host = audioAVPlayerHost ?? AudioAVPlayerHost()
+        self.audioAVPlayerHost = host
+        self.audioAVPlayerActive = true
+        self.playlistShiftSeconds = 0
+        // Reclaim Now-Playing ownership for this session on each track start,
+        // so the Home badge + remote commands stay bound across a pause.
+        host.becomeActiveNowPlaying()
+        host.setExternalMetadata(pendingExternalMetadata)
+
+        audioNativeCancellables.removeAll()
+        host.$currentTime
+            .sink { [weak self] value in
+                guard let self = self else { return }
+                self.currentTime = value
+                self.sourceTime = value
+            }
+            .store(in: &audioNativeCancellables)
+        host.$duration
+            .sink { [weak self] value in
+                if value > 0 { self?.duration = value }
+            }
+            .store(in: &audioNativeCancellables)
+        host.$isReady
+            .sink { [weak self] ready in
+                guard let self = self else { return }
+                if ready, self.state == .loading {
+                    self.state = .paused
+                }
+            }
+            .store(in: &audioNativeCancellables)
+        host.$failureMessage
+            .compactMap { $0 }
+            .sink { [weak self] msg in self?.state = .error(msg) }
+            .store(in: &audioNativeCancellables)
+        host.$didReachEnd
+            .filter { $0 }
+            .sink { [weak self] _ in
+                self?.state = .idle
+            }
+            .store(in: &audioNativeCancellables)
+        // NOTE: deliberately NO reconciliation of `state` from the host's
+        // `timeControlStatus` on the audio path. All audio transport flows
+        // through the engine's own play()/pause() (driven host-side by
+        // MPRemoteCommandCenter handlers, the in-app .onPlayPauseCommand, and
+        // the queue logic), so those are the single source of truth for
+        // `state`. Feeding timeControlStatus back into `state` mis-latched a
+        // TRANSIENT `.paused` that AVFoundation emits during the app's
+        // background transition as a real pause: the engine flipped to
+        // paused while audio kept playing, the published now-playing rate
+        // went to 0, and tvOS (which reads MPNowPlayingInfoPropertyPlaybackRate
+        // to infer play-vs-pause) then believed we were paused-while-playing,
+        // breaking the system Now-Playing badge and the Siri Remote routing.
+        // timeControlStatus is advisory display state, not a command source.
+
+        try await Task.detached(priority: .userInitiated) { [host] in
+            try await host.load(url: url, startPosition: startPosition, httpHeaders: httpHeaders)
+        }.value
+    }
+
     // MARK: - Transport
 
     public func play() {
-        if let host = softwareHost {
+        if audioAVPlayerActive, let host = audioAVPlayerHost {
+            host.play()
+        } else if let host = audioHost {
+            host.play()
+        } else if let host = softwareHost {
             host.play()
         } else {
             nativeHost?.play()
@@ -1174,7 +1474,11 @@ public final class AetherEngine: ObservableObject {
     }
 
     public func pause() {
-        if let host = softwareHost {
+        if audioAVPlayerActive, let host = audioAVPlayerHost {
+            host.pause()
+        } else if let host = audioHost {
+            host.pause()
+        } else if let host = softwareHost {
             host.pause()
         } else {
             nativeHost?.pause()
@@ -1202,7 +1506,15 @@ public final class AetherEngine: ObservableObject {
         // has no AVPlayer and no competing transport owner, so its `state`
         // is authoritative.
         let isPlaying: Bool
-        if softwareHost != nil {
+        if audioAVPlayerActive {
+            // Audio host has no competing transport owner, so `state` is
+            // authoritative (same reasoning as the software host).
+            isPlaying = (state == .playing)
+        } else if audioHost != nil {
+            // Audio host has no competing transport owner, so `state` is
+            // authoritative (same reasoning as the software host).
+            isPlaying = (state == .playing)
+        } else if softwareHost != nil {
             isPlaying = (state == .playing)
         } else if let nativeHost {
             isPlaying = nativeHost.isEffectivelyPlaying
@@ -1232,9 +1544,18 @@ public final class AetherEngine: ObservableObject {
             return
         }
         let target = max(0, min(seconds, duration))
+        // seek(to:) speaks source PTS (the unified engine clock). On the
+        // native path AVPlayer's HLS clock sits at source - playlistShiftSeconds,
+        // so convert before driving the host. The SW / audio hosts already
+        // run on source time (shift 0), making this a no-op there.
+        let clockTarget = target - playlistShiftSeconds
         state = .seeking
-        if let host = softwareHost {
-            await host.seek(to: target)
+        if audioAVPlayerActive, let host = audioAVPlayerHost {
+            await host.seek(to: clockTarget)
+        } else if let host = audioHost {
+            await host.seek(to: clockTarget)
+        } else if let host = softwareHost {
+            await host.seek(to: clockTarget)
         } else {
             // Sliding-window EVENT playlist: ensure the seek target's
             // segment is visible in the playlist before AVPlayer fetches
@@ -1242,10 +1563,12 @@ public final class AetherEngine: ObservableObject {
             // on a segment that the playlist hasn't grown to expose
             // yet — AVPlayer either fails the seek or stalls until the
             // playlist's periodic refresh catches up.
-            nativeVideoSession?.extendVisibleWindow(toCoverSeconds: target)
-            nativeHost?.seek(to: target)
+            nativeVideoSession?.extendVisibleWindow(toCoverSeconds: clockTarget)
+            nativeHost?.seek(to: clockTarget)
         }
+        nativeClockSeconds = clockTarget
         currentTime = target
+        sourceTime = target
 
         // Re-arm the side subtitle demuxer at the new playhead so cues
         // for the post-scrub content surface immediately. Skip when
@@ -1254,14 +1577,22 @@ public final class AetherEngine: ObservableObject {
             let streamIdx = activeEmbeddedSubtitleStreamIndex
             embeddedSubtitleTask?.cancel()
             subtitleCues = []
-            // Side-demuxer seeks in source PTS, not AVPlayer clock.
-            startEmbeddedSubtitleTask(url: url, streamIndex: streamIdx, startAt: target + playlistShiftSeconds)
+            // Side-demuxer seeks in source PTS, which is the seek target.
+            startEmbeddedSubtitleTask(url: url, streamIndex: streamIdx, startAt: target)
         }
 
         // AVPlayer surfaces post-seek readiness via its own KVO; the
         // engine optimistically flips back to .playing so the host UI
         // doesn't stick on .seeking when the seek lands fast.
         state = .playing
+    }
+
+    /// Deprecated alias for `seek(to:)`, which is now itself source-PTS
+    /// based (the engine clock is unified onto source time). Retained so
+    /// existing callers keep building; prefer `seek(to:)` in new code.
+    @available(*, deprecated, renamed: "seek(to:)")
+    public func seek(toSourceTime seconds: Double) async {
+        await seek(to: seconds)
     }
 
     public func stop() {
@@ -1279,6 +1610,19 @@ public final class AetherEngine: ObservableObject {
     /// (every `selectAudioTrack` reload tears the previous host down
     /// and brings up a fresh one, so a one-shot assignment goes stale).
     @Published public private(set) var currentAVPlayer: AVPlayer?
+
+    #if os(tvOS) || os(iOS)
+    /// The Now-Playing session bound to the active AVPlayer audio path, or
+    /// nil when that path is not active (FFmpeg audio / video / idle). The
+    /// host app registers transport commands on its `remoteCommandCenter` and
+    /// writes metadata to its `nowPlayingInfoCenter` so the app stays the
+    /// active Now-Playing app across a background pause (the shared singletons
+    /// drop a paused bare AVPlayer on tvOS, killing the Home badge + the
+    /// remote play route). See AudioAVPlayerHost for the full rationale.
+    public var audioNowPlayingSession: MPNowPlayingSession? {
+        audioAVPlayerActive ? audioAVPlayerHost?.nowPlayingSession : nil
+    }
+    #endif
 
     /// Pending externalMetadata for the next native load. Set via
     /// `setExternalMetadata(_:)` before `load(url:)`; consumed when
@@ -1301,12 +1645,15 @@ public final class AetherEngine: ObservableObject {
     public func setExternalMetadata(_ items: [AVMetadataItem]) {
         pendingExternalMetadata = items
         nativeHost?.setExternalMetadata(items)
+        audioAVPlayerHost?.setExternalMetadata(items)
     }
 
     /// Set playback volume (0.0 = mute, 1.0 = full).
     public var volume: Float {
-        get { softwareHost?.volume ?? nativeHost?.avPlayer.volume ?? 1.0 }
+        get { (audioAVPlayerActive ? audioAVPlayerHost?.volume : nil) ?? audioHost?.volume ?? softwareHost?.volume ?? nativeHost?.avPlayer.volume ?? 1.0 }
         set {
+            audioAVPlayerHost?.volume = newValue
+            audioHost?.volume = newValue
             softwareHost?.volume = newValue
             nativeHost?.avPlayer.volume = newValue
         }
@@ -1317,7 +1664,11 @@ public final class AetherEngine: ObservableObject {
     /// rate goes through the synchronizer and audio plays at the
     /// changed rate without pitch correction.
     public func setRate(_ rate: Float) {
-        if let host = softwareHost {
+        if audioAVPlayerActive, let host = audioAVPlayerHost {
+            host.setRate(rate)
+        } else if let host = audioHost {
+            host.setRate(rate)
+        } else if let host = softwareHost {
             host.setRate(rate)
         } else {
             nativeHost?.setRate(rate)
@@ -1427,7 +1778,10 @@ public final class AetherEngine: ObservableObject {
         // window, the new AVPlayer asset's PQ variant failed item open
         // with `AVFoundationErrorDomain -11868 / CoreMediaErrorDomain
         // -17223` at variant selection.
-        stopInternal(resetDisplayCriteria: false)
+        // Keep the native AVPlayer host alive across the audio-track switch
+        // (issue #15) unless playback is on the software path, where there
+        // is no native host to preserve.
+        stopInternal(resetDisplayCriteria: false, keepNativeHost: !wasOnSoftwarePath)
         EngineLog.emit("[AetherEngine] reload: stopInternal done (\(elapsedMs(since: reloadStart))ms)", category: .engine)
         loadedURL = url
         lastDetectedVideoCodec = preservedVideoCodec
@@ -1544,15 +1898,13 @@ public final class AetherEngine: ObservableObject {
         isLoadingSubtitles = true
         activeEmbeddedSubtitleStreamIndex = Int32(index)
 
-        // Side-demuxer seeks in source PTS, not AVPlayer clock. On the
-        // native HLS path AVPlayer's currentTime sits at
-        // `source_pts - playlistShiftSeconds`, so we add the shift back
-        // before handing it to the side demuxer. Without this, the
-        // demuxer seek lands `playlistShiftSeconds` before the actual
-        // source playhead and the first emitted cue (typically a long-
-        // tail past cue) is followed by a gap that reads as "subs are
-        // 3-5 s late" — repro on Cars at a restart-driven shift of
-        // ~3.92 s.
+        // Side-demuxer seeks in source PTS. sourceTime is the unified
+        // source-PTS playhead (equal to currentTime now that the native
+        // clock folds in playlistShiftSeconds), so it hands the demuxer
+        // the true source position directly. Reading the pre-fold AVPlayer
+        // clock here would land `playlistShiftSeconds` early and the first
+        // emitted cue would read as "subs are 3-5 s late" — repro on Cars
+        // at a restart-driven shift of ~3.92 s.
         startEmbeddedSubtitleTask(url: url, streamIndex: Int32(index), startAt: sourceTime)
     }
 
@@ -1785,13 +2137,12 @@ public final class AetherEngine: ObservableObject {
     /// the current source-PTS position than the retention window.
     /// Called from `applySubtitleEvent` so the prune happens at the
     /// cue-emit cadence (~1-2 / second on a typical PGS track) rather
-    /// than on a separate timer. Compares against `sourceTime` rather
-    /// than `currentTime` because cue start / end timestamps are in
+    /// than on a separate timer. Compares against `sourceTime` because
+    /// cue start / end timestamps are in
     /// absolute source PTS seconds (see EmbeddedSubtitleDecoder.decode
-    /// docstring); `currentTime` is `sourceTime - playlistShiftSeconds`
-    /// and the shift can be non-zero per producer session, so using
-    /// the AVPlayer clock here would prune cues out of sync with what
-    /// the host is currently displaying.
+    /// docstring). sourceTime now equals currentTime (the clock is unified
+    /// onto source PTS), so either is correct; sourceTime keeps the intent
+    /// explicit.
     private func pruneOldSubtitleCues() {
         guard !subtitleCues.isEmpty else { return }
         let cutoff = sourceTime - subtitleCueRetentionSeconds
@@ -1873,6 +2224,43 @@ public final class AetherEngine: ObservableObject {
         Int(Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
     }
 
+    /// Decide whether a load should use the audio-only path. Pure and
+    /// `nonisolated` so it is unit-testable without a `@MainActor`
+    /// engine instance. The audio path is taken when the host explicitly
+    /// requested it OR the probe found no video stream.
+    nonisolated static func shouldUseAudioOnlyPath(audioOnlyRequested: Bool, hasVideoStream: Bool) -> Bool {
+        audioOnlyRequested || !hasVideoStream
+    }
+
+    /// Whether AVPlayer/AVFoundation can natively decode this audio codec
+    /// on Apple platforms, so the engine can hand the source straight to a
+    /// lean AVPlayer (hardware-accelerated, energy-efficient, native system
+    /// integration) instead of the FFmpeg software path. Whitelist, not
+    /// blacklist: anything not known-native (Opus, Vorbis, APE, WavPack,
+    /// Musepack, ...) falls back to `AudioPlaybackHost`, which decodes
+    /// everything via FFmpeg. AAC, MP3, MP2, ALAC, AC-3/E-AC-3, LPCM, and
+    /// FLAC (AVFoundation has decoded FLAC since iOS/tvOS 11) are native.
+    nonisolated static func avPlayerCanDecodeAudio(_ codecID: AVCodecID) -> Bool {
+        switch codecID {
+        case AV_CODEC_ID_AAC,
+             AV_CODEC_ID_MP3,
+             AV_CODEC_ID_MP2,
+             AV_CODEC_ID_MP1,
+             AV_CODEC_ID_ALAC,
+             AV_CODEC_ID_FLAC,
+             AV_CODEC_ID_AC3,
+             AV_CODEC_ID_EAC3,
+             AV_CODEC_ID_PCM_S16LE,
+             AV_CODEC_ID_PCM_S16BE,
+             AV_CODEC_ID_PCM_S24LE,
+             AV_CODEC_ID_PCM_S24BE,
+             AV_CODEC_ID_PCM_F32LE:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// - Parameter resetDisplayCriteria: When `true` (default), release
     ///   the `AVDisplayManager.preferredDisplayCriteria` so the panel
     ///   returns to its default mode. Used by `load()` and the public
@@ -1884,12 +2272,26 @@ public final class AetherEngine: ObservableObject {
     ///   panels (notably when paired with a Bluetooth A2DP audio route)
     ///   never settles and times out at 5 s, adding ~12 s of black-
     ///   screen latency per audio switch.
-    private func stopInternal(resetDisplayCriteria: Bool = true) {
+    private func stopInternal(resetDisplayCriteria: Bool = true, keepNativeHost: Bool = false) {
         // Stop AVPlayer fetching before tearing down the loopback HLS
         // server, otherwise AVPlayer's segment requests race the
         // server shutdown and produce noisy errors in the log. Display
         // criteria reset is gated by the parameter so audio-only reloads
         // preserve the panel mode (see method doc).
+        //
+        // `keepNativeHost` preserves the NativeAVPlayerHost and its
+        // AVPlayer instance across a native->native reload (episode
+        // change, audio-track switch). `tearDown()` still unloads the
+        // current item (so AVPlayer stops fetching from the old loopback
+        // server before that server is torn down), but the host and the
+        // published `currentAVPlayer` survive. AVKit binds its MediaRemote
+        // system Now-Playing registration to the AVPlayer instance once,
+        // at first presentation, and never re-registers against a swapped
+        // player ("Code=14 client callback"), so reusing the instance is
+        // what keeps the iPhone Control Center widget populated across the
+        // seam (issue #15). Callers that cross into the software path must
+        // release the preserved host themselves (the SW pipeline needs the
+        // currentAVPlayer sink to see a nil publish).
         memoryProbeTask?.cancel()
         memoryProbeTask = nil
         liveTelemetrySampler?.stop()
@@ -1897,8 +2299,10 @@ public final class AetherEngine: ObservableObject {
         liveTelemetry = nil
         nativeCancellables.removeAll()
         nativeHost?.tearDown()
-        nativeHost = nil
-        currentAVPlayer = nil
+        if !keepNativeHost {
+            nativeHost = nil
+            currentAVPlayer = nil
+        }
         nativeVideoSession?.stop()
         nativeVideoSession = nil
 
@@ -1911,6 +2315,25 @@ public final class AetherEngine: ObservableObject {
         softwareHost?.stop()
         softwareHost = nil
 
+        // Mirror teardown for the audio-only path. stop() halts the
+        // demux loop, flushes + releases the renderer / synchronizer,
+        // and closes the host's own Demuxer. Clearing audioHost here is
+        // what makes a music -> video handoff (and vice versa) start
+        // from a clean slate: the engine is a process-wide singleton, so
+        // a lingering audioHost would keep the old synchronizer's clock
+        // and renderer alive under the next session.
+        audioCancellables.removeAll()
+        audioHost?.stop()
+        audioHost = nil
+
+        // The AVPlayer audio host is KEPT alive across loads (its
+        // MPNowPlayingSession must persist for stable system Now-Playing).
+        // Mark it inactive and stop playback, but do NOT release it; the
+        // next audio load reuses it via replaceCurrentItem.
+        audioNativeCancellables.removeAll()
+        audioAVPlayerActive = false
+        audioAVPlayerHost?.stop()
+
         if resetDisplayCriteria {
             displayCriteria.reset()
         }
@@ -1919,6 +2342,7 @@ public final class AetherEngine: ObservableObject {
         activeAudioDecoder = nil
         lastDetectedVideoCodec = AV_CODEC_ID_NONE
         playlistShiftSeconds = 0
+        nativeClockSeconds = 0
         sourceTime = 0
 
         cancelSidecarTask()
@@ -2340,17 +2764,26 @@ public final class AetherEngine: ObservableObject {
         #if os(iOS) || os(tvOS)
         let nc = NotificationCenter.default
 
-        // Pause AVPlayer when the app backgrounds so audio doesn't
-        // keep streaming in the background. The host calls
-        // `reloadAtCurrentPosition()` from its own foreground hook to
-        // recover from any AVIO invalidation tvOS may do during
-        // suspension.
+        // Pause VIDEO when the app backgrounds so it doesn't keep streaming
+        // in the background. The host calls `reloadAtCurrentPosition()` from
+        // its own foreground hook to recover from any AVIO invalidation tvOS
+        // may do during suspension.
+        //
+        // AUDIO (music) is the opposite: it is MEANT to keep playing in the
+        // background (UIBackgroundModes audio). Pausing it here, or even just
+        // flipping `state` to .paused while the audio AVPlayer keeps playing,
+        // desyncs the system Now-Playing rate (the system reads
+        // MPNowPlayingInfoPropertyPlaybackRate to know play-vs-pause), making
+        // tvOS believe we are paused-while-playing and breaking the Now-Playing
+        // badge + Siri Remote routing. So skip this entirely for the audio
+        // backends and let them stream on.
         let bgObserver = nc.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
+                if self.audioAVPlayerActive || self.audioHost != nil { return }
                 guard self.state == .playing || self.state == .paused else { return }
                 self.nativeHost?.pause()
                 self.state = .paused
