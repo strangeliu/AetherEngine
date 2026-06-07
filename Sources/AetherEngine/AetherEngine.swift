@@ -323,6 +323,30 @@ public final class AetherEngine: ObservableObject {
     // AetherEngine+FrameExtractor extension to vend a FrameExtractor.
     private(set) var loadedURL: URL?
 
+    /// True when the active source is a custom `IOReader` (loaded via
+    /// `load(source: .custom(...))`). Such a source has no URL: `loadedURL`
+    /// holds a synthetic placeholder for bookkeeping only, so features that
+    /// reopen the source by URL (reload, audio-track switch, embedded
+    /// subtitles, FrameExtractor) must no-op instead of trying to reopen the
+    /// placeholder. See `load(source:)` docs for the limitation list.
+    /// Internal getter (read by the same-module FrameExtractor extension).
+    private(set) var isCustomSource = false
+
+    /// The active custom source's reader, retained so internal reloads can
+    /// reuse it (seek + rebuild) and so concurrent features can clone it.
+    /// Owned by the engine: closed in stopInternal on final teardown, nil for
+    /// URL sources.
+    private(set) var customReader: IOReader?
+
+    /// The format hint passed with the active custom source, reused when the
+    /// engine reopens the source (reload) or opens a clone (subtitles/scrub).
+    private(set) var customFormatHint: String?
+
+    /// Whether the active custom source is seekable (set at load from the
+    /// probe demuxer's isSourceSeekable). Forward-only custom sources cannot
+    /// be reopened/rewound, so reload features stay no-op for them.
+    private(set) var customSourceIsSeekable = false
+
     /// Seconds the producer shifted AVPlayer's HLS clock away from
     /// source PTS on the native path: it subtracts `videoShiftPts` from
     /// every packet's pts/dts so seg-0's fragment tfdt aligns with the
@@ -702,8 +726,38 @@ public final class AetherEngine: ObservableObject {
     ///     "default-language audio plus black frame" at session start).
     ///     Validated against the container; an invalid index falls back
     ///     to the auto pick.
+    /// Load media from a URL. Convenience wrapper over `load(source:)`.
     public func load(
         url: URL,
+        startPosition: Double? = nil,
+        options: LoadOptions = .init(),
+        audioSourceStreamIndex: Int32? = nil
+    ) async throws {
+        try await load(
+            source: .url(url),
+            startPosition: startPosition,
+            options: options,
+            audioSourceStreamIndex: audioSourceStreamIndex
+        )
+    }
+
+    /// Load media from a URL or a custom `IOReader`. See `MediaSource`.
+    ///
+    /// Custom sources: seekable readers play on both the native and
+    /// software paths; forward-only readers (`seek` returns negative for
+    /// SEEK_SET/CUR/END) play on the software path only. A custom source
+    /// whose initial probe fails throws, since it cannot be reopened by URL.
+    ///
+    /// Capability for custom sources. Seekable readers support audio-track
+    /// switching and background-return reload (the pipeline rebuilds on the
+    /// retained reader). Embedded-subtitle selection and FrameExtractor scrub
+    /// previews work when the reader implements `makeIndependentReader()` (they
+    /// run a second demuxer concurrently and need an independent cursor); they
+    /// no-op when it returns nil. Forward-only readers (seek returns negative)
+    /// cannot rewind or, typically, clone, so those features no-op for them.
+    /// Plain playback and sidecar subtitles always work.
+    public func load(
+        source: MediaSource,
         startPosition: Double? = nil,
         options: LoadOptions = .init(),
         audioSourceStreamIndex: Int32? = nil
@@ -715,6 +769,23 @@ public final class AetherEngine: ObservableObject {
         // in the dispatch below releases the preserved host.
         let priorBackendWasNative = (playbackBackend == .native)
         stopInternal(keepNativeHost: priorBackendWasNative)
+        // A url binding the rest of the body uses. For custom sources this
+        // is synthetic: it is never dereferenced for I/O (probe, native, and
+        // software opens all run against the preopened probe demuxer below),
+        // only used for non-I/O bookkeeping such as loadedURL.
+        let url: URL
+        switch source {
+        case .url(let u):
+            url = u
+            isCustomSource = false
+            customReader = nil
+            customFormatHint = nil
+        case .custom(let reader, let hint):
+            url = URL(string: "aether-custom://source")!
+            isCustomSource = true
+            customReader = reader
+            customFormatHint = hint
+        }
         loadedURL = url
         loadedOptions = options
         isLive = options.isLive
@@ -752,8 +823,13 @@ public final class AetherEngine: ObservableObject {
             // suspension point. `Task.detached.value` introduces a real
             // hop to a background thread so the @MainActor runloop keeps
             // ticking.
-            try await Task.detached(priority: .userInitiated) { [probe] in
-                try probe.open(url: url, extraHeaders: options.httpHeaders)
+            try await Task.detached(priority: .userInitiated) { [probe, source, options] in
+                switch source {
+                case .url(let u):
+                    try probe.open(url: u, extraHeaders: options.httpHeaders)
+                case .custom(let reader, let formatHint):
+                    try probe.open(reader: reader, formatHint: formatHint)
+                }
             }.value
             probeOpened = true
             let videoIdx = probe.videoStreamIndex
@@ -781,15 +857,24 @@ public final class AetherEngine: ObservableObject {
             probedAudioTracks = probe.audioTrackInfos()
             probedSubtitleTracks = probe.subtitleTrackInfos()
             probedDefaultAudioIndex = probe.audioStreamIndex
-            // probe.close() deferred: ownership transfers to
-            // `loadNative` (native dispatch) which hands it to
-            // HLSVideoEngine for reuse, or we close it explicitly in
-            // the software dispatch branch below since SW path opens
-            // its own Demuxer. On the error path probe was never
-            // opened, so close is a no-op.
+            // probe.close() deferred: ownership transfers to `loadNative`
+            // (native dispatch) or `loadSoftware` (software dispatch). Both
+            // adopt the probe demuxer for reuse, or open fresh only if the
+            // probe failed. On the error path probe was never opened, so
+            // close is a no-op.
         } catch {
             EngineLog.emit("[AetherEngine] probe failed (\(error)); proceeding without criteria", category: .engine)
         }
+
+        // Custom sources have no URL to reopen from: a failed probe is fatal.
+        if case .custom = source, !probeOpened {
+            state = .error("Failed to load: custom source probe failed")
+            throw DemuxerError.openFailed(code: -1)
+        }
+
+        // Record seekability for reload gating (forward-only custom sources
+        // cannot rewind, so audio-switch / background-reload stay no-op).
+        customSourceIsSeekable = isCustomSource ? probe.isSourceSeekable : false
 
         // Source format is what the probe found in the file, before any
         // panel clamping. Stats overlays use this to label "what the file
@@ -822,9 +907,10 @@ public final class AetherEngine: ObservableObject {
         // 1.5 Audio-only fast path. When the host asked for audio-only
         //     or the probe found no video stream, route to the lean
         //     AudioPlaybackHost and return before the display-criteria
-        //     handshake and the video dispatch below ever run. The probe
-        //     opened its own AVFormatContext; close it since the audio
-        //     host opens its own Demuxer.
+        //     handshake and the video dispatch below ever run. The native
+        //     (AVPlayer) audio sub-branch reopens the URL itself, so it
+        //     closes the probe; the FFmpeg sub-branch reuses the probe
+        //     demuxer (required for custom sources, which have no URL).
         let hasVideoStream = probeOpened && probe.videoStreamIndex >= 0
         if Self.shouldUseAudioOnlyPath(audioOnlyRequested: options.audioOnly, hasVideoStream: hasVideoStream) {
             // Read the chosen audio stream's codec before closing the probe
@@ -832,11 +918,13 @@ public final class AetherEngine: ObservableObject {
             let audioCodecID: AVCodecID = (probeOpened && resolvedInitialAudio >= 0)
                 ? (probe.stream(at: resolvedInitialAudio)?.pointee.codecpar.pointee.codec_id ?? AV_CODEC_ID_NONE)
                 : AV_CODEC_ID_NONE
-            if probeOpened { probe.close() }
-            let useNativeAudio = Self.avPlayerCanDecodeAudio(audioCodecID)
+            // Custom sources have no URL; AVPlayer (loadAudioNative) cannot consume a
+            // custom FFmpeg demuxer, so force the FFmpeg audio path for them.
+            let useNativeAudio = !isCustomSource && Self.avPlayerCanDecodeAudio(audioCodecID)
             EngineLog.emit("[AetherEngine] audio dispatch: codec=\(audioCodecID.rawValue) -> \(useNativeAudio ? "AVPlayer" : "FFmpeg")", category: .engine)
             do {
                 if useNativeAudio {
+                    if probeOpened { probe.close() }
                     try await loadAudioNative(url: url, startPosition: startPosition, httpHeaders: options.httpHeaders)
                     playbackBackend = .audio
                     activeVideoDecoder = nil
@@ -850,7 +938,8 @@ public final class AetherEngine: ObservableObject {
                         url: url,
                         sourceHTTPHeaders: options.httpHeaders,
                         startPosition: startPosition,
-                        audioSourceStreamIndex: resolvedInitialAudio >= 0 ? resolvedInitialAudio : nil
+                        audioSourceStreamIndex: resolvedInitialAudio >= 0 ? resolvedInitialAudio : nil,
+                        preopenedDemuxer: probeOpened ? probe : nil
                     )
                     playbackBackend = .audio
                     activeVideoDecoder = nil
@@ -950,7 +1039,7 @@ public final class AetherEngine: ObservableObject {
         //
         //    Everything else (HEVC / H.264) goes through the native
         //    path unconditionally.
-        let useSoftwarePath: Bool
+        var useSoftwarePath: Bool
         switch detectedCodecID {
         case AV_CODEC_ID_AV1:
             useSoftwarePath = !VTCapabilityProbe.av1Available
@@ -963,16 +1052,20 @@ public final class AetherEngine: ObservableObject {
         default:
             useSoftwarePath = false
         }
+        // Forward-only custom sources cannot serve the native path's seeks
+        // (cue prewarm, segment seeks). The software path reads strictly
+        // forward and decodes every codec, so route them there regardless.
+        if isCustomSource && !probe.isSourceSeekable {
+            useSoftwarePath = true
+            EngineLog.emit("[AetherEngine] custom source is forward-only, forcing software path", category: .engine)
+        }
         EngineLog.emit("[AetherEngine] dispatch: codec=\(detectedCodecID.rawValue) → \(useSoftwarePath ? "software" : "native")", category: .engine)
 
         do {
             if useSoftwarePath {
-                // SW path opens its own Demuxer inside
-                // SoftwarePlaybackHost.load — no reuse here. Close the
-                // probe so it doesn't linger as a parallel open
-                // AVFormatContext + AVIOReader for the entire SW
-                // playback session.
-                if probeOpened { probe.close() }
+                // SW path now REUSES the probe demuxer (single open). Do not
+                // close it here; loadSoftware adopts it (or opens fresh only
+                // if the probe failed). One open AVFormatContext total.
                 // A native->native reload may have preserved the previous
                 // AVPlayer host (issue #15), but this source routes to the
                 // software path. Release it now: the SW pipeline renders
@@ -987,7 +1080,8 @@ public final class AetherEngine: ObservableObject {
                     url: url,
                     sourceHTTPHeaders: options.httpHeaders,
                     startPosition: startPosition,
-                    audioSourceStreamIndex: audioSourceStreamIndex
+                    audioSourceStreamIndex: audioSourceStreamIndex,
+                    preopenedDemuxer: probeOpened ? probe : nil
                 )
                 playbackBackend = .software
                 activeVideoDecoder = Self.videoDecoderLabel(
@@ -1265,7 +1359,8 @@ public final class AetherEngine: ObservableObject {
         url: URL,
         sourceHTTPHeaders: [String: String] = [:],
         startPosition: Double?,
-        audioSourceStreamIndex: Int32?
+        audioSourceStreamIndex: Int32?,
+        preopenedDemuxer: Demuxer?
     ) async throws {
         activateRendererAudioSession()
         let host = SoftwarePlaybackHost()
@@ -1309,14 +1404,22 @@ public final class AetherEngine: ObservableObject {
             }
             .store(in: &softwareCancellables)
 
-        // Detach the host's load (its body is synchronous despite the
-        // `async` signature — a @MainActor caller awaiting it doesn't
-        // yield to the runloop). Mirrors the same pattern applied to
-        // the probe and to `session.start()`.
-        try await Task.detached(priority: .userInitiated) { [host] in
+        // Reuse the probe demuxer when present (no second avformat_open_input;
+        // also what makes forward-only sources work here, no seek(0) reopen).
+        // Fall back to a fresh open only when the probe failed to open.
+        // The (possibly blocking) open stays detached so the @MainActor
+        // runloop keeps ticking, matching the probe / session.start pattern.
+        try await Task.detached(priority: .userInitiated) {
+            [host, preopenedDemuxer, url, sourceHTTPHeaders] in
+            let dem: Demuxer
+            if let pre = preopenedDemuxer {
+                dem = pre
+            } else {
+                dem = Demuxer()
+                try dem.open(url: url, extraHeaders: sourceHTTPHeaders)
+            }
             try await host.load(
-                url: url,
-                sourceHTTPHeaders: sourceHTTPHeaders,
+                demuxer: dem,
                 startPosition: startPosition,
                 audioSourceStreamIndex: audioSourceStreamIndex
             )
@@ -1331,7 +1434,8 @@ public final class AetherEngine: ObservableObject {
         url: URL,
         sourceHTTPHeaders: [String: String] = [:],
         startPosition: Double?,
-        audioSourceStreamIndex: Int32?
+        audioSourceStreamIndex: Int32?,
+        preopenedDemuxer: Demuxer?
     ) async throws {
         activateRendererAudioSession()
         let host = AudioPlaybackHost()
@@ -1371,12 +1475,22 @@ public final class AetherEngine: ObservableObject {
             }
             .store(in: &audioCancellables)
 
-        // Detach the host's load (its body is synchronous despite the
-        // async signature) so the @MainActor runloop keeps ticking.
-        try await Task.detached(priority: .userInitiated) { [host] in
+        // Reuse the probe demuxer when present (custom sources require it,
+        // since they have no URL to reopen; URL sources just skip a redundant
+        // open). Fall back to a fresh open only when the probe failed.
+        // The (possibly blocking) open stays detached so the @MainActor
+        // runloop keeps ticking.
+        try await Task.detached(priority: .userInitiated) {
+            [host, preopenedDemuxer, url, sourceHTTPHeaders] in
+            let dem: Demuxer
+            if let pre = preopenedDemuxer {
+                dem = pre
+            } else {
+                dem = Demuxer()
+                try dem.open(url: url, extraHeaders: sourceHTTPHeaders)
+            }
             try await host.load(
-                url: url,
-                sourceHTTPHeaders: sourceHTTPHeaders,
+                demuxer: dem,
                 startPosition: startPosition,
                 audioSourceStreamIndex: audioSourceStreamIndex
             )
@@ -1529,6 +1643,16 @@ public final class AetherEngine: ObservableObject {
     /// (where applicable) are invalidated by tvOS when the app is
     /// suspended.
     public func reloadAtCurrentPosition() async throws {
+        if isCustomSource {
+            // No URL to reopen; rebuild on the retained reader (seekable only),
+            // keeping the current audio track.
+            guard customSourceIsSeekable, let placeholderURL = loadedURL else { return }
+            await reloadWithAudioOverride(
+                url: placeholderURL,
+                audioStreamIndex: activeAudioTrackIndex.map { Int32($0) }
+            )
+            return
+        }
         guard let url = loadedURL else { return }
         let pos = currentTime
         try await load(url: url, startPosition: pos > 1 ? pos : nil, options: loadedOptions)
@@ -1576,9 +1700,18 @@ public final class AetherEngine: ObservableObject {
         if activeEmbeddedSubtitleStreamIndex >= 0, let url = loadedURL {
             let streamIdx = activeEmbeddedSubtitleStreamIndex
             embeddedSubtitleTask?.cancel()
+            embeddedSubtitleTask = nil
             subtitleCues = []
             // Side-demuxer seeks in source PTS, which is the seek target.
-            startEmbeddedSubtitleTask(url: url, streamIndex: streamIdx, startAt: target)
+            // For custom sources, request a fresh clone; skip re-arm if the
+            // reader cannot produce one (forward-only source mid-seek).
+            if isCustomSource {
+                if let clone = customReader?.makeIndependentReader() {
+                    startEmbeddedSubtitleTask(url: url, reader: clone, formatHint: customFormatHint, streamIndex: streamIdx, startAt: target)
+                }
+            } else {
+                startEmbeddedSubtitleTask(url: url, reader: nil, formatHint: nil, streamIndex: streamIdx, startAt: target)
+            }
         }
 
         // AVPlayer surfaces post-seek readiness via its own KVO; the
@@ -1692,6 +1825,9 @@ public final class AetherEngine: ObservableObject {
     /// index, an index pointing at a non-audio stream, or the index
     /// that's already active are no-ops.
     public func selectAudioTrack(index: Int) {
+        // Custom sources rebuild on the retained reader; a forward-only reader
+        // cannot rewind, so it stays a no-op.
+        if isCustomSource && !customSourceIsSeekable { return }
         guard let url = loadedURL else { return }
         guard audioTracks.contains(where: { $0.id == index }) else {
             EngineLog.emit(
@@ -1721,11 +1857,15 @@ public final class AetherEngine: ObservableObject {
     /// pipeline reload. Cleared by `clearSubtitle` and `stopInternal`.
     private var loadedSidecarURL: URL?
 
-    /// Perform the audio-track-switch reload. Tears the current native
-    /// session down, brings a fresh `HLSVideoEngine` up with the new
-    /// audio source stream override, swaps AVPlayer to the new playlist
-    /// URL at the current playhead, and re-arms whichever subtitle
-    /// source was active when this task actually began executing.
+    /// Perform a pipeline rebuild at the current playhead. Tears the current
+    /// session down, brings a fresh pipeline up with an optional audio source
+    /// stream override (nil keeps the auto-picked track), resumes at the
+    /// current position, and re-arms whichever subtitle source was active when
+    /// this task actually began executing. Called by `selectAudioTrack` (with a
+    /// concrete index) and by `reloadAtCurrentPosition` for custom sources
+    /// (with nil to keep the current track). For custom sources the rebuild
+    /// reuses the retained `customReader` (see the `customPreopened` block);
+    /// for URL sources `loadSoftware`/`loadNative` reopen the URL.
     ///
     /// Subtitle and playhead state are snapshotted INSIDE the task body
     /// rather than at the call site, because hosts commonly chain a
@@ -1736,7 +1876,7 @@ public final class AetherEngine: ObservableObject {
     /// the post-reload state never actually re-armed.
     private func reloadWithAudioOverride(
         url: URL,
-        audioStreamIndex: Int32
+        audioStreamIndex: Int32?
     ) async {
         let resumeAt = currentTime
         let embeddedStreamToResume: Int32 = activeEmbeddedSubtitleStreamIndex
@@ -1781,10 +1921,33 @@ public final class AetherEngine: ObservableObject {
         // Keep the native AVPlayer host alive across the audio-track switch
         // (issue #15) unless playback is on the software path, where there
         // is no native host to preserve.
-        stopInternal(resetDisplayCriteria: false, keepNativeHost: !wasOnSoftwarePath)
+        stopInternal(resetDisplayCriteria: false, keepNativeHost: !wasOnSoftwarePath, keepCustomReader: true)
         EngineLog.emit("[AetherEngine] reload: stopInternal done (\(elapsedMs(since: reloadStart))ms)", category: .engine)
         loadedURL = url
         lastDetectedVideoCodec = preservedVideoCodec
+
+        // Custom sources have no URL to reopen; rebuild the pipeline on the
+        // retained reader. Build the demuxer off-main (find_stream_info
+        // blocks) and hand it through the existing preopenedDemuxer channel.
+        // The reader is seekable here (forward-only custom reload entry points
+        // no-op). The demuxer opens at byte 0; loadSoftware/loadNative then
+        // seek to the resume position via their startPosition argument.
+        var customPreopened: Demuxer? = nil
+        if isCustomSource, let reader = customReader {
+            let hint = customFormatHint
+            do {
+                customPreopened = try await Task.detached(priority: .userInitiated) {
+                    let d = Demuxer()
+                    try d.open(reader: reader, formatHint: hint)
+                    return d
+                }.value
+            } catch {
+                EngineLog.emit("[AetherEngine] reload: custom reader reopen failed: \(error)", category: .engine)
+                activeAudioTrackIndex = previousAudioIndex
+                state = .error("Reload failed: \(error.localizedDescription)")
+                return
+            }
+        }
 
         do {
             let loadStart = DispatchTime.now()
@@ -1794,16 +1957,17 @@ public final class AetherEngine: ObservableObject {
                     url: url,
                     sourceHTTPHeaders: loadedOptions.httpHeaders,
                     startPosition: resumeAt > 1 ? resumeAt : nil,
-                    audioSourceStreamIndex: audioStreamIndex
+                    audioSourceStreamIndex: audioStreamIndex,
+                    preopenedDemuxer: customPreopened
                 )
                 EngineLog.emit("[AetherEngine] reload: loadSoftware done (\(elapsedMs(since: loadStart))ms)", category: .engine)
                 playbackBackend = .software
-                activeAudioTrackIndex = Int(audioStreamIndex)
+                activeAudioTrackIndex = audioStreamIndex.map { Int($0) }
                 activeVideoDecoder = Self.videoDecoderLabel(
                     codecID: preservedVideoCodec, isSoftware: true
                 )
                 activeAudioDecoder = Self.softwareAudioDecoderLabel(
-                    audioTracks: audioTracks, activeIndex: audioStreamIndex
+                    audioTracks: audioTracks, activeIndex: audioStreamIndex ?? -1
                 )
                 presentCurrentLayer()
                 softwareHost?.play()
@@ -1817,11 +1981,12 @@ public final class AetherEngine: ObservableObject {
                     keepDvh1TagWithoutDV: loadedOptions.keepDvh1TagWithoutDV,
                     matchContentEnabled: loadedOptions.matchContentEnabled,
                     panelIsInHDRMode: loadedOptions.panelIsInHDRMode,
-                    audioBridgeMode: loadedOptions.audioBridgeMode
+                    audioBridgeMode: loadedOptions.audioBridgeMode,
+                    preopenedDemuxer: customPreopened
                 )
                 EngineLog.emit("[AetherEngine] reload: loadNative done (\(elapsedMs(since: loadStart))ms)", category: .engine)
                 playbackBackend = .native
-                activeAudioTrackIndex = Int(audioStreamIndex)
+                activeAudioTrackIndex = audioStreamIndex.map { Int($0) }
                 activeVideoDecoder = Self.videoDecoderLabel(
                     codecID: preservedVideoCodec, isSoftware: false
                 )
@@ -1887,11 +2052,19 @@ public final class AetherEngine: ObservableObject {
     /// re-seeks on `engine.seek` so scrubs surface cues at the new
     /// position immediately.
     public func selectSubtitleTrack(index: Int) {
+        guard let url = loadedURL else { return }
+        // Embedded-subtitle selection runs a side demuxer concurrently with
+        // playback. For custom sources the side demuxer needs an independent
+        // second cursor; if the reader cannot clone, no-op. Mint the clone
+        // after the loadedURL guard so it is never leaked on an early return.
+        var customClone: IOReader? = nil
+        if isCustomSource {
+            guard let clone = customReader?.makeIndependentReader() else { return }
+            customClone = clone
+        }
         cancelSidecarTask()
         embeddedSubtitleTask?.cancel()
         embeddedSubtitleTask = nil
-
-        guard let url = loadedURL else { return }
 
         isSubtitleActive = true
         subtitleCues = []
@@ -1905,20 +2078,21 @@ public final class AetherEngine: ObservableObject {
         // clock here would land `playlistShiftSeconds` early and the first
         // emitted cue would read as "subs are 3-5 s late" — repro on Cars
         // at a restart-driven shift of ~3.92 s.
-        startEmbeddedSubtitleTask(url: url, streamIndex: Int32(index), startAt: sourceTime)
+        startEmbeddedSubtitleTask(url: url, reader: customClone, formatHint: customFormatHint, streamIndex: Int32(index), startAt: sourceTime)
     }
 
     /// Spin up the side-demuxer Task that streams cues into the
     /// engine. Captured-on-init: the URL, the stream index, the
     /// start position, and the source video dimensions. The Task's
     /// run loop is cancellable; `cancel()` triggers a clean exit.
-    private func startEmbeddedSubtitleTask(url: URL, streamIndex: Int32, startAt: Double) {
+    private func startEmbeddedSubtitleTask(url: URL, reader: IOReader?, formatHint: String?, streamIndex: Int32, startAt: Double) {
         let w = sourceVideoWidth > 0 ? sourceVideoWidth : 1920
         let h = sourceVideoHeight > 0 ? sourceVideoHeight : 1080
         let headers = loadedOptions.httpHeaders
         embeddedSubtitleTask = Task.detached(priority: .userInitiated) { [weak self] in
             await self?.runEmbeddedSubtitleReader(
-                url: url, headers: headers, streamIndex: streamIndex, startAt: startAt,
+                url: url, reader: reader, formatHint: formatHint,
+                headers: headers, streamIndex: streamIndex, startAt: startAt,
                 videoWidth: w, videoHeight: h
             )
         }
@@ -1931,20 +2105,31 @@ public final class AetherEngine: ObservableObject {
     /// subtitle packets through an `EmbeddedSubtitleDecoder`, emitting
     /// cues back into the engine on the main actor.
     nonisolated private func runEmbeddedSubtitleReader(
-        url: URL, headers: [String: String], streamIndex: Int32, startAt: Double,
+        url: URL, reader: IOReader?, formatHint: String?,
+        headers: [String: String], streamIndex: Int32, startAt: Double,
         videoWidth: Int32, videoHeight: Int32
     ) async {
         let demuxer = Demuxer()
         do {
-            try demuxer.open(url: url, extraHeaders: headers)
+            if let reader = reader {
+                try demuxer.open(reader: reader, formatHint: formatHint)
+            } else {
+                try demuxer.open(url: url, extraHeaders: headers)
+            }
         } catch {
             EngineLog.emit("[AetherEngine] embedded subtitle open failed: \(error)", category: .engine)
+            reader?.close()
             await MainActor.run { [weak self] in
                 self?.isLoadingSubtitles = false
             }
             return
         }
-        defer { demuxer.close() }
+        // The side demuxer owns the clone reader (the bridge does not close
+        // it); close it after the demuxer is torn down.
+        defer {
+            demuxer.close()
+            reader?.close()
+        }
 
         // Prewarm the cue table by seeking mid-file before the actual
         // playhead seek. MKV cues live at the end of the file; a fresh
@@ -2272,7 +2457,7 @@ public final class AetherEngine: ObservableObject {
     ///   panels (notably when paired with a Bluetooth A2DP audio route)
     ///   never settles and times out at 5 s, adding ~12 s of black-
     ///   screen latency per audio switch.
-    private func stopInternal(resetDisplayCriteria: Bool = true, keepNativeHost: Bool = false) {
+    private func stopInternal(resetDisplayCriteria: Bool = true, keepNativeHost: Bool = false, keepCustomReader: Bool = false) {
         // Stop AVPlayer fetching before tearing down the loopback HLS
         // server, otherwise AVPlayer's segment requests race the
         // server shutdown and produce noisy errors in the log. Display
@@ -2333,6 +2518,16 @@ public final class AetherEngine: ObservableObject {
         audioNativeCancellables.removeAll()
         audioAVPlayerActive = false
         audioAVPlayerHost?.stop()
+
+        // Close the custom source reader on final teardown (a real stop or a
+        // new load). Internal reloads pass keepCustomReader: true so the
+        // retained reader survives the intermediate teardown for reuse.
+        if !keepCustomReader {
+            customReader?.close()
+            customReader = nil
+            customFormatHint = nil
+            customSourceIsSeekable = false
+        }
 
         if resetDisplayCriteria {
             displayCriteria.reset()
