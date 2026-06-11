@@ -55,9 +55,27 @@ public final class AetherEngine: ObservableObject {
     // MARK: - Public State
 
     @Published public private(set) var state: PlaybackState = .idle
-    @Published public private(set) var currentTime: Double = 0
+
+    /// High-frequency playback clock (`currentTime`, `sourceTime`,
+    /// live-edge fields). Deliberately a SEPARATE ObservableObject:
+    /// its ~10 Hz ticks must not fire `objectWillChange` on the
+    /// engine itself, or every engine-observing SwiftUI view
+    /// re-renders per tick (tvOS native `Menu` dropdowns flicker,
+    /// AetherEngine#29). Observe `clock` only in the leaf views that
+    /// render time; see `PlaybackClock` for the usage guide.
+    public let clock = PlaybackClock()
+
+    /// Current playback position in seconds. Read-only convenience
+    /// forwarder for polling; for push updates subscribe to
+    /// `clock.$currentTime` (the engine's `objectWillChange` does NOT
+    /// fire on clock ticks).
+    public var currentTime: Double { clock.currentTime }
+
     @Published public private(set) var duration: Double = 0
-    @Published public private(set) var progress: Float = 0
+
+    /// Forwarder; see `clock.progress`.
+    public var progress: Float { clock.progress }
+
     @Published public private(set) var audioTracks: [TrackInfo] = []
     @Published public private(set) var subtitleTracks: [TrackInfo] = []
     /// Container metadata (tags + embedded cover) for the loaded source.
@@ -100,11 +118,21 @@ public final class AetherEngine: ObservableObject {
     /// hosts should not switch on it.
     @Published public private(set) var playbackBackend: PlaybackBackend = .none
 
+    /// Timer-sampled diagnostics (`liveTelemetry`, 1 Hz). Deliberately
+    /// a SEPARATE ObservableObject for the same reason as `clock`: a
+    /// once-per-second sample must not fire `objectWillChange` on the
+    /// engine itself, or every engine-observing SwiftUI view re-renders
+    /// per sample for the whole session (AetherEngine#29 follow-up).
+    /// Observe `diagnostics` only in stats overlays; see
+    /// `EngineDiagnostics` for the usage guide.
+    public let diagnostics = EngineDiagnostics()
+
     /// 1 Hz snapshot of live playback telemetry while the engine is
-    /// `.playing` or `.paused`. `nil` while idle. Driven by
-    /// `LiveTelemetrySampler`. The host's stats overlay subscribes to
-    /// this and renders into the Live + Engine Diagnostics sections.
-    @Published public private(set) var liveTelemetry: LiveTelemetry?
+    /// `.playing` or `.paused`. `nil` while idle. Read-only convenience
+    /// forwarder for polling; for push updates subscribe to
+    /// `diagnostics.$liveTelemetry` (the engine's `objectWillChange`
+    /// does NOT fire on telemetry samples).
+    public var liveTelemetry: LiveTelemetry? { diagnostics.liveTelemetry }
 
     /// Human-readable identity of the video decoder currently in use,
     /// suitable for a "stats for nerds" UI. Examples:
@@ -154,14 +182,85 @@ public final class AetherEngine: ObservableObject {
 
     /// Largest session-relative time reached on a live source (seconds since
     /// first frame). Meaningful only while `isLive`. 0 otherwise.
-    @Published public private(set) var liveEdgeTime: Double = 0
+    /// Forwarder; for push updates subscribe to `clock.$liveEdgeTime`
+    /// (live-edge fields tick ~1 Hz and live on the clock so they
+    /// don't fire the engine's `objectWillChange`).
+    public var liveEdgeTime: Double { clock.liveEdgeTime }
     /// DVR-seekable span on the session timeline, or nil when DVR is disabled
-    /// or the source is not live.
-    @Published public private(set) var seekableLiveRange: ClosedRange<Double>? = nil
-    /// True when playback is at / near the live edge.
-    @Published public private(set) var isAtLiveEdge: Bool = false
+    /// or the source is not live. Forwarder; see `clock.seekableLiveRange`.
+    public var seekableLiveRange: ClosedRange<Double>? { clock.seekableLiveRange }
+    /// True when playback is at / near the live edge. Forwarder; see
+    /// `clock.isAtLiveEdge`.
+    public var isAtLiveEdge: Bool { clock.isAtLiveEdge }
     /// Seconds the playhead trails the live edge. 0 at the edge.
-    @Published public private(set) var behindLiveSeconds: Double = 0
+    /// Forwarder; see `clock.behindLiveSeconds`.
+    public var behindLiveSeconds: Double { clock.behindLiveSeconds }
+
+    /// Fires when the live source server restarted its stream from the
+    /// beginning after a connection drop (e.g. a Jellyfin transcode
+    /// respawn re-serving from byte 0). The engine has parked the session
+    /// (playback drains the remaining buffer) and CANNOT recover on the
+    /// same URL: a reopen would replay the same content again. The host
+    /// must re-negotiate a fresh playback session (new transcode at the
+    /// live edge) and call `load` with the new URL. Event-only (no
+    /// replay): subscribe per session.
+    public let liveSourceReset = PassthroughSubject<Void, Never>()
+
+    // MARK: - Live scrub thumbnails
+
+    /// Decode contexts for the live scrub preview, keyed by segment
+    /// index. Tiny LRU (capacity 2) so scrubbing within one segment
+    /// reuses the open demux/decode context; torn down in stopInternal
+    /// with the rest of the session state.
+    private var liveThumbnailExtractors: [(segmentIndex: Int, extractor: FrameExtractor)] = []
+
+    /// A frame from the live DVR window at `atSessionSeconds` (the
+    /// `seekableLiveRange` timeline), decoded locally from the engine's
+    /// own segment cache: no network, no server round-trip. The session
+    /// time is converted to the raw output timeline via the seam history
+    /// before the segment lookup and the extractor seek, mirroring the
+    /// inverse of the `$currentTime` fold. Returns nil when no native
+    /// live session is active, the time is outside the resident window,
+    /// or decoding fails. Never throws.
+    public func liveScrubThumbnail(atSessionSeconds seconds: Double, maxWidth: Int = 320) async -> CGImage? {
+        guard isLive, let session = nativeVideoSession else { return nil }
+        // Session -> output conversion: the published seekableLiveRange is
+        // output-time + shift (seam-resolved), while the segment table and
+        // the muxed tfdt live on the raw output timeline. Resolve the seam
+        // whose output-domain span contains the converted value, newest
+        // first (mirrors the $currentTime fold, inverted).
+        let outputSeconds: Double
+        if let seam = liveShiftSeams.last(where: { seconds - $0.shift >= $0.activateAt }) {
+            outputSeconds = seconds - seam.shift
+        } else {
+            outputSeconds = seconds - playlistShiftSeconds
+        }
+        let gen = loadGeneration
+        let source = await Task.detached(priority: .userInitiated) { [session] in
+            session.liveScrubThumbnailSource(atSeconds: outputSeconds)
+        }.value
+        guard let source else { return nil }
+        // A zap/stop while the detached read was in flight cleared the
+        // LRU (stopInternal); inserting now would revive a dead-session
+        // extractor whose per-session segment indices collide with the
+        // next channel's, serving frames from the PREVIOUS channel.
+        guard loadGeneration == gen else { return nil }
+        let extractor: FrameExtractor
+        if let idx = liveThumbnailExtractors.firstIndex(where: { $0.segmentIndex == source.segmentIndex }) {
+            // Move hit to the back so it's the last to be evicted (true LRU).
+            let hit = liveThumbnailExtractors.remove(at: idx)
+            liveThumbnailExtractors.append(hit)
+            extractor = hit.extractor
+        } else {
+            extractor = FrameExtractor(reader: DataIOReader(data: source.data), formatHint: "mp4")
+            liveThumbnailExtractors.append((source.segmentIndex, extractor))
+            while liveThumbnailExtractors.count > 2 {
+                let evicted = liveThumbnailExtractors.removeFirst()
+                Task { await evicted.extractor.shutdown() }
+            }
+        }
+        return await extractor.thumbnail(at: outputSeconds, maxWidth: maxWidth)
+    }
 
     // MARK: - Output
 
@@ -405,11 +504,81 @@ public final class AetherEngine: ObservableObject {
     /// next periodic time tick. Unused on the SW / audio paths (shift 0).
     private var nativeClockSeconds: Double = 0
 
+    /// Monotonic load/stop generation. Bumped by every `stopInternal`
+    /// (which runs at the head of every `load()`, `stop()`, and audio
+    /// reload), captured by `load()`/`reloadWithAudioOverride` after
+    /// their own teardown, and re-checked after every suspension point.
+    /// Without it, a load suspended at the probe / criteria handshake /
+    /// session start resumed AFTER a newer load (or a plain `stop()`)
+    /// and kept executing: it overwrote the successor's published
+    /// state, registered its own session over the successor's (orphaning
+    /// the successor's producer + loopback server forever), reloaded the
+    /// SHARED native host's item out from under it, and could resurrect
+    /// playback after dismissal. A superseded load now unwinds with
+    /// `CancellationError` at the first checkpoint.
+    private var loadGeneration: UInt64 = 0
+
+    /// Throw when the captured generation is stale (a newer load/stop
+    /// owns the engine). Callers clean up their LOCAL resources before
+    /// calling; shared state belongs to the successor and must not be
+    /// touched on the unwind path.
+    private func checkLoadCurrent(_ gen: UInt64) throws {
+        guard loadGeneration == gen else {
+            EngineLog.emit(
+                "[AetherEngine] load superseded (gen \(gen) -> \(loadGeneration)); unwinding",
+                category: .engine
+            )
+            throw CancellationError()
+        }
+    }
+
+    /// Session history of live program-boundary shift seams, in
+    /// output-timeline order. The producer rebases its timeline the
+    /// moment it READS a boundary, but AVPlayer renders that seam
+    /// ~buffer + holdback later; each entry holds the new shift and the
+    /// raw-clock position from which it is true for on-screen content.
+    /// The `$currentTime` sink RESOLVES the active shift by looking up
+    /// the newest seam at or before the raw clock (a history, not a
+    /// destructive queue: a backward DVR seek across an already-crossed
+    /// seam must fold pre-seam content with the pre-seam shift again).
+    /// The baseline entry (activateAt -infinity) is seeded by the
+    /// gate-open / restart shift. Cleared on every load/stop; capped in
+    /// the append handler.
+    private var liveShiftSeams: [(activateAt: Double, shift: Double)] = []
+
+    /// 1 Hz live-window publisher, independent of playback ticks. The
+    /// `$currentTime` sink only fires while AVPlayer's periodic time
+    /// observer runs, i.e. NOT while paused, so without this timer
+    /// `liveEdgeTime` / `behindLiveSeconds` / `isAtLiveEdge` /
+    /// `seekableLiveRange` all freeze for the entire pause: the UI shows
+    /// "at live edge" while drifting arbitrarily far behind, and a DVR
+    /// scrub issued while paused seeks against a stale edge. The edge is
+    /// reachable while paused via `host.seekableEnd` (AVPlayer keeps
+    /// reloading the live playlist during a pause).
+    private var liveWindowTimerTask: Task<Void, Never>?
+
+    /// Drive the live surfaces at 1 Hz for the lifetime of a native live
+    /// session. Replaces nothing: the `$currentTime` sink still publishes
+    /// on every playback tick; this covers the paused case.
+    private func startLiveWindowTimer(host: NativeAVPlayerHost) {
+        liveWindowTimerTask?.cancel()
+        guard isLive else { return }
+        liveWindowTimerTask = Task { [weak self, weak host] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, let host else { return }
+                guard self.isLive else { continue }
+                self.publishLiveWindow(edgeSessionTime: host.seekableEnd + self.playlistShiftSeconds)
+            }
+        }
+    }
+
     /// Source PTS of the currently displayed frame. Equal to `currentTime`
     /// on every path now that the native clock is unified onto source time;
     /// kept as a stable alias for callers that want to express source-
     /// timeline intent explicitly (subtitle overlay, side-demuxer seek).
-    @Published public private(set) var sourceTime: Double = 0
+    /// Forwarder; for push updates subscribe to `clock.$sourceTime`.
+    public var sourceTime: Double { clock.sourceTime }
 
     /// The `LoadOptions` the host passed for the current session.
     /// Replayed on every internal reopen of the source URL
@@ -447,15 +616,43 @@ public final class AetherEngine: ObservableObject {
 
     /// Source video dimensions captured at `load()` probe time. The
     /// embedded subtitle decoder uses these as a canvas-size fallback
-    /// when a bitmap codec's PCS hasn't been parsed yet.
-    private var sourceVideoWidth: Int32 = 0
-    private var sourceVideoHeight: Int32 = 0
+    /// when a bitmap codec's PCS hasn't been parsed yet. Public
+    /// read-only for hosts that size their UI from the source frame
+    /// (AetherEngine#28); 0 before the first load or when the source
+    /// has no video track. `load(source:)` also returns the full
+    /// `SourceProbe`, which carries the same dimensions plus the rest
+    /// of the probe metadata in one shot.
+    public private(set) var sourceVideoWidth: Int32 = 0
+    public private(set) var sourceVideoHeight: Int32 = 0
+
+    /// Font files attached to the loaded container (MKV attachments),
+    /// populated once during `load()` from the probe demuxer; empty
+    /// when the source carries none. Hosts rendering ASS styling
+    /// themselves write these to a directory and point their
+    /// renderer's font config at it (AetherEngine#30). Deliberately
+    /// not `@Published` and not part of `SourceProbe`: the payloads
+    /// can be 10-30 MB and only playback hosts need them.
+    public private(set) var fontAttachments: [FontAttachment] = []
 
     /// Last-detected source video codec id. Latched in `load(url:)` and
     /// reused by the audio-track-switch reload path so it can re-derive
     /// the same `activeVideoDecoder` label without re-running the
     /// demuxer probe. Reset to `AV_CODEC_ID_NONE` in `stopInternal`.
     private var lastDetectedVideoCodec: AVCodecID = AV_CODEC_ID_NONE
+
+    /// Probe demuxer of the CURRENTLY RUNNING load(), registered before the
+    /// (detached, potentially minutes-blocking) open and cleared when load()
+    /// exits. stopInternal marks it closed so player dismissal / channel
+    /// zapping aborts a probe stuck in the AVIOReader reconnect loop
+    /// instead of letting it reconnect into the next session.
+    private var inFlightProbeDemuxer: Demuxer?
+
+    /// The embedded-subtitle side demuxer currently reading, registered
+    /// by `runEmbeddedSubtitleReader` so the cancel sites can
+    /// `markClosed()` it: Task cancellation alone is only observed
+    /// between `readPacket` calls and a read blocked in the AVIO
+    /// reconnect loop otherwise survives stop()/track switches.
+    private var activeSubtitleSideDemuxer: Demuxer?
 
     /// Cap the per-session subtitle event diagnostic logs so the in-
     /// app overlay stays readable. Reset on `load()` so each new
@@ -476,6 +673,25 @@ public final class AetherEngine: ObservableObject {
     /// `EmbeddedSubtitleDecoder.resetState` clears the seen-key
     /// dedupe set at every restart.
     private let subtitleCueRetentionSeconds: Double = 300
+
+    /// How far past the playhead (source-PTS seconds) the embedded-
+    /// subtitle side demuxer may read before parking. Without this
+    /// gate the side demuxer races to EOF at network speed, which
+    /// (a) downloads the entire remaining source a second time in
+    /// parallel with playback and (b) accumulates every future cue
+    /// in `subtitleCues`, because `pruneOldSubtitleCues` only trims
+    /// BEHIND the playhead. On a large file with a PGS track the
+    /// bitmap cues (each retaining a decoded RGBA CGImage) pin
+    /// hundreds of MB to multiple GB and jetsam kills the app
+    /// (AetherEngine#31, 50-80 GB UHD remuxes on Apple TV 4K).
+    /// 90 s comfortably covers
+    /// the main pump's ~60-80 s production lead plus a network
+    /// hiccup on the subtitle connection; while parked, the reader's
+    /// stalled `readPacket` stops draining the persistent connection
+    /// and TCP backpressure (the 16 MB window high-water) pauses the
+    /// transfer server-side, so the second connection throttles to
+    /// playback rate instead of line rate.
+    nonisolated private static let embeddedSubtitleReadAheadSeconds: Double = 90
 
     // MARK: - Init
 
@@ -543,10 +759,49 @@ public final class AetherEngine: ObservableObject {
         url: URL,
         options: LoadOptions = .init()
     ) throws -> SourceProbe {
-        let demuxer = Demuxer()
-        try demuxer.open(url: url, extraHeaders: options.httpHeaders)
-        defer { demuxer.close() }
+        try probe(source: .url(url), options: options)
+    }
 
+    /// `probe(url:)` for a custom byte source (AetherEngine#27). Same
+    /// one-shot metadata read, but against a caller-supplied
+    /// `IOReader` instead of a URL.
+    ///
+    /// Reader contract: the caller retains ownership. The probe seeks
+    /// and reads through the reader for libavformat's stream-info
+    /// pass and leaves the cursor at an unspecified position; it does
+    /// NOT call `close()`. Hand the engine a fresh reader (or one you
+    /// rewind yourself) when you `load(source:)` afterwards. For the
+    /// `.url` case this is exactly `probe(url:)`.
+    ///
+    /// `SourceProbe.url` echoes the probed URL for `.url` sources and
+    /// the synthetic `aether-custom://source` for custom readers
+    /// (mirroring what `load(source:)` publishes as `loadedURL`).
+    public nonisolated static func probe(
+        source: MediaSource,
+        options: LoadOptions = .init()
+    ) throws -> SourceProbe {
+        let demuxer = Demuxer()
+        let displayURL: URL
+        switch source {
+        case .url(let u):
+            try demuxer.open(url: u, extraHeaders: options.httpHeaders)
+            displayURL = u
+        case .custom(let reader, let formatHint):
+            try demuxer.open(reader: reader, formatHint: formatHint)
+            displayURL = URL(string: "aether-custom://source")!
+        }
+        defer { demuxer.close() }
+        return makeSourceProbe(demuxer: demuxer, displayURL: displayURL)
+    }
+
+    /// Assemble a `SourceProbe` from an open demuxer. Shared by the
+    /// static probe entry points and `load(source:)`'s internal probe
+    /// stage, so all of them report identical metadata for the same
+    /// source.
+    private nonisolated static func makeSourceProbe(
+        demuxer: Demuxer,
+        displayURL: URL
+    ) -> SourceProbe {
         var detectedFormat: VideoFormat = .sdr
         var detectedRate: Double? = nil
         var detectedCodecID: AVCodecID = AV_CODEC_ID_NONE
@@ -570,13 +825,14 @@ public final class AetherEngine: ObservableObject {
         // Live-stream hint: duration absent + network-feed URL scheme.
         // Heuristic only; hosts decide whether to flip
         // LoadOptions.isLive based on this plus their own context
-        // (e.g. an IPTV catalog entry vs a movie file).
+        // (e.g. an IPTV catalog entry vs a movie file). Custom readers
+        // (synthetic aether-custom:// scheme) never match.
         let liveSchemes: Set<String> = ["http", "https", "udp", "rtp", "rtsp"]
         let isLive = duration <= 0
-            && liveSchemes.contains(url.scheme?.lowercased() ?? "")
+            && liveSchemes.contains(displayURL.scheme?.lowercased() ?? "")
 
         return SourceProbe(
-            url: url,
+            url: displayURL,
             durationSeconds: duration,
             videoFormat: detectedFormat,
             videoCodecID: Int32(bitPattern: detectedCodecID.rawValue),
@@ -763,12 +1019,13 @@ public final class AetherEngine: ObservableObject {
     ///     Validated against the container; an invalid index falls back
     ///     to the auto pick.
     /// Load media from a URL. Convenience wrapper over `load(source:)`.
+    @discardableResult
     public func load(
         url: URL,
         startPosition: Double? = nil,
         options: LoadOptions = .init(),
         audioSourceStreamIndex: Int32? = nil
-    ) async throws {
+    ) async throws -> SourceProbe? {
         try await load(
             source: .url(url),
             startPosition: startPosition,
@@ -792,12 +1049,20 @@ public final class AetherEngine: ObservableObject {
     /// no-op when it returns nil. Forward-only readers (seek returns negative)
     /// cannot rewind or, typically, clone, so those features no-op for them.
     /// Plain playback and sidecar subtitles always work.
+    ///
+    /// Returns the `SourceProbe` assembled from the internal probe
+    /// stage (video size, codec, tracks, metadata) so hosts get the
+    /// source facts without a second probe round-trip
+    /// (AetherEngine#28). nil on the `nativeRemoteHLS` bypass (no
+    /// probe runs there) and when the probe failed but playback
+    /// proceeds anyway (URL sources can be reopened internally).
+    @discardableResult
     public func load(
         source: MediaSource,
         startPosition: Double? = nil,
         options: LoadOptions = .init(),
         audioSourceStreamIndex: Int32? = nil
-    ) async throws {
+    ) async throws -> SourceProbe? {
         // Preserve the native AVPlayer host across a native->native reload
         // so AVKit's system Now-Playing registration survives the seam
         // (issue #15). Captured before stopInternal resets playbackBackend.
@@ -805,6 +1070,9 @@ public final class AetherEngine: ObservableObject {
         // in the dispatch below releases the preserved host.
         let priorBackendWasNative = (playbackBackend == .native)
         stopInternal(keepNativeHost: priorBackendWasNative)
+        // This load owns the engine as long as no newer stop/load bumps
+        // the generation; every suspension point below re-checks.
+        let gen = loadGeneration
         // A url binding the rest of the body uses. For custom sources this
         // is synthetic: it is never dereferenced for I/O (probe, native, and
         // software opens all run against the preopened probe demuxer below),
@@ -825,16 +1093,38 @@ public final class AetherEngine: ObservableObject {
         loadedURL = url
         loadedOptions = options
         isLive = options.isLive
-        liveWindow = options.isLive ? LiveWindow(windowSeconds: options.dvrWindowSeconds) : nil
+        // Native remote-HLS has no engine-managed DVR window; the rewind
+        // range is whatever the remote HLS playlist exposes. Give the live
+        // window an unbounded rewind bound so the engine's live seek isn't a
+        // no-op; the host's `avPlayer.seek` clamps to AVPlayer's real
+        // seekable range, so an over-wide bound only affects the published
+        // range's width, not where a seek actually lands. VOD/loopback live
+        // keeps its disk-backed `dvrWindowSeconds`.
+        liveWindow = options.isLive
+            ? LiveWindow(windowSeconds: options.nativeRemoteHLS ? .greatestFiniteMagnitude : options.dvrWindowSeconds)
+            : nil
         state = .loading
-        currentTime = 0
+        clock.currentTime = 0
         nativeClockSeconds = 0
         duration = 0
-        progress = 0
+        clock.progress = 0
         audioTracks = []
         subtitleTracks = []
         metadata = nil
+        fontAttachments = []
         subtitleCueDiagnosticCount = 0
+
+        // Native remote-HLS live path: skip the probe + loopback pipeline
+        // entirely and play the URL directly with AVPlayer. The source
+        // server (Jellyfin) already exposes HLS; AVPlayer manages the live
+        // edge, buffering, and reconnect natively. Routed before the probe
+        // because we never demux the m3u8 ourselves (unlike the audioOnly
+        // divert below, which needs probe info first).
+        if options.nativeRemoteHLS {
+            try await loadRemoteHLS(url: url, options: options)
+            // No probe ran on this bypass; there is nothing to report.
+            return nil
+        }
 
         // 1. Brief demuxer probe to grab format + frame rate + track
         //    metadata. The HLSVideoEngine spun up below re-opens
@@ -849,6 +1139,20 @@ public final class AetherEngine: ObservableObject {
         var probedSubtitleTracks: [TrackInfo] = []
         var probedDefaultAudioIndex: Int32 = -1
         let probe = Demuxer()
+        // Register the in-flight probe so stopInternal can abort it. The
+        // probe's avformat_open_input / find_stream_info can block for the
+        // AVIOReader's full reconnect budget against a dead live source
+        // (e.g. a tuner answering HTTP 500); without this, dismissing the
+        // player or zapping channels left the probe reconnecting in the
+        // background THROUGH the next sessions until the budget ran out
+        // (device repro: a 500-looping channel kept reconnecting across
+        // three subsequent channel sessions). markClosed() is lock-free and
+        // makes the blocked open return promptly.
+        inFlightProbeDemuxer = probe
+        // Identity-guarded: a superseding load() (channel zap mid-probe) has
+        // already registered ITS probe by the time this one unwinds; an
+        // unconditional nil here would strip the successor's abort handle.
+        defer { if inFlightProbeDemuxer === probe { inFlightProbeDemuxer = nil } }
         var probeOpened = false
         do {
             // Detach the HTTP probe + avformat_open_input + avformat_find_stream_info
@@ -871,7 +1175,12 @@ public final class AetherEngine: ObservableObject {
                     // the producer starts reading from it.
                     try probe.open(url: u, extraHeaders: options.httpHeaders, isLive: options.isLive)
                 case .custom(let reader, let formatHint):
-                    try probe.open(reader: reader, formatHint: formatHint)
+                    // Pass isLive so the probe demuxer suppresses the
+                    // SEEK_END duration estimate on a forward-only live
+                    // reader (same reason as the .url arm above). The probe
+                    // demuxer is reused as the session demuxer, so the live
+                    // flag must be set at open time.
+                    try probe.open(reader: reader, formatHint: formatHint, isLive: options.isLive)
                 }
             }.value
             probeOpened = true
@@ -909,10 +1218,32 @@ public final class AetherEngine: ObservableObject {
             EngineLog.emit("[AetherEngine] probe failed (\(error)); proceeding without criteria", category: .engine)
         }
 
+        // Superseded while the probe was blocked? The probe is this
+        // load's local; close it (detached, the close can block) and
+        // unwind without touching shared state.
+        if loadGeneration != gen {
+            probe.markClosed()
+            if probeOpened {
+                Task.detached { [probe] in probe.close() }
+            }
+            try checkLoadCurrent(gen)
+        }
+
         // Custom sources have no URL to reopen from: a failed probe is fatal.
         if case .custom = source, !probeOpened {
             state = .error("Failed to load: custom source probe failed")
             throw DemuxerError.openFailed(code: -1)
+        }
+
+        // Live fail-fast: a live source whose probe could not even open is a
+        // dead tuner (the AVIOReader already burned its full reconnect
+        // budget getting here). Proceeding would dispatch on codec NONE and
+        // grind a second, equally doomed open for another ~30 s of spinner
+        // before erroring out. Fail now so the host can show the error (or
+        // try the next channel) immediately.
+        if options.isLive, !probeOpened {
+            state = .error("Live source unavailable")
+            throw DemuxerError.openFailed(code: -5)
         }
 
         // Record seekability for reload gating (forward-only custom sources
@@ -930,6 +1261,14 @@ public final class AetherEngine: ObservableObject {
         audioTracks = probedAudioTracks
         subtitleTracks = probedSubtitleTracks
         metadata = probeOpened ? probe.mediaMetadata() : nil
+        fontAttachments = probeOpened ? probe.fontAttachmentInfos() : []
+        // Assemble the caller-facing SourceProbe now, while the probe
+        // demuxer is open: ownership transfers to loadNative /
+        // loadSoftware further down, after which the streams are gone
+        // (AetherEngine#28).
+        let sourceProbe: SourceProbe? = probeOpened
+            ? Self.makeSourceProbe(demuxer: probe, displayURL: url)
+            : nil
         // Mirror the audio stream HLSVideoEngine will actually pick.
         // When the host passed an override, that takes precedence; if
         // the override is invalid we fall back to the auto pick to
@@ -968,7 +1307,8 @@ public final class AetherEngine: ObservableObject {
             do {
                 if useNativeAudio {
                     if probeOpened { probe.close() }
-                    try await loadAudioNative(url: url, startPosition: startPosition, httpHeaders: options.httpHeaders)
+                    try await loadAudioNative(url: url, startPosition: startPosition, httpHeaders: options.httpHeaders, generation: gen)
+                    try checkLoadCurrent(gen)
                     playbackBackend = .audio
                     activeVideoDecoder = nil
                     activeAudioDecoder = "AVPlayer"
@@ -982,8 +1322,10 @@ public final class AetherEngine: ObservableObject {
                         sourceHTTPHeaders: options.httpHeaders,
                         startPosition: startPosition,
                         audioSourceStreamIndex: resolvedInitialAudio >= 0 ? resolvedInitialAudio : nil,
-                        preopenedDemuxer: probeOpened ? probe : nil
+                        preopenedDemuxer: probeOpened ? probe : nil,
+                        generation: gen
                     )
+                    try checkLoadCurrent(gen)
                     playbackBackend = .audio
                     activeVideoDecoder = nil
                     activeAudioDecoder = Self.softwareAudioDecoderLabel(
@@ -995,11 +1337,14 @@ public final class AetherEngine: ObservableObject {
                     state = .playing
                     startMemoryProbe()
                 }
+            } catch is CancellationError {
+                // Superseded: the successor owns `state`; just unwind.
+                throw CancellationError()
             } catch {
                 state = .error("Failed to load: \(error.localizedDescription)")
                 throw error
             }
-            return
+            return sourceProbe
         }
 
         // 2. Display-criteria handshake. Drive from the effective format so
@@ -1014,6 +1359,15 @@ public final class AetherEngine: ObservableObject {
             )
             if willSwitch {
                 await displayCriteria.waitForSwitch()
+                // Superseded during the panel handshake? The probe is
+                // still this load's local; close it and unwind.
+                if loadGeneration != gen {
+                    probe.markClosed()
+                    if probeOpened {
+                        Task.detached { [probe] in probe.close() }
+                    }
+                    try checkLoadCurrent(gen)
+                }
             }
         }
 
@@ -1098,7 +1452,12 @@ public final class AetherEngine: ObservableObject {
         // Forward-only custom sources cannot serve the native path's seeks
         // (cue prewarm, segment seeks). The software path reads strictly
         // forward and decodes every codec, so route them there regardless.
-        if isCustomSource && !probe.isSourceSeekable {
+        // Live custom sources are exempt: the live producer is forward-only
+        // by design and never seeks the source backward, scrub previews come
+        // from the DVR segment cache (not the source reader), and the
+        // audio-switch reload guard below already no-ops for forward-only
+        // custom sources. VOD keeps the SW-only rule.
+        if isCustomSource && !probe.isSourceSeekable && !options.isLive {
             useSoftwarePath = true
             EngineLog.emit("[AetherEngine] custom source is forward-only, forcing software path", category: .engine)
         }
@@ -1136,7 +1495,8 @@ public final class AetherEngine: ObservableObject {
                     audioSourceStreamIndex: audioSourceStreamIndex,
                     isLive: options.isLive,
                     dvrWindowSeconds: options.dvrWindowSeconds,
-                    preopenedDemuxer: probeOpened ? probe : nil
+                    preopenedDemuxer: probeOpened ? probe : nil,
+                    generation: gen
                 )
                 playbackBackend = .software
                 activeVideoDecoder = Self.videoDecoderLabel(
@@ -1172,7 +1532,8 @@ public final class AetherEngine: ObservableObject {
                     audioBridgeMode: options.audioBridgeMode,
                     isLive: options.isLive,
                     dvrWindowSeconds: options.dvrWindowSeconds,
-                    preopenedDemuxer: probeOpened ? probe : nil
+                    preopenedDemuxer: probeOpened ? probe : nil,
+                    generation: gen
                 )
                 playbackBackend = .native
                 activeVideoDecoder = Self.videoDecoderLabel(
@@ -1197,6 +1558,7 @@ public final class AetherEngine: ObservableObject {
                 // immediate DV mode), this is what makes cold-start
                 // playback land.
                 await displayCriteria.waitForSwitch()
+                try checkLoadCurrent(gen)
                 // Auto-play after load. AVPlayer's
                 // `automaticallyWaitsToMinimizeStalling = true` (default)
                 // handles "play before ready" correctly: it transitions
@@ -1207,10 +1569,14 @@ public final class AetherEngine: ObservableObject {
                 startMemoryProbe()
                 startLiveTelemetrySampler()
             }
+        } catch is CancellationError {
+            // Superseded: a newer load/stop owns `state`; unwind quietly.
+            throw CancellationError()
         } catch {
             state = .error("Failed to load: \(error.localizedDescription)")
             throw error
         }
+        return sourceProbe
     }
 
     /// Open HLSVideoEngine against the source, wire NativeAVPlayerHost
@@ -1219,6 +1585,136 @@ public final class AetherEngine: ObservableObject {
     /// auto-picked audio stream when non-nil; used by the mid-playback
     /// audio-track-switch path so the new pipeline picks up the host's
     /// chosen language without a separate API entry point.
+    /// Lean native-HLS live path: build an `AVPlayerItem` from the remote
+    /// URL on the (reused) `NativeAVPlayerHost` and wire its @Published
+    /// mirrors into the engine surface. No Demuxer, no HLSVideoEngine, no
+    /// producer, no loopback server, no display-criteria handshake (AVKit
+    /// drives match-content for the AVPlayerViewController). The live-window
+    /// surfaces are published off `host.seekableEnd`, which reflects the
+    /// remote HLS playlist's seekable range. Mirrors `loadNative`'s host +
+    /// publisher wiring, minus everything loopback-specific.
+    private func loadRemoteHLS(url: URL, options: LoadOptions) async throws {
+        playbackBackend = .native
+
+        let host: NativeAVPlayerHost
+        if let existing = nativeHost {
+            host = existing
+        } else {
+            host = NativeAVPlayerHost()
+        }
+        host.playerLayer.videoGravity = _videoGravity
+        if !pendingExternalMetadata.isEmpty {
+            host.setExternalMetadata(pendingExternalMetadata)
+        }
+        self.nativeHost = host
+        // No producer on this path, so the playhead carries the AVPlayer
+        // clock directly (no source-PTS fold). Keep the shift at 0.
+        self.playlistShiftSeconds = 0
+        self.liveShiftSeams.removeAll()
+        if currentAVPlayer !== host.avPlayer {
+            self.currentAVPlayer = host.avPlayer
+        }
+
+        nativeCancellables.removeAll()
+        host.$currentTime
+            .sink { [weak self] value in
+                guard let self = self else { return }
+                self.nativeClockSeconds = value
+                self.clock.currentTime = value
+                self.clock.sourceTime = value
+                if self.isLive {
+                    self.publishLiveWindow(edgeSessionTime: host.seekableEnd)
+                }
+            }
+            .store(in: &nativeCancellables)
+        startLiveWindowTimer(host: host)
+        host.$duration
+            .sink { [weak self] value in
+                if value > 0 { self?.duration = value }
+            }
+            .store(in: &nativeCancellables)
+        // Intentionally do NOT flip to .paused on readiness for this path.
+        // The live autostart has already called host.play(), so readyToPlay
+        // is just a waypoint to .playing: the AVPlayer item is ready but is
+        // still filling its initial buffer (the Jellyfin live transcode
+        // spin-up can leave it in waitingToPlay for ~10 s AFTER readiness).
+        // Flipping to .paused here would drop the host's loading spinner and
+        // show a black 'paused' frame for that whole window. The
+        // timeControlStatus sink below instead holds .loading until AVPlayer
+        // actually renders, then flips to .playing.
+        host.$failureMessage
+            .compactMap { $0 }
+            .sink { [weak self] msg in self?.state = .error(msg) }
+            .store(in: &nativeCancellables)
+        host.$didReachEnd
+            .filter { $0 }
+            .sink { [weak self] _ in self?.state = .idle }
+            .store(in: &nativeCancellables)
+        // Drive the host's loading/playing UI off AVPlayer's REAL transport
+        // state. Critical for live: the stream stays in .loading (spinner up)
+        // through the whole transcode spin-up + initial buffer, and only
+        // reaches .playing when AVPlayer genuinely starts rendering. Setting
+        // state = .playing eagerly at load() time (as a prior revision did)
+        // dropped the spinner immediately and showed a ~10 s black screen
+        // while AVPlayer was still in waitingToPlay.
+        host.$timeControlStatus
+            .sink { [weak self] status in
+                guard let self = self else { return }
+                // .error / .idle are terminal; don't resurrect them.
+                if case .error = self.state { return }
+                if self.state == .idle { return }
+                switch status {
+                case .playing:
+                    if self.state != .playing { self.state = .playing }
+                case .waitingToPlayAtSpecifiedRate:
+                    // Bringing the stream up, or a mid-playback rebuffer.
+                    // Hold .loading so the spinner shows during startup; once
+                    // playback has begun the host treats .loading as a no-op
+                    // for the full-screen spinner (hasStartedPlaying gate).
+                    if self.state != .playing { self.state = .loading }
+                case .paused:
+                    // Only an explicit pause after playback began. The
+                    // transient pre-roll paused at load (state == .loading)
+                    // must not be mistaken for a user pause.
+                    if self.state == .playing { self.state = .paused }
+                @unknown default:
+                    break
+                }
+            }
+            .store(in: &nativeCancellables)
+
+        // Start at AVPlayer's natural live edge (skipInitialSeek). AVPlayer
+        // hits the remote server directly here (not the loopback); the
+        // Jellyfin HLS URL carries its own auth (ApiKey / PlaySessionId /
+        // LiveStreamId) as query params, so no extra HTTP headers are needed.
+        host.load(url: url,
+                  startPosition: nil,
+                  perFrameHDR: true,
+                  skipInitialSeek: true,
+                  // System-adaptive buffering for fast live startup. The
+                  // 4 s VOD floor forced a 3-4 s black screen pulling the
+                  // buffer from the remote Jellyfin transcode before play.
+                  forwardBufferDuration: 0)
+
+        // Self-start playback. The VOD native path triggers play() at the
+        // tail of load() (after loadNative returns + the display-criteria
+        // handshake); this lean path early-returns from load() before that
+        // code, so it must start the AVPlayer itself. No criteria handshake
+        // here: AVKit drives match-content from the live AVPlayerItem on the
+        // AVPlayerViewController. AVPlayer's `automaticallyWaitsToMinimize-
+        // Stalling = true` handles "play before ready" — it sits in
+        // `waitingToPlayAtSpecifiedRate`, buffers the first segments, then
+        // plays. Without this the item loads to `readyToPlay` but stays at
+        // `timeControlStatus == .paused` (one frame, never advances).
+        //
+        // State is left at .loading (set by load() before dispatch). It flips
+        // to .playing only when the timeControlStatus sink sees AVPlayer
+        // actually rendering, so the host keeps its loading spinner up through
+        // the transcode spin-up instead of showing a premature black screen.
+        host.play()
+        startMemoryProbe()
+    }
+
     private func loadNative(
         url: URL,
         sourceHTTPHeaders: [String: String] = [:],
@@ -1230,8 +1726,18 @@ public final class AetherEngine: ObservableObject {
         audioBridgeMode: AudioBridgeMode = .surroundCompat,
         isLive: Bool = false,
         dvrWindowSeconds: Double? = nil,
-        preopenedDemuxer: Demuxer? = nil
+        preopenedDemuxer: Demuxer? = nil,
+        generation: UInt64
     ) async throws {
+        // Upstream cadence hint for ingest sessions (nil for URL sources).
+        // Safe to read here: the load probe's demuxer open blocked on the
+        // reader's first bytes, and HLSLiveIngestReader publishes its
+        // upstreamTargetDuration before any segment byte enters the FIFO
+        // (see the ordering guarantee on that property), so by the time
+        // loadNative runs the value is set for any reader that knows it.
+        // HLSVideoEngine derives the playlist shaping (blocking-reload
+        // eligibility, TARGETDURATION floor) from the hint itself.
+        let liveSourceCadenceHint = (customReader as? LiveIngestSourceInfo)?.upstreamTargetDuration
         let session = HLSVideoEngine(
             url: url,
             sourceHTTPHeaders: sourceHTTPHeaders,
@@ -1245,7 +1751,9 @@ public final class AetherEngine: ObservableObject {
             audioBridgeMode: audioBridgeMode,
             isLiveSession: isLive,
             dvrWindowSeconds: dvrWindowSeconds,
-            preopenedDemuxer: preopenedDemuxer
+            liveSourceCadenceHint: liveSourceCadenceHint,
+            preopenedDemuxer: preopenedDemuxer,
+            sourceReopenableByURL: !isCustomSource
         )
         session.onFirstHDR10PlusDetected = { [weak self] in
             Task { @MainActor in self?.handleHDR10PlusDetected() }
@@ -1254,12 +1762,49 @@ public final class AetherEngine: ObservableObject {
             Task { @MainActor in
                 guard let self = self else { return }
                 self.playlistShiftSeconds = seconds
+                // Gate-open / restart shift = the session baseline of the
+                // seam history (valid from the beginning of the output
+                // timeline). Boundary seams append after it.
+                self.liveShiftSeams = [(activateAt: -.infinity, shift: seconds)]
                 // Re-fold against the raw clock so the published source-PTS
                 // currentTime tracks the new shift immediately (e.g. after a
                 // restart that landed past the planned keyframe), rather than
                 // lagging until the next periodic time tick.
-                self.currentTime = self.nativeClockSeconds + seconds
-                self.sourceTime = self.currentTime
+                self.clock.currentTime = self.nativeClockSeconds + seconds
+                self.clock.sourceTime = self.currentTime
+            }
+        }
+        session.onPlaylistShiftRebased = { [weak self] seconds, seamOutputSeconds in
+            Task { @MainActor in
+                guard let self = self else { return }
+                // Live program boundary: the producer rebased its timeline,
+                // but AVPlayer is still rendering ~buffer + holdback of OLD
+                // program. Record the seam and let the $currentTime sink
+                // resolve the active shift from the history, so the
+                // published currentTime/sourceTime never jump ahead of what
+                // is actually on screen, and a backward DVR seek across a
+                // crossed seam folds with the pre-seam shift again. Seams
+                // append in output-timeline order by construction (the
+                // continuation dts is monotonic even for backward source
+                // jumps).
+                self.liveShiftSeams.append(
+                    (activateAt: seamOutputSeconds, shift: seconds)
+                )
+                if self.liveShiftSeams.count > 64 {
+                    // Bound the history; dropping the oldest only loses
+                    // shift fidelity for DVR positions older than 60+
+                    // program boundaries, far outside any real window.
+                    self.liveShiftSeams.removeFirst(self.liveShiftSeams.count - 64)
+                }
+            }
+        }
+        session.onLiveSourceReset = { [weak self, weak session] in
+            Task { @MainActor in
+                // A stale session (superseded by a zap) must not trigger a
+                // retune of whatever is playing now.
+                guard let self, let session,
+                      self.nativeVideoSession === session else { return }
+                self.liveSourceReset.send()
             }
         }
         // AVPlayer HLS playback over the loopback HTTP server. Detach
@@ -1270,6 +1815,13 @@ public final class AetherEngine: ObservableObject {
         let playbackURL = try await Task.detached(priority: .userInitiated) { [session] in
             try session.start()
         }.value
+        // Superseded while the session was starting? The session is this
+        // load's local: stop it (its teardown detaches internally) and
+        // unwind before touching the shared host or registering it.
+        if loadGeneration != generation {
+            session.stop()
+            try checkLoadCurrent(generation)
+        }
         self.nativeVideoSession = session
 
         // Reuse the existing native host across a native->native reload
@@ -1316,8 +1868,16 @@ public final class AetherEngine: ObservableObject {
                 // SW / audio paths. nativeClockSeconds keeps the raw value
                 // for onPlaylistShiftChanged to re-derive against.
                 self.nativeClockSeconds = value
-                self.currentTime = value + self.playlistShiftSeconds
-                self.sourceTime = self.currentTime
+                // Resolve the shift for the playhead's position from the
+                // seam history (see onPlaylistShiftRebased above): newest
+                // seam at or before the raw clock wins, so forward
+                // playback activates seams as they're crossed AND a
+                // backward DVR seek re-applies the pre-seam shift.
+                if let active = self.liveShiftSeams.last(where: { value >= $0.activateAt }) {
+                    self.playlistShiftSeconds = active.shift
+                }
+                self.clock.currentTime = value + self.playlistShiftSeconds
+                self.clock.sourceTime = self.currentTime
                 // Live: publish the DVR window surfaces on every tick. The
                 // edge must sit on the SAME session axis as the playhead. The
                 // playhead is folded as host.currentTime + playlistShiftSeconds
@@ -1330,6 +1890,7 @@ public final class AetherEngine: ObservableObject {
                 }
             }
             .store(in: &nativeCancellables)
+        startLiveWindowTimer(host: host)
         host.$duration
             .sink { [weak self] value in
                 if value > 0 { self?.duration = value }
@@ -1394,6 +1955,17 @@ public final class AetherEngine: ObservableObject {
         // also true (so setting it true explicitly is a no-op against
         // an unset property anyway; we keep the explicit write so
         // diagnostics surface the live value).
+        // Loopback live deliberately keeps the 4 s forwardBufferDuration
+        // default rather than a deeper buffer. A deep buffer is actively
+        // harmful for live: against the instant-delivering loopback server
+        // AVPlayer pulls the entire visible playlist up front, races to the
+        // live edge, and then hits the one-time transcode warm-up gap (the
+        // ~8 s before the producer cuts the next segment) head-on at the
+        // edge, stalling for the full gap on -12888. A 4 s buffer instead
+        // PACES AVPlayer's consumption to match production, so it plays
+        // through its lead while the producer rides out the warm-up, leaving
+        // only a brief startup hiccup. Verified on device: 8 s made the
+        // startup pause far worse (8-10 s) than the 4 s default (~1 s).
         host.load(url: playbackURL,
                   startPosition: startPosition,
                   perFrameHDR: true)
@@ -1433,7 +2005,8 @@ public final class AetherEngine: ObservableObject {
         audioSourceStreamIndex: Int32?,
         isLive: Bool = false,
         dvrWindowSeconds: Double? = nil,
-        preopenedDemuxer: Demuxer?
+        preopenedDemuxer: Demuxer?,
+        generation: UInt64
     ) async throws {
         activateRendererAudioSession()
         let host = SoftwarePlaybackHost()
@@ -1451,13 +2024,14 @@ public final class AetherEngine: ObservableObject {
         // SW path's currentTime tracks source PTS directly, so the
         // AVPlayer-clock shift is 0 and sourceTime mirrors currentTime.
         self.playlistShiftSeconds = 0
+        self.liveShiftSeams.removeAll()
 
         softwareCancellables.removeAll()
         host.$currentTime
             .sink { [weak self] value in
                 guard let self = self else { return }
-                self.currentTime = value
-                self.sourceTime = value
+                self.clock.currentTime = value
+                self.clock.sourceTime = value
             }
             .store(in: &softwareCancellables)
         host.$duration
@@ -1506,6 +2080,14 @@ public final class AetherEngine: ObservableObject {
                 dvrWindowSeconds: dvrWindowSeconds
             )
         }.value
+        // Superseded while the host was loading? The successor's
+        // stopInternal already detached this host from the engine;
+        // stop it again (idempotent) so the demuxer the detached
+        // closure opened is torn down, then unwind.
+        if loadGeneration != generation {
+            host.stop()
+            try checkLoadCurrent(generation)
+        }
     }
 
     /// Open an `AudioPlaybackHost` against an audio-only source and wire
@@ -1517,20 +2099,22 @@ public final class AetherEngine: ObservableObject {
         sourceHTTPHeaders: [String: String] = [:],
         startPosition: Double?,
         audioSourceStreamIndex: Int32?,
-        preopenedDemuxer: Demuxer?
+        preopenedDemuxer: Demuxer?,
+        generation: UInt64
     ) async throws {
         activateRendererAudioSession()
         let host = AudioPlaybackHost()
         self.audioHost = host
         // Audio path tracks source PTS directly: no AVPlayer-clock shift.
         self.playlistShiftSeconds = 0
+        self.liveShiftSeams.removeAll()
 
         audioCancellables.removeAll()
         host.$currentTime
             .sink { [weak self] value in
                 guard let self = self else { return }
-                self.currentTime = value
-                self.sourceTime = value
+                self.clock.currentTime = value
+                self.clock.sourceTime = value
             }
             .store(in: &audioCancellables)
         host.$duration
@@ -1577,6 +2161,12 @@ public final class AetherEngine: ObservableObject {
                 audioSourceStreamIndex: audioSourceStreamIndex
             )
         }.value
+        // Superseded while the host was loading? Same unwind as
+        // loadSoftware: re-stop the detached host, then throw.
+        if loadGeneration != generation {
+            host.stop()
+            try checkLoadCurrent(generation)
+        }
     }
 
     /// Open an `AudioAVPlayerHost` against an audio-only source AVPlayer can
@@ -1587,7 +2177,8 @@ public final class AetherEngine: ObservableObject {
     private func loadAudioNative(
         url: URL,
         startPosition: Double?,
-        httpHeaders: [String: String]
+        httpHeaders: [String: String],
+        generation: UInt64
     ) async throws {
         // Reuse the persistent host (and its MPNowPlayingSession) across
         // tracks; only create it the first time. host.load() below swaps the
@@ -1597,6 +2188,7 @@ public final class AetherEngine: ObservableObject {
         self.audioAVPlayerHost = host
         self.audioAVPlayerActive = true
         self.playlistShiftSeconds = 0
+        self.liveShiftSeams.removeAll()
         // Reclaim Now-Playing ownership for this session on each track start,
         // so the Home badge + remote commands stay bound across a pause.
         host.becomeActiveNowPlaying()
@@ -1606,8 +2198,8 @@ public final class AetherEngine: ObservableObject {
         host.$currentTime
             .sink { [weak self] value in
                 guard let self = self else { return }
-                self.currentTime = value
-                self.sourceTime = value
+                self.clock.currentTime = value
+                self.clock.sourceTime = value
             }
             .store(in: &audioNativeCancellables)
         host.$duration
@@ -1650,6 +2242,10 @@ public final class AetherEngine: ObservableObject {
         try await Task.detached(priority: .userInitiated) { [host] in
             try await host.load(url: url, startPosition: startPosition, httpHeaders: httpHeaders)
         }.value
+        // Superseded while the (persistent, shared) host was loading?
+        // Don't tear the host down, the successor may be using it; just
+        // unwind before play()/state writes.
+        try checkLoadCurrent(generation)
     }
 
     // MARK: - Transport
@@ -1666,6 +2262,42 @@ public final class AetherEngine: ObservableObject {
         }
         if state == .paused || state == .loading {
             state = .playing
+        }
+        clampLiveResumeIfBehindWindow()
+    }
+
+    /// Live resume clamp. While paused the live edge keeps advancing (the
+    /// 1 Hz window timer keeps `liveWindow` fresh), and a pause longer
+    /// than the retention window leaves the playhead on content the
+    /// sliding window has already evicted. AVPlayer would then fetch
+    /// evicted segments (fast-404'd by the provider) instead of cleanly
+    /// resuming, so jump the playhead back inside the window: to just
+    /// above the DVR window's lower bound when a DVR window exists, or to
+    /// the live edge for live-only sessions (their server-side retention
+    /// floor is 60 s; clamping at 45 s leaves headroom before eviction).
+    private func clampLiveResumeIfBehindWindow() {
+        guard isLive, let w = liveWindow else { return }
+        let margin: Double = 5
+        if let win = w.windowSeconds {
+            guard w.behindLiveSeconds > (win - margin) else { return }
+            let t = (w.seekableRange?.lowerBound ?? w.edgeTime) + margin
+            EngineLog.emit(
+                "[AetherEngine] live resume clamp: behind=\(String(format: "%.1f", w.behindLiveSeconds))s "
+                + "window=\(String(format: "%.0f", win)) -> seek \(String(format: "%.1f", t))",
+                category: .session
+            )
+            Task { await self.seek(to: t) }
+        } else {
+            // Live-only: seek(to:) refuses targets without a DVR window,
+            // so route through the edge snap (which drives the host
+            // directly).
+            guard w.behindLiveSeconds > 45 else { return }
+            EngineLog.emit(
+                "[AetherEngine] live resume clamp: behind=\(String(format: "%.1f", w.behindLiveSeconds))s "
+                + "window=live-only -> edge snap",
+                category: .session
+            )
+            Task { await self.seekToLiveEdge() }
         }
     }
 
@@ -1741,6 +2373,16 @@ public final class AetherEngine: ObservableObject {
     }
 
     public func seek(to seconds: Double) async {
+        // No active session: a host scrub racing stop() must not flip an
+        // idle/error engine to .seeking -> .playing with no pipeline
+        // behind it.
+        switch state {
+        case .idle, .error:
+            EngineLog.emit("[AetherEngine] seek(to:\(seconds)) ignored: no active session (state=\(state))", category: .engine)
+            return
+        default:
+            break
+        }
         // Live-only sources (no DVR window) have no rewind range; AVPlayer
         // would either stall indefinitely or land on a segment the playlist
         // hasn't materialised. DVR sources expose a bounded seekable range
@@ -1774,8 +2416,8 @@ public final class AetherEngine: ObservableObject {
             if softwareHost != nil, nativeHost == nil {
                 EngineLog.emit("[AetherEngine] SW live seek target=\(target)", category: .engine)
                 await softwareHost?.seek(to: target)
-                currentTime = target
-                sourceTime = target
+                clock.currentTime = target
+                clock.sourceTime = target
                 state = .playing
                 return
             }
@@ -1786,8 +2428,8 @@ public final class AetherEngine: ObservableObject {
             // The live playlist already exposes its window of segments.
             nativeHost?.seek(to: clockTarget)
             nativeClockSeconds = clockTarget
-            currentTime = target
-            sourceTime = target
+            clock.currentTime = target
+            clock.sourceTime = target
             // publishLiveWindow on the next tick recomputes behindLiveSeconds
             // against the new playhead.
             state = .playing
@@ -1815,8 +2457,8 @@ public final class AetherEngine: ObservableObject {
             nativeHost?.seek(to: clockTarget)
         }
         nativeClockSeconds = clockTarget
-        currentTime = target
-        sourceTime = target
+        clock.currentTime = target
+        clock.sourceTime = target
 
         // Re-arm the side subtitle demuxer at the new playhead so cues
         // for the post-scrub content surface immediately. Skip when
@@ -1825,6 +2467,8 @@ public final class AetherEngine: ObservableObject {
             let streamIdx = activeEmbeddedSubtitleStreamIndex
             embeddedSubtitleTask?.cancel()
             embeddedSubtitleTask = nil
+            activeSubtitleSideDemuxer?.markClosed()
+            activeSubtitleSideDemuxer = nil
             subtitleCues = []
             // Side-demuxer seeks in source PTS, which is the seek target.
             // For custom sources, request a fresh clone; skip re-arm if the
@@ -1863,24 +2507,61 @@ public final class AetherEngine: ObservableObject {
         w.noteEdge(edgeSessionTime)
         w.notePlayhead(currentTime)
         liveWindow = w
-        liveEdgeTime = w.edgeTime
-        seekableLiveRange = w.seekableRange
-        isAtLiveEdge = w.isAtEdge
-        behindLiveSeconds = w.behindLiveSeconds
+        clock.liveEdgeTime = w.edgeTime
+        clock.seekableLiveRange = w.seekableRange
+        clock.isAtLiveEdge = w.isAtEdge
+        clock.behindLiveSeconds = w.behindLiveSeconds
     }
 
     /// Seek to the current live edge. No-op when not live. With DVR enabled this
     /// resolves to `behind = 0` -> `clockTarget = seekableEnd`, i.e. the edge.
     public func seekToLiveEdge() async {
         guard isLive, let w = liveWindow else { return }
+        // Live-only (no DVR window): seek(to:) refuses every target since
+        // there is no rewind range, but snapping TO the edge is always
+        // legal, and it is the recovery move after a long pause leaves
+        // the playhead on evicted content. Drive the native host directly
+        // at its own seekable end (the SW live-only path has no ring and
+        // plays at the edge by construction; nothing to do there).
+        guard w.windowSeconds != nil else {
+            if let host = nativeHost {
+                let clockTarget = max(0, host.seekableEnd)
+                EngineLog.emit(
+                    "[AetherEngine] live-only edge snap: clockTarget=\(String(format: "%.1f", clockTarget))",
+                    category: .engine
+                )
+                host.seek(to: clockTarget)
+                nativeClockSeconds = clockTarget
+                clock.currentTime = clockTarget + playlistShiftSeconds
+                clock.sourceTime = currentTime
+            }
+            return
+        }
         await seek(to: w.edgeTime)
     }
 
     public func stop() {
         stopInternal()
         state = .idle
-        currentTime = 0
-        progress = 0
+        clock.currentTime = 0
+        clock.progress = 0
+        // Published-surface hygiene: without these, the PREVIOUS
+        // session's metadata/track lists/duration/format survive until
+        // the next load() and hosts reading between stop and load see
+        // stale values. pendingExternalMetadata would even replay the
+        // old title/artwork onto an unrelated next session.
+        duration = 0
+        metadata = nil
+        audioTracks = []
+        subtitleTracks = []
+        // Session-scoped like the track lists; must survive stopInternal,
+        // which also runs under the audio-track-switch reload (that path
+        // skips the probe, so clearing here would strand the session with
+        // an empty font list after any audio switch).
+        fontAttachments = []
+        videoFormat = .sdr
+        sourceVideoFormat = .sdr
+        pendingExternalMetadata = []
     }
 
     /// The active `AVPlayer` instance, when the native AVKit path is in
@@ -2071,6 +2752,9 @@ public final class AetherEngine: ObservableObject {
         // is no native host to preserve.
         stopInternal(resetDisplayCriteria: false, keepNativeHost: !wasOnSoftwarePath, keepCustomReader: true)
         EngineLog.emit("[AetherEngine] reload: stopInternal done (\(elapsedMs(since: reloadStart))ms)", category: .engine)
+        // Same supersede contract as load(): a newer load/stop bumps the
+        // generation and this reload unwinds at the next checkpoint.
+        let gen = loadGeneration
         loadedURL = url
         lastDetectedVideoCodec = preservedVideoCodec
 
@@ -2084,15 +2768,26 @@ public final class AetherEngine: ObservableObject {
         if isCustomSource, let reader = customReader {
             let hint = customFormatHint
             do {
+                let isLiveReload = loadedOptions.isLive
                 customPreopened = try await Task.detached(priority: .userInitiated) {
                     let d = Demuxer()
-                    try d.open(reader: reader, formatHint: hint)
+                    // isLive preserved across audio-track reload: a live
+                    // custom source must not trigger SEEK_END on reopen.
+                    try d.open(reader: reader, formatHint: hint, isLive: isLiveReload)
                     return d
                 }.value
             } catch {
                 EngineLog.emit("[AetherEngine] reload: custom reader reopen failed: \(error)", category: .engine)
                 activeAudioTrackIndex = previousAudioIndex
                 state = .error("Reload failed: \(error.localizedDescription)")
+                return
+            }
+            if loadGeneration != gen {
+                customPreopened?.markClosed()
+                if let d = customPreopened {
+                    Task.detached { d.close() }
+                }
+                EngineLog.emit("[AetherEngine] reload superseded after reader reopen; unwinding", category: .engine)
                 return
             }
         }
@@ -2104,11 +2799,15 @@ public final class AetherEngine: ObservableObject {
                 try await loadSoftware(
                     url: url,
                     sourceHTTPHeaders: loadedOptions.httpHeaders,
-                    startPosition: resumeAt > 1 ? resumeAt : nil,
+                    // Live rejoins at the live edge; a stale playhead
+                    // resume position is meaningless against the fresh
+                    // source connection.
+                    startPosition: loadedOptions.isLive ? nil : (resumeAt > 1 ? resumeAt : nil),
                     audioSourceStreamIndex: audioStreamIndex,
                     isLive: loadedOptions.isLive,
                     dvrWindowSeconds: loadedOptions.dvrWindowSeconds,
-                    preopenedDemuxer: customPreopened
+                    preopenedDemuxer: customPreopened,
+                    generation: gen
                 )
                 EngineLog.emit("[AetherEngine] reload: loadSoftware done (\(elapsedMs(since: loadStart))ms)", category: .engine)
                 playbackBackend = .software
@@ -2126,13 +2825,23 @@ public final class AetherEngine: ObservableObject {
                 try await loadNative(
                     url: url,
                     sourceHTTPHeaders: loadedOptions.httpHeaders,
-                    startPosition: resumeAt > 1 ? resumeAt : nil,
+                    // Live rejoins at the live edge (see loadSoftware above).
+                    startPosition: loadedOptions.isLive ? nil : (resumeAt > 1 ? resumeAt : nil),
                     audioSourceStreamIndex: audioStreamIndex,
                     keepDvh1TagWithoutDV: loadedOptions.keepDvh1TagWithoutDV,
                     matchContentEnabled: loadedOptions.matchContentEnabled,
                     panelIsInHDRMode: loadedOptions.panelIsInHDRMode,
                     audioBridgeMode: loadedOptions.audioBridgeMode,
-                    preopenedDemuxer: customPreopened
+                    // Without these the audio-switch reload of a LIVE session
+                    // rebuilt the pipeline as VOD: the demuxer opened in
+                    // streaming mode (no live reconnect machinery) and
+                    // HLSVideoEngine ran the duration guard against a 0-length
+                    // source, failing the whole switch with "cannot build
+                    // segment plan" (device repro: KiKA).
+                    isLive: loadedOptions.isLive,
+                    dvrWindowSeconds: loadedOptions.dvrWindowSeconds,
+                    preopenedDemuxer: customPreopened,
+                    generation: gen
                 )
                 EngineLog.emit("[AetherEngine] reload: loadNative done (\(elapsedMs(since: loadStart))ms)", category: .engine)
                 playbackBackend = .native
@@ -2147,19 +2856,24 @@ public final class AetherEngine: ObservableObject {
                 // so the first decoded frame after the audio-track reload
                 // doesn't hit a mid-transition panel.
                 await displayCriteria.waitForSwitch()
+                try checkLoadCurrent(gen)
                 nativeHost?.play()
             }
+            try checkLoadCurrent(gen)
             state = .playing
             // Re-arm the diagnostic samplers. stopInternal nilled the
-            // sampler instance + the published liveTelemetry value, and
-            // the reload path bypasses the public load() that would
-            // otherwise restart them — so without this, the host's
-            // stats overlay sees @Published liveTelemetry stuck at nil
-            // and renders "-" for every field after the first audio
+            // sampler instance + diagnostics.liveTelemetry, and the
+            // reload path bypasses the public load() that would
+            // otherwise restart them, so without this the host's
+            // stats overlay sees liveTelemetry stuck at nil and
+            // renders "-" for every field after the first audio
             // track switch in a session.
             startMemoryProbe()
             startLiveTelemetrySampler()
             EngineLog.emit("[AetherEngine] reload: state=.playing total=\(elapsedMs(since: reloadStart))ms", category: .engine)
+        } catch is CancellationError {
+            // Superseded by a newer load/stop: it owns the engine state.
+            return
         } catch {
             EngineLog.emit(
                 "[AetherEngine] selectAudioTrack reload failed: \(error), playback stopped",
@@ -2215,6 +2929,10 @@ public final class AetherEngine: ObservableObject {
         cancelSidecarTask()
         embeddedSubtitleTask?.cancel()
         embeddedSubtitleTask = nil
+        // Unblock a side demuxer parked in a network read; cancel alone
+        // is only observed between reads (see runEmbeddedSubtitleReader).
+        activeSubtitleSideDemuxer?.markClosed()
+        activeSubtitleSideDemuxer = nil
 
         isSubtitleActive = true
         subtitleCues = []
@@ -2239,11 +2957,12 @@ public final class AetherEngine: ObservableObject {
         let w = sourceVideoWidth > 0 ? sourceVideoWidth : 1920
         let h = sourceVideoHeight > 0 ? sourceVideoHeight : 1080
         let headers = loadedOptions.httpHeaders
+        let preserveASS = loadedOptions.preserveASSMarkup
         embeddedSubtitleTask = Task.detached(priority: .userInitiated) { [weak self] in
             await self?.runEmbeddedSubtitleReader(
                 url: url, reader: reader, formatHint: formatHint,
                 headers: headers, streamIndex: streamIndex, startAt: startAt,
-                videoWidth: w, videoHeight: h
+                videoWidth: w, videoHeight: h, preserveASSMarkup: preserveASS
             )
         }
     }
@@ -2253,13 +2972,32 @@ public final class AetherEngine: ObservableObject {
     /// MKV demuxer's cue index is loaded before the real seek), then
     /// seeks slightly before the requested start time and streams
     /// subtitle packets through an `EmbeddedSubtitleDecoder`, emitting
-    /// cues back into the engine on the main actor.
+    /// cues back into the engine on the main actor. The loop paces
+    /// itself against the playhead (`embeddedSubtitleReadAheadSeconds`)
+    /// instead of racing to EOF; see the constant's doc for why.
     nonisolated private func runEmbeddedSubtitleReader(
         url: URL, reader: IOReader?, formatHint: String?,
         headers: [String: String], streamIndex: Int32, startAt: Double,
-        videoWidth: Int32, videoHeight: Int32
+        videoWidth: Int32, videoHeight: Int32, preserveASSMarkup: Bool = false
     ) async {
         let demuxer = Demuxer()
+        // Register for abort: Task.cancel() is only observed BETWEEN
+        // readPacket calls, but a side demuxer blocked inside the AVIO
+        // reconnect loop against a stalled source survived stop()/track
+        // switches and kept its connection reconnecting into the next
+        // session, the same orphan class the probe-abort hook fixed for
+        // load(). markClosed (from the cancel sites) makes the blocked
+        // read return promptly.
+        await MainActor.run { [weak self] in
+            self?.activeSubtitleSideDemuxer = demuxer
+        }
+        defer {
+            Task { @MainActor [weak self, weak demuxer] in
+                if let self, let demuxer, self.activeSubtitleSideDemuxer === demuxer {
+                    self.activeSubtitleSideDemuxer = nil
+                }
+            }
+        }
         do {
             if let reader = reader {
                 try demuxer.open(reader: reader, formatHint: formatHint)
@@ -2270,6 +3008,9 @@ public final class AetherEngine: ObservableObject {
             EngineLog.emit("[AetherEngine] embedded subtitle open failed: \(error)", category: .engine)
             reader?.close()
             await MainActor.run { [weak self] in
+                // Stale-task guard: a cancelled reader (track switch in
+                // flight) must not clear the SUCCESSOR's loading spinner.
+                guard !Task.isCancelled else { return }
                 self?.isLoadingSubtitles = false
             }
             return
@@ -2303,11 +3044,15 @@ public final class AetherEngine: ObservableObject {
               let decoder = EmbeddedSubtitleDecoder(
                   stream: stream,
                   sourceVideoWidth: videoWidth,
-                  sourceVideoHeight: videoHeight
+                  sourceVideoHeight: videoHeight,
+                  preserveASSMarkup: preserveASSMarkup
               )
         else {
             EngineLog.emit("[AetherEngine] embedded subtitle decoder open failed for stream=\(streamIndex)", category: .engine)
             await MainActor.run { [weak self] in
+                // Stale-task guard: a cancelled reader (track switch in
+                // flight) must not clear the SUCCESSOR's loading spinner.
+                guard !Task.isCancelled else { return }
                 self?.isLoadingSubtitles = false
             }
             return
@@ -2337,6 +3082,7 @@ public final class AetherEngine: ObservableObject {
         )
 
         await MainActor.run { [weak self] in
+            guard !Task.isCancelled else { return }
             self?.isLoadingSubtitles = false
         }
 
@@ -2345,38 +3091,101 @@ public final class AetherEngine: ObservableObject {
         var cuesEmitted = 0
         var firstCueLogged = false
 
-        while !Task.isCancelled {
+        // Playhead pacing (AetherEngine#31): track demux progress via
+        // every packet's timestamp (video/audio packets included; the
+        // subtitle stream alone is too sparse to gate on) and park the
+        // loop once it runs `embeddedSubtitleReadAheadSeconds` past
+        // the playhead. `playheadSnapshot` is refreshed lazily from
+        // the MainActor only when the threshold trips, which in steady
+        // state is a couple of hops per second at the lead boundary.
+        var playheadSnapshot = startAt
+        var parkLogged = false
+        var timeBaseCache: [Int32: AVRational] = [:]
+
+        readLoop: while !Task.isCancelled {
             guard let pkt = try? demuxer.readPacket() else {
                 break
             }
             totalPacketsRead += 1
             let streamIdx = pkt.pointee.stream_index
-            if streamIdx != streamIndex {
+
+            // Packet position in source-PTS seconds, from the packet's
+            // own stream timebase. NOPTS-valued packets don't advance
+            // the pacing clock.
+            let rawTS = pkt.pointee.pts != Int64.min ? pkt.pointee.pts : pkt.pointee.dts
+            var pktSeconds: Double?
+            if rawTS != Int64.min {
+                let ptb: AVRational
+                if let cached = timeBaseCache[streamIdx] {
+                    ptb = cached
+                } else {
+                    ptb = demuxer.stream(at: streamIdx)?.pointee.time_base
+                        ?? AVRational(num: 0, den: 1)
+                    timeBaseCache[streamIdx] = ptb
+                }
+                if ptb.num > 0, ptb.den > 0 {
+                    pktSeconds = Double(rawTS) * Double(ptb.num) / Double(ptb.den)
+                }
+            }
+
+            if streamIdx == streamIndex {
+                subtitlePacketsRead += 1
+                let pktPTS = pkt.pointee.pts
+                let event = decoder.decode(
+                    packet: pkt,
+                    streamTimeBase: tb
+                )
                 var p: UnsafeMutablePointer<AVPacket>? = pkt
                 trackedPacketFree(&p)
-                continue
-            }
-            subtitlePacketsRead += 1
-            let pktPTS = pkt.pointee.pts
-            let event = decoder.decode(
-                packet: pkt,
-                streamTimeBase: tb
-            )
-            var p: UnsafeMutablePointer<AVPacket>? = pkt
-            trackedPacketFree(&p)
-            if let event {
-                cuesEmitted += event.cues.count
-                if !firstCueLogged, let firstCue = event.cues.first {
-                    EngineLog.emit(
-                        "[AetherEngine] subtitle first cue: pktPTS=\(pktPTS) → " +
-                        "startTime=\(String(format: "%.3f", firstCue.startTime))s " +
-                        "endTime=\(String(format: "%.3f", firstCue.endTime))s",
-                        category: .engine
-                    )
-                    firstCueLogged = true
+                if let event {
+                    cuesEmitted += event.cues.count
+                    if !firstCueLogged, let firstCue = event.cues.first {
+                        EngineLog.emit(
+                            "[AetherEngine] subtitle first cue: pktPTS=\(pktPTS) → " +
+                            "startTime=\(String(format: "%.3f", firstCue.startTime))s " +
+                            "endTime=\(String(format: "%.3f", firstCue.endTime))s",
+                            category: .engine
+                        )
+                        firstCueLogged = true
+                    }
+                    await MainActor.run { [weak self] in
+                        guard !Task.isCancelled else { return }
+                        self?.applySubtitleEvent(event)
+                    }
                 }
-                await MainActor.run { [weak self] in
-                    self?.applySubtitleEvent(event)
+            } else {
+                var p: UnsafeMutablePointer<AVPacket>? = pkt
+                trackedPacketFree(&p)
+            }
+
+            // Park until the playhead catches up to within the read-
+            // ahead window. Task cancellation (track switch, seek,
+            // stop) is observed by Task.sleep, which throws
+            // immediately on a cancelled task.
+            if let pktSeconds, pktSeconds > playheadSnapshot + Self.embeddedSubtitleReadAheadSeconds {
+                while !Task.isCancelled {
+                    guard let fresh = await MainActor.run(body: { [weak self] in self?.sourceTime }) else {
+                        break readLoop
+                    }
+                    playheadSnapshot = fresh
+                    if pktSeconds <= playheadSnapshot + Self.embeddedSubtitleReadAheadSeconds {
+                        break
+                    }
+                    if !parkLogged {
+                        parkLogged = true
+                        EngineLog.emit(
+                            "[AetherEngine] embedded subtitle reader parked: " +
+                            "demuxPos=\(String(format: "%.1f", pktSeconds))s " +
+                            "playhead=\(String(format: "%.1f", playheadSnapshot))s " +
+                            "lead=\(Int(Self.embeddedSubtitleReadAheadSeconds))s",
+                            category: .engine
+                        )
+                    }
+                    do {
+                        try await Task.sleep(nanoseconds: 500_000_000)
+                    } catch {
+                        break readLoop
+                    }
                 }
             }
         }
@@ -2492,11 +3301,21 @@ public final class AetherEngine: ObservableObject {
     /// `isLoadingSubtitles` flips on for the duration so the host can
     /// show a spinner. Subsequent calls cancel any in-flight sidecar
     /// decode.
-    public func selectSidecarSubtitle(url: URL) {
+    ///
+    /// `httpHeaders`: extra headers for the subtitle fetch (WebDAV
+    /// auth and friends, #32). nil forwards the loaded session's
+    /// `LoadOptions.httpHeaders`, so a subtitle served by the same
+    /// authenticated host as the media works without repeating the
+    /// headers; pass an explicit dictionary (or `[:]`) to override.
+    public func selectSidecarSubtitle(url: URL, httpHeaders: [String: String]? = nil) {
         cancelSidecarTask()
         // Sidecar replaces any active embedded stream.
         embeddedSubtitleTask?.cancel()
         embeddedSubtitleTask = nil
+        // Unblock a side demuxer parked in a network read; cancel alone
+        // is only observed between reads (see runEmbeddedSubtitleReader).
+        activeSubtitleSideDemuxer?.markClosed()
+        activeSubtitleSideDemuxer = nil
         activeEmbeddedSubtitleStreamIndex = -1
 
         loadedSidecarURL = url
@@ -2504,10 +3323,11 @@ public final class AetherEngine: ObservableObject {
         subtitleCues = []
         isLoadingSubtitles = true
 
+        let effectiveHeaders = httpHeaders ?? loadedOptions.httpHeaders
         sidecarTask = Task { [weak self] in
             let cues: [SubtitleCue]
             do {
-                cues = try await SubtitleDecoder.decodeFile(url: url)
+                cues = try await SubtitleDecoder.decodeFile(url: url, httpHeaders: effectiveHeaders)
             } catch {
                 EngineLog.emit("[AetherEngine] sidecar decode failed: \(error)", category: .engine)
                 await MainActor.run {
@@ -2537,6 +3357,10 @@ public final class AetherEngine: ObservableObject {
         cancelSidecarTask()
         embeddedSubtitleTask?.cancel()
         embeddedSubtitleTask = nil
+        // Unblock a side demuxer parked in a network read; cancel alone
+        // is only observed between reads (see runEmbeddedSubtitleReader).
+        activeSubtitleSideDemuxer?.markClosed()
+        activeSubtitleSideDemuxer = nil
         activeEmbeddedSubtitleStreamIndex = -1
         loadedSidecarURL = nil
         isSubtitleActive = false
@@ -2608,6 +3432,9 @@ public final class AetherEngine: ObservableObject {
     ///   never settles and times out at 5 s, adding ~12 s of black-
     ///   screen latency per audio switch.
     private func stopInternal(resetDisplayCriteria: Bool = true, keepNativeHost: Bool = false, keepCustomReader: Bool = false) {
+        // Invalidate any in-flight load(): its post-await checkpoints
+        // compare against this counter and unwind when stale.
+        loadGeneration &+= 1
         // Stop AVPlayer fetching before tearing down the loopback HLS
         // server, otherwise AVPlayer's segment requests race the
         // server shutdown and produce noisy errors in the log. Display
@@ -2629,9 +3456,13 @@ public final class AetherEngine: ObservableObject {
         // currentAVPlayer sink to see a nil publish).
         memoryProbeTask?.cancel()
         memoryProbeTask = nil
+        // Abort a probe blocked in open/find_stream_info (see
+        // `inFlightProbeDemuxer`). Lock-free + idempotent; the owning
+        // load() unwinds with openFailed and clears the reference.
+        inFlightProbeDemuxer?.markClosed()
         liveTelemetrySampler?.stop()
         liveTelemetrySampler = nil
-        liveTelemetry = nil
+        diagnostics.liveTelemetry = nil
         nativeCancellables.removeAll()
         nativeHost?.tearDown()
         if !keepNativeHost {
@@ -2640,6 +3471,13 @@ public final class AetherEngine: ObservableObject {
         }
         nativeVideoSession?.stop()
         nativeVideoSession = nil
+
+        // Live scrub-thumbnail contexts die with the session.
+        let liveThumbs = liveThumbnailExtractors
+        liveThumbnailExtractors.removeAll()
+        for entry in liveThumbs {
+            Task { await entry.extractor.shutdown() }
+        }
 
         // Mirror teardown for the SW path. stop() halts the demux loop,
         // releases the decoders / synchronizer / display layer, and
@@ -2687,12 +3525,20 @@ public final class AetherEngine: ObservableObject {
         activeAudioDecoder = nil
         lastDetectedVideoCodec = AV_CODEC_ID_NONE
         playlistShiftSeconds = 0
+        liveShiftSeams.removeAll()
         nativeClockSeconds = 0
-        sourceTime = 0
+        clock.sourceTime = 0
+
+        liveWindowTimerTask?.cancel()
+        liveWindowTimerTask = nil
 
         cancelSidecarTask()
         embeddedSubtitleTask?.cancel()
         embeddedSubtitleTask = nil
+        // Unblock a side demuxer parked in a network read; cancel alone
+        // is only observed between reads (see runEmbeddedSubtitleReader).
+        activeSubtitleSideDemuxer?.markClosed()
+        activeSubtitleSideDemuxer = nil
         activeEmbeddedSubtitleStreamIndex = -1
         loadedSidecarURL = nil
         isSubtitleActive = false
@@ -2705,10 +3551,10 @@ public final class AetherEngine: ObservableObject {
         activeAudioTrackIndex = nil
         isLive = false
         liveWindow = nil
-        liveEdgeTime = 0
-        seekableLiveRange = nil
-        isAtLiveEdge = false
-        behindLiveSeconds = 0
+        clock.liveEdgeTime = 0
+        clock.seekableLiveRange = nil
+        clock.isAtLiveEdge = false
+        clock.behindLiveSeconds = 0
     }
 
     // MARK: - Memory diagnostic
@@ -2902,11 +3748,11 @@ public final class AetherEngine: ObservableObject {
 
     // MARK: - Live telemetry bridge
 
-    /// Apply a fresh `LiveTelemetry` snapshot to the `@Published` mirror.
-    /// Internal so `LiveTelemetrySampler` can write through despite the
-    /// `private(set)` on `liveTelemetry` from the public API surface.
+    /// Apply a fresh `LiveTelemetry` snapshot to the `@Published` mirror
+    /// on `diagnostics`. Kept as the single write-through point so the
+    /// sampler does not reach into `EngineDiagnostics` directly.
     func applyLiveTelemetry(_ snapshot: LiveTelemetry) {
-        liveTelemetry = snapshot
+        diagnostics.liveTelemetry = snapshot
     }
 
 
@@ -3144,6 +3990,11 @@ public final class AetherEngine: ObservableObject {
                 if self.audioAVPlayerActive || self.audioHost != nil { return }
                 guard self.state == .playing || self.state == .paused else { return }
                 self.nativeHost?.pause()
+                // The SW path must pause too: without this a SW session
+                // kept demuxing/decoding/streaming until tvOS suspended
+                // the process, while the published state already said
+                // .paused.
+                self.softwareHost?.pause()
                 self.state = .paused
             }
         }

@@ -7,7 +7,7 @@
 <p align="center">
   <b>A media player engine for Apple platforms.</b><br>
   FFmpeg demuxes. VideoToolbox decodes. AVPlayer handles Dolby Atmos.<br>
-  Video, or a lean audio-only path with system Now-Playing. You ship the UI.
+  Video, live TV with DVR timeshift, or a lean audio-only path with system Now-Playing. You ship the UI.
 </p>
 
 <p align="center">
@@ -36,22 +36,22 @@ You provide the transport bar. You provide the dropdowns. You provide the pretty
 | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
 | Containers  | MKV, MP4, WebM, MPEG-TS, AVI, OGG, FLV (demux side)                                                                         |
 | HW decode   | H.264, HEVC, HEVC Main10 via VideoToolbox in AVPlayer's HLS-fMP4 path. AV1 on devices with HW AV1 (M3+ Mac, iPhone 15 Pro+, future Apple TV chips) also routes natively |
-| SW decode   | AV1 (libavcodec/dav1d) on devices without HW AV1 — currently all Apple TVs, M1/M2 Macs, pre-A17-Pro iPhones. VP9 and VP8 (libavcodec native) unconditionally, since AVPlayer's HLS pipeline rejects the `vp09` / `vp08` CODECS attributes even where VT can HW-decode them. MPEG-4 Part 2 (XVID / DIVX / SP / ASP), MPEG-2 video, and VC-1 also route SW since AVPlayer's HLS-fMP4 pipeline does not accept them; libavcodec ships native decoders for all three. All render through `SoftwareVideoDecoder` + `AVSampleBufferDisplayLayer`. Dispatch decision lives in `AetherEngine.load`, gated per source on `VTCapabilityProbe` and codec id |
+| SW decode   | AV1 (libavcodec/dav1d) on devices without HW AV1 — currently all Apple TVs, M1/M2 Macs, pre-A17-Pro iPhones. VP9 and VP8 (libavcodec native) unconditionally, since AVPlayer's HLS pipeline rejects the `vp09` / `vp08` CODECS attributes even where VT can HW-decode them. MPEG-4 Part 2 (XVID / DIVX / SP / ASP), MPEG-2 video, and VC-1 also route SW since AVPlayer's HLS-fMP4 pipeline does not accept them; libavcodec ships native decoders for all three. All render through `SoftwareVideoDecoder` + `AVSampleBufferDisplayLayer`; interlaced sources (DVD-rip MPEG-2, SD broadcast) are deinterlaced through a persistent bwdif graph (yadif fallback) that engages on the first interlaced frame and costs nothing on progressive content. Dispatch decision lives in `AetherEngine.load`, gated per source on `VTCapabilityProbe` and codec id |
 | HDR10       | BT.2020 + PQ signaled via the HLS-fMP4 wrapper; AVPlayer hands the bitstream to the system HDR pipeline                     |
 | HDR10+      | Per-frame ST 2094-40 dynamic metadata preserved through stream-copy into the HLS-fMP4 wrapper                               |
 | Dolby Vision| HEVC P5 / P8.1 / P8.4 with `dvh1` / `hvc1` track type + `dvcC` box. AV1 P10.0 / P10.1 / P10.4 with `dav1` / `av01` track type + `dvvC` box (per Apple HLS Authoring Spec + Dolby ETSI TS 103 572). Both engage the tvOS HDMI DV handshake on DV-capable displays |
 | HLG         | Transfer function detected and signaled                                                                                     |
 | HDR to SDR  | Handled by AVPlayer / system compositor based on the connected display; no host-side tonemap                                |
-| Audio       | AAC, AC3, EAC3, FLAC, MP2, MP3, Opus, Vorbis, TrueHD, MLP, DTS, DTS-HD MA, ALAC, PCM. Codecs that stream-copy into fMP4 (AAC, AC3, EAC3, FLAC, ALAC) pass through losslessly. Non-streamable codecs route through `AudioBridge` in one of two modes (`AudioBridgeMode`): `.surroundCompat` (default, EAC3 at 128 kbps per channel — 256 kbps stereo, 768 kbps 5.1 — lossy but surround works on every modern soundbar via the bitstream tunnel) or `.lossless` (FLAC up to 7.1, lossless, needs an AVR that accepts multichannel LPCM over HDMI). |
+| Audio       | AAC, AC3, EAC3, FLAC, MP2, MP3, Opus, Vorbis, TrueHD, MLP, DTS, DTS-HD MA, ALAC, PCM. Codecs that stream-copy into fMP4 (AAC-LC, AC3, EAC3, FLAC, ALAC) pass through losslessly; HE-AAC / HE-AACv2 and LATM/LOAS-framed AAC (DVB broadcast framing) route through the bridge instead, since ADTS-style stream-copy would mis-signal their SBR payload. Non-streamable codecs route through `AudioBridge` in one of two modes (`AudioBridgeMode`): `.surroundCompat` (default, EAC3 at 128 kbps per channel — 256 kbps stereo, 768 kbps 5.1 — lossy but surround works on every modern soundbar via the bitstream tunnel) or `.lossless` (FLAC up to 7.1, lossless, needs an AVR that accepts multichannel LPCM over HDMI). |
 | Dolby Atmos | EAC3+JOC stream-copied through the HLS-fMP4 wrapper, played back by AVPlayer with Dolby MAT 2.0 unwrap downstream. TrueHD-MAT object metadata is not preserved through the bridge in either mode (FFmpeg's EAC3 encoder doesn't produce JOC, which is the Dolby-licensed Atmos-in-EAC3 extension).        |
 | Surround    | 5.1 / 7.1 with correct `AudioChannelLayout` preserved through the wrapper                                                   |
 | Audio-only  | `LoadOptions.audioOnly` routes a source into a lean audio pipeline (no loopback server, no display layer, no video producer). Native-first: whitelisted codecs hand the URL straight to a bare `AVPlayer`, the rest decode through FFmpeg into `AVSampleBufferAudioRenderer`. Persistent per-player `MPNowPlayingSession` on tvOS / iOS keeps the system Now-Playing overlay live across a background pause |
-| Subtitles   | SubRip / ASS / SSA / WebVTT / mov_text streamed inline; PGS / HDMV PGS / DVB / DVD rendered as `CGImage` with normalised position; sidecar `.srt` / `.ass` / `.vtt` URLs decoded via short-lived context |
+| Subtitles   | SubRip / ASS / SSA / WebVTT / mov_text streamed inline; PGS / HDMV PGS / DVB / DVD rendered as `CGImage` with normalised position; sidecar `.srt` / `.ass` / `.vtt` URLs decoded via short-lived context. Opt-in raw ASS markup + script header + embedded font attachments for host-side styled rendering (`preserveASSMarkup`, `ASSScriptBuilder`, `fontAttachments`) |
 | Frames      | Still-image extraction off-playback via `FrameExtractor`: `thumbnail` (nearest keyframe, downscaled, fast, for scrub previews / Recents) and `snapshot` (frame-accurate, full resolution, for user stills), both as `CGImage`. Isolated FFmpeg decode context, bounded LRU cache, idle-close lifecycle |
 | Metadata    | `MediaMetadata` parsed from the container on `load`: normalised title / artist / album / albumArtist tags plus embedded cover art. Published on the engine and carried in `SourceProbe`, so a host gets track info without its own tag parser. `aetherctl probe` prints it |
 | Seek        | Producer teardown + restart for backward / far-forward scrubs; short-range forward scrubs ride the cached segment window    |
 | Streaming   | Playback reads the source over one long-lived forward-streaming `URLSession` connection (VLC-style): bytes stream into a sliding window, a new request is issued only on a seek outside that window. Still extraction uses discrete Range chunks for random access; live transcode uses a single sequential GET |
-| Live / DVR  | Unbounded live playback with optional in-session timeshift (DVR). `LoadOptions.isLive` opts the session in; `dvrWindowSeconds` (e.g. `1800`) enables rewind. Native path (H.264 / HEVC / AV1-with-HW): a forward-only live producer cuts segments into a sliding HLS playlist served to AVPlayer; timeshift uses AVPlayer's native seekable range. Software path (AV1-without-HW / VP9 / MPEG-2 / VC-1): unbounded live with a disk-spooled `PacketRingBuffer` for rewind. Both paths share a session-relative timeline (seconds since first frame) so a host draws one scrubber regardless of backend. Engine publishes `liveEdgeTime`, `seekableLiveRange`, `isAtLiveEdge`, and `behindLiveSeconds`; `seekToLiveEdge()` snaps to the edge |
+| Live / DVR  | Unbounded live playback with optional in-session timeshift (DVR). `LoadOptions.isLive` opts the session in; `dvrWindowSeconds` (e.g. `1800`) enables rewind. Native path (H.264 / HEVC / AV1-with-HW): a forward-only live producer cuts segments into a sliding HLS playlist served to AVPlayer; timeshift uses AVPlayer's native seekable range. Software path (AV1-without-HW / VP9 / MPEG-2 / VC-1): unbounded live with a disk-spooled `PacketRingBuffer` for rewind. Both paths share a session-relative timeline (seconds since first frame) so a host draws one scrubber regardless of backend. Engine publishes `liveEdgeTime`, `seekableLiveRange`, `isAtLiveEdge`, and `behindLiveSeconds`; `seekToLiveEdge()` snaps to the edge. The live playlist advertises LL-HLS blocking reload (`CAN-BLOCK-RELOAD`) so AVPlayer receives each segment the instant it is cut; broadcast program boundaries (PTS resets, PCR wraps) are rebased onto a continuous output timeline with `#EXT-X-DISCONTINUITY` / `#EXT-X-DISCONTINUITY-SEQUENCE` bookkeeping and A/V-paired shifts; a lost live source (dead tuner, killed transcode) auto-reopens with capped backoff and resumes on the same timeline |
 | Resilience  | Direct-URL playback survives CDN stutters: a dropped connection, socket stall, or early close reconnects at the last byte delivered instead of ending playback (only the real end of file reports EOF). `429` / `503` honour `Retry-After`, expired signed URLs re-resolve against the source, and a progress-aware cap stops a dead or flapping origin from hammering the CDN. Plus background pause and a display-link aware lifecycle |
 | Custom input | Play from any byte source via the `IOReader` protocol, passed as `MediaSource.custom` to `load(source:)`: memory buffers, encrypted-at-rest archives, proprietary containers. Seekable readers work on both the native and software playback paths (forward-only readers on the software path only), with audio-track switching, background reload, embedded subtitles, and scrub preview for readers that vend a second cursor |
 
@@ -95,11 +95,23 @@ player.stop()
 
 // Observe (Combine @Published)
 player.$state         // .idle, .loading, .playing, .paused, .seeking, .error
-player.$currentTime   // AVPlayer's HLS clock (use for transport / scrub / resume)
-player.$sourceTime    // source PTS of the displayed frame (use for subtitle alignment)
 player.$duration
 player.$videoFormat   // .sdr, .hdr10, .hdr10Plus, .dolbyVision, .hlg
 player.$currentAVPlayer  // active AVPlayer, re-emitted on every reload (MPNowPlayingSession)
+
+// Time observation lives on `player.clock`, a SEPARATE ObservableObject,
+// so the ~10 Hz ticks never fire `objectWillChange` on the engine itself
+// (a SwiftUI view observing the engine for track lists / state does not
+// re-render per tick; native tvOS Menu dropdowns stay stable). Observe
+// the clock only in the leaf views that render time.
+player.clock.$currentTime   // ~10 Hz playback clock (transport / scrub / resume)
+player.clock.$sourceTime    // source PTS of the displayed frame (subtitle alignment)
+player.currentTime          // read-only polling access stays on the engine
+
+// Same split for timer-sampled diagnostics: the 1 Hz telemetry snapshot
+// lives on `player.diagnostics`, observed only by stats overlays.
+player.diagnostics.$liveTelemetry   // 1 Hz bitrate / buffer / FPS / sync snapshot
+player.liveTelemetry                // read-only polling access stays on the engine
 
 player.audioTracks    // [TrackInfo]
 player.selectAudioTrack(index: trackID)
@@ -117,6 +129,17 @@ player.clearSubtitle()
 player.$subtitleCues                           // [SubtitleCue], body is .text(String) or .image(SubtitleImage)
 player.$isSubtitleActive                       // host mirror gate
 player.$isLoadingSubtitles                     // sidecar fetch + decode in progress
+
+// ASS / SSA styling: by default the engine strips override tags and
+// emits plain text. Hosts that render ASS styling themselves opt into
+// raw event lines via LoadOptions(preserveASSMarkup: true) and read
+// the track's script header ([Script Info] + [V4+ Styles]) from
+// TrackInfo.assHeader to resolve style references.
+// ASSScriptBuilder reassembles those raw event lines + assHeader into a
+// complete script for whole-file renderers (e.g. swift-ass-renderer's
+// loadTrack(content:)), deduped by event content (real files hardcode
+// ReadOrder 0); engine.fontAttachments carries the container's embedded
+// fonts for the renderer's font dir.
 
 // Still frames, off-playback (scrub preview, snapshot, Recents thumbnail)
 let frames = player.makeFrameExtractor()           // for the currently loaded URL, or nil
@@ -143,6 +166,17 @@ final class MyArchiveReader: IOReader {
 }
 
 try await engine.load(source: .custom(MyArchiveReader(), formatHint: "mp4"))
+
+// load() returns the probe metadata it gathered anyway (discardable):
+// video size, codec, duration, tracks, container tags. nil on the
+// nativeRemoteHLS bypass or when the probe failed.
+let probe = try await engine.load(source: .custom(MyArchiveReader(), formatHint: "mp4"))
+probe?.videoWidth   // also live on the engine: engine.sourceVideoWidth / Height
+
+// One-shot probe without starting playback works for custom sources
+// too. The caller keeps reader ownership: probe() seeks/reads through
+// it and does NOT close() it; hand load() a fresh or rewound reader.
+let info = try AetherEngine.probe(source: .custom(MyArchiveReader(), formatHint: "mp4"))
 ```
 
 > **Security.** On the native path, bytes supplied by a custom `IOReader` are re-muxed to cleartext fMP4 and served via the loopback HLS cache (disk + `127.0.0.1`) to AVPlayer. This is fine for encrypted-at-rest archives (the source is decrypted in memory, never written to disk in original form), but is a cleartext exposure if the source is encrypted for content protection.
@@ -169,10 +203,12 @@ try await player.load(
     options: LoadOptions(isLive: true, dvrWindowSeconds: 1800)
 )
 
-// Drive a scrubber from the DVR range and lag indicator.
-player.$seekableLiveRange     // ClosedRange<Double>?, session-relative seconds; nil when DVR off
-player.$behindLiveSeconds     // seconds behind the live edge; 0 when at the edge
-player.$liveEdgeTime          // current live edge in session-relative seconds
+// Drive a scrubber from the DVR range and lag indicator. The live-edge
+// fields tick continuously, so they live on `player.clock` (see the
+// time-observation note above).
+player.clock.$seekableLiveRange   // ClosedRange<Double>?, session-relative seconds; nil when DVR off
+player.clock.$behindLiveSeconds   // seconds behind the live edge; 0 when at the edge
+player.clock.$liveEdgeTime        // current live edge in session-relative seconds
 
 // Snap back to live.
 await player.seekToLiveEdge()
@@ -183,7 +219,7 @@ await player.seek(to: player.liveEdgeTime - 300)    // 5 minutes back
 // isAtLiveEdge is anchored on the buffered edge and is generally false during
 // normal playback. Use seekToLiveEdge() to snap rather than waiting for this
 // flag to flip true.
-player.$isAtLiveEdge
+player.clock.$isAtLiveEdge
 ```
 
 Format coverage follows the engine's native-first / software-fallback split. H.264 / HEVC / AV1-with-HW route through the native AVPlayer pipeline; AV1-without-HW / VP9 / MPEG-2 / VC-1 route through the software pipeline with a disk-spooled `PacketRingBuffer` backing the rewind. Both paths present the same session-relative timeline to the host.
@@ -191,7 +227,7 @@ Format coverage follows the engine's native-first / software-fallback split. H.2
 Install via Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "2.0.0")
+.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "3.2.0")
 ```
 
 Two complementary samples ship in `Examples/`:
@@ -250,6 +286,48 @@ engine-driven path is the default. The engine's `apply()` runs
 synchronously inside `load(url:)`, then `waitForSwitch` blocks
 until the panel reaches the target mode or 5 s timeout, then
 `replaceCurrentItem` runs against an already-correct panel mode.
+
+### SwiftUI `Menu` in custom player chrome
+
+On tvOS 26, the focused row of an open SwiftUI `Menu` blinks whenever
+any SwiftUI render transaction runs in the hosting tree, even one fully
+contained in an unrelated leaf view (a `TimelineView(.periodic)` wall
+clock, a playbar observing `engine.clock`, a subtitle overlay).
+Minimal repro: a `Menu` next to a `TimelineView(.periodic(from: .now,
+by: 1))`, open the menu, the focused item blinks once per second. This
+is a SwiftUI issue, not an engine one; reported to Apple by an
+AetherEngine adopter (see AetherEngine#29).
+
+The engine keeps its own surfaces out of the blast radius by splitting
+every continuously ticking value off the engine's `ObservableObject`
+(`engine.clock` at ~10 Hz, `engine.diagnostics` at 1 Hz). But a player
+UI always has something ticking, so if your custom chrome needs a
+dropdown while playback runs, build the menu button in UIKit and let
+SwiftUI host it. `UIButton` with `button.menu` +
+`showsMenuAsPrimaryAction` renders the same system menu as SwiftUI's
+`Menu` (public API since tvOS 17), and a `UIViewRepresentable` wrapper
+can guarantee the open dropdown is never rebuilt:
+
+```swift
+struct TrackMenuButton: UIViewRepresentable {
+    let items: [TrackMenuItem]
+
+    func makeUIView(context: Context) -> UIButton { /* configure once */ }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        // Same-value reassignment tears down an open dropdown. Only
+        // replace the UIMenu when the items actually changed.
+        if context.coordinator.currentItems != items {
+            context.coordinator.currentItems = items
+            button.menu = buildMenu(from: items)
+        }
+    }
+}
+```
+
+SwiftUI diffing can re-run `updateUIView` as often as it likes; the
+guard means an open menu only rebuilds on a real item change. Credit
+to @ohjey for isolating the mechanism and the pattern (AetherEngine#29).
 
 ## Playback pipeline
 
@@ -334,9 +412,11 @@ Subtitle packets are routed through the same demux loop as audio and video. No s
 
 - **Text codecs** (SubRip / ASS / SSA / WebVTT / mov_text) → `SubtitleCue.body = .text(String)`. ASS dialogue headers and override blocks (`{\an8}`, `{\b1}`, ...) are stripped; `\N` becomes a real newline so the host can render with regular text layout.
 - **Bitmap codecs** (PGS / HDMV PGS / DVB / DVD) → `.image(SubtitleImage)`. The indexed pixel plane is walked through its palette, premultiplied against alpha, and wrapped as a `CGImage`. Position is normalised in `[0..1]` against the source video frame so the host scales to any on-screen rect.
-- **Sidecar files** (a separate `.srt` / `.ass` / `.vtt` URL) → `selectSidecarSubtitle(url:)` opens its own short-lived `AVFormatContext`, decodes the whole file once, atomically swaps the result into `subtitleCues`.
+- **Sidecar files** (a separate `.srt` / `.ass` / `.vtt` URL) → `selectSidecarSubtitle(url:httpHeaders:)` opens its own short-lived `AVFormatContext`, decodes the whole file once, atomically swaps the result into `subtitleCues`. The fetch forwards the session's `LoadOptions.httpHeaders` by default (WebDAV auth and friends); pass the call's own `httpHeaders` to override per fetch.
 
 A single packet that carries multiple rects (PGS often emits signs/songs at the top alongside dialogue at the bottom) becomes multiple cues at the same time range, and the host renders all of them. Cues are inserted in sorted order; backward seeks dedupe by `start|end` so the list doesn't grow on rewind.
+
+Hosts that render authored ASS styling themselves (positioning, speaker colours, karaoke) opt out of the stripping with `LoadOptions(preserveASSMarkup: true)`: cues then carry the raw event line (override tags, style references, escapes intact), `TrackInfo.assHeader` carries the track's script header (`[Script Info]` + `[V4+ Styles]`), and `engine.fontAttachments` carries the container's embedded fonts (TTF / OTF) for the renderer's font directory. `ASSScriptBuilder` reassembles raw event cues + header into a complete script for whole-file renderers such as swift-ass-renderer's `loadTrack(content:)`, hardened against real-world Matroska tracks (synthesized `[Events]` section, NUL stripping, content-keyed dedupe since real files hardcode `ReadOrder: 0`).
 
 The host stays in charge of the actual paint: text styling, overlay layout, fade transitions, position scaling against the on-screen video rect.
 
@@ -360,6 +440,8 @@ let still   = await frames.snapshot(at: 612.0)     // CGImage?, frame-accurate
 await frames.shutdown()                            // prompt teardown of the decode context
 ```
 
+HDR sources come out looking right: PQ / HLG BT.2020 frames are tone-mapped to SDR BT.709 through a zscale + tonemap libavfilter graph before the `CGImage` is built, so HDR10 / HLG / DV P8.x stills match what the user sees on screen instead of washed-out grey. (DV Profile 5 is the documented exception, see Known limitations.)
+
 `FrameExtractor` is an `actor`. Blocking FFmpeg work runs on a dedicated serial queue, never on the cooperative thread pool. The decode context opens lazily on first use; a superseded request (the common case during an active scrub) cancels the in-flight decode so the latest position wins. Results land in a bounded LRU cache (snapshots and thumbnails kept in separate stores, thumbnails bucketed by second). After 10 s idle the context closes and the cache drops automatically; the next request reopens lazily. `shutdown()` is the explicit, permanent teardown: it awaits release of the FFmpeg demuxer / codec / sws resources and refuses further work. The engine does not retain the extractor returned by `makeFrameExtractor()`; the caller owns its lifecycle.
 
 ## Architecture
@@ -367,22 +449,30 @@ await frames.shutdown()                            // prompt teardown of the dec
 ```
 Sources/AetherEngine/
 ├── AetherEngine.swift                       Public API + codec dispatch + subtitle stream decode
-├── PlayerState.swift                        PlaybackState, VideoFormat, PlaybackBackend, TrackInfo, SubtitleCue, SubtitleImage
+├── PlaybackClock.swift                      engine.clock: the ~10 Hz ticking values (currentTime, sourceTime, progress, live-edge fields) as a separate ObservableObject
+├── PlayerState.swift                        PlaybackState, VideoFormat, PlaybackBackend, LoadOptions, SourceProbe, TrackInfo, FontAttachment, MediaMetadata, SubtitleCue, SubtitleImage
 ├── Audio/
+│   ├── AudioAVPlayerHost.swift              Audio-only path: bare AVPlayer host for whitelisted codecs, owns the persistent per-player MPNowPlayingSession (tvOS / iOS)
 │   ├── AudioBridge.swift                    Native path: decode + re-encode per `AudioBridgeMode` (EAC3 5.1 default or lossless FLAC opt-in) for source codecs that can't stream-copy into fMP4
 │   ├── AudioDecoder.swift                   SW path: libavcodec → PCM → CMSampleBuffer with channel-layout tagging
-│   └── AudioOutput.swift                    SW path: AVSampleBufferAudioRenderer + Synchronizer (master clock)
+│   ├── AudioOutput.swift                    SW path: AVSampleBufferAudioRenderer + Synchronizer (master clock)
+│   └── AudioPlaybackHost.swift              Audio-only path: FFmpeg demux + decode into AVSampleBufferAudioRenderer for codecs off the whitelist
 ├── Decoder/
+│   ├── DeinterlaceFilter.swift              SW path: persistent bwdif / yadif libavfilter graph, engages on the first interlaced frame
 │   ├── EmbeddedSubtitleDecoder.swift        Inline subtitle decode from demuxed packets
 │   ├── HardwareVideoDecoder.swift           SW path: VideoToolbox HW HEVC / AV1 decoder for sources routed away from AVPlayer
 │   ├── SoftwareVideoDecoder.swift           SW path: libavcodec/dav1d → CVPixelBuffer (NV12 / P010), HDR10+ side data
 │   ├── SubtitleDecoder.swift                Sidecar URL one-shot decode (text only)
 │   └── VideoDecoderTypes.swift              DecodedFrameHandler typealias + VideoDecoderError
 ├── Demuxer/
+│   ├── AVIOProvider.swift                   Internal seam over a custom-AVIO byte source; AVIOReader and CustomIOReaderBridge both plug into the Demuxer through it
 │   ├── AVIOReader.swift                     URLSession-backed avio_alloc_context, three modes: persistent forward-streaming connection with reconnect-on-drop (playback), discrete Range chunks (still extraction), single sequential GET (live)
+│   ├── CustomIOReaderBridge.swift           Bridges a host-supplied IOReader into avio_alloc_context read / seek callbacks
 │   └── Demuxer.swift                        libavformat wrapper
 ├── Diagnostics/
+│   ├── EngineDiagnostics.swift              engine.diagnostics: timer-sampled values (liveTelemetry) as a separate ObservableObject
 │   ├── EngineLog.swift                      Gated OSLog emission
+│   ├── FFmpegLogBridge.swift                av_log_set_callback funnel: FFmpeg's internal warnings surface through EngineLog
 │   ├── LiveTelemetry.swift                  Value type emitted at 1 Hz: instant / avg bitrate, buffer, network, dropped frames, observed FPS, A/V sync gap, plus subsystem byte counters
 │   ├── LiveTelemetrySampler.swift           @MainActor 1 Hz sampler that reads existing subsystem counters and assembles LiveTelemetry snapshots
 │   └── PacketBalanceTracker.swift           Process-wide AVPacket alloc/free balance counter for leak diagnostics
@@ -394,7 +484,11 @@ Sources/AetherEngine/
 │   ├── FrameExtractor.swift                 Off-playback still extraction actor: serial decode queue, cancel-supersede, idle-close
 │   ├── FrameDecodeContext.swift             Isolated FFmpeg demux + decode + sws_scale → CGImage (thumbnail / snapshot)
 │   ├── FrameCache.swift                     Bounded LRU: mode-isolated stores, second-bucketed thumbnails
-│   └── FrameTypes.swift                     FrameMode (.thumbnail / .snapshot)
+│   ├── FrameTypes.swift                     FrameMode (.thumbnail / .snapshot)
+│   └── HDRToneMapper.swift                  zscale + tonemap libavfilter graph: HDR (PQ / HLG, BT.2020) stills → SDR BT.709
+├── IO/
+│   ├── IOReader.swift                       Public custom byte-source protocol + MediaSource (load(source:) input)
+│   └── DataIOReader.swift                   Ready-made in-memory IOReader over an immutable Data buffer
 ├── Native/
 │   ├── NativeAVPlayerHost.swift             Native path: AVPlayer host bound to the loopback HLS-fMP4 URL
 │   └── SoftwarePlaybackHost.swift           SW path: demux loop + decoders + renderer + synchronizer orchestration
@@ -402,11 +496,15 @@ Sources/AetherEngine/
 │   └── HLSLocalServer.swift                 Native path: local HTTP server (127.0.0.1) serving playlist + segments
 ├── Renderer/
 │   └── SampleBufferRenderer.swift           SW path: AVSampleBufferDisplayLayer + B-frame reorder, HDR10+ attachments
+├── Subtitles/
+│   └── ASSScriptBuilder.swift               Reassembles raw ASS event cues + TrackInfo.assHeader into a complete script for whole-file renderers
 ├── Video/
 │   ├── HLSVideoEngine.swift                 Native path: session orchestrator (muxer wiring, audio cascade, DV signaling, scrub teardown)
 │   ├── HLSSegmentProducer.swift             Native path: pump loop reading from Demuxer, feeding MP4SegmentMuxer, cutting fragments at segment-plan boundaries
+│   ├── LiveWindow.swift                     Live path: session-relative DVR timeline (seconds since first frame), shared by the native and SW live paths
 │   ├── MP4SegmentMuxer.swift                Native path: session-long fragmented-MP4 muxer (+empty_moov+default_base_moof+frag_custom+delay_moov)
 │   ├── FragmentSplitter.swift               Native path: routes mp4 muxer's avio output stream into init.mp4 (ftyp+moov) vs per-segment moof+mdat files
+│   ├── PacketRingBuffer.swift               Live path: keyframe-indexed, disk-spooled packet ring backing the SW-path DVR rewind
 │   ├── SegmentCache.swift                   Native path: producer/consumer segment store with backpressure + scrub-aware eviction
 │   └── VTCapabilityProbe.swift              AV1 system-decode probe (gates codec routing; VP9 / VP8 / MPEG-4 Part 2 / MPEG-2 / VC-1 always route SW)
 └── View/
@@ -417,7 +515,7 @@ Sources/AetherEngine/
 
 | Package                                                            | License   | Purpose                                                                  |
 | ------------------------------------------------------------------ | --------- | ------------------------------------------------------------------------ |
-| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-3.0  | Slim FFmpeg 8.1 (avcodec / avformat / avutil / swresample / swscale) for demux + HLS-fMP4 mux + AudioBridge FLAC encode + SW-path dav1d decode + sws_scale YUV → NV12 / P010 |
+| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-3.0  | Slim FFmpeg 8.1 (avcodec / avformat / avutil / swresample / swscale / avfilter + zimg) for demux + HLS-fMP4 mux + AudioBridge FLAC encode + SW-path dav1d decode + sws_scale YUV → NV12 / P010. avfilter ships a trimmed filter set: zscale + tonemap + colorspace (HDR → SDR still extraction), bwdif + yadif (SW-path deinterlacing) |
 | VideoToolbox                                                       | System    | Native path video decode (HW where available, Apple's bundled SW dav1d on iOS / macOS) |
 | AVFoundation                                                       | System    | AVPlayer + AVDisplayManager (native path); AVSampleBufferDisplayLayer + AVSampleBufferRenderSynchronizer (SW path) |
 | CoreMedia                                                          | System    | Sample descriptions, format-description tagging, CMTimebase                |
@@ -425,8 +523,9 @@ Sources/AetherEngine/
 ## aetherctl
 
 A standalone macOS CLI is shipped alongside the library for repro
-work without going through TestFlight + Apple TV. Five subcommands,
-all operating on a media source URL (`file://` or `http(s)://`):
+work without going through TestFlight + Apple TV. Nine subcommands;
+most operate on a media source URL (`file://` or `http(s)://`),
+`live` and `dvr` run against a built-in synthetic broadcast fixture:
 
 ```bash
 swift run aetherctl probe <url>          # dump container + streams + duration, exit
@@ -434,6 +533,10 @@ swift run aetherctl serve <url>          # park the engine's loopback HLS-fMP4 s
 swift run aetherctl validate <url>       # serve + run mediastreamvalidator, exit
 swift run aetherctl swdecode <url>       # open SoftwareVideoDecoder, decode N packets, report
 swift run aetherctl extract <url>        # FrameExtractor still-image extraction + leak testing
+swift run aetherctl audio <url>          # audio-only pipeline smoke test (plays N seconds)
+swift run aetherctl customio <path>      # exercise the custom IOReader path end-to-end
+swift run aetherctl live                 # live MPEG-TS session against the built-in fixture
+swift run aetherctl dvr                  # DVR rewind matrix across native + SW paths
 swift run aetherctl <url>                # alias for serve (backwards compat)
 ```
 
@@ -494,6 +597,26 @@ swift run aetherctl extract --width 480 <url>                  # keyframe thumbn
 leaks --atExit -- .build/debug/aetherctl extract --loops 8 <url>   # leak sweep
 ```
 
+`audio` plays a source through the audio-only pipeline for ten seconds
+and reports which host took it (bare AVPlayer vs the FFmpeg renderer
+path), exercising the same dispatch a music host sees.
+
+`customio` wraps a local file in a custom `IOReader` and plays it
+through `load(source:)`. `--memory` reads via `DataIOReader`,
+`--forward-only` drops the seek capability, and `--reload` /
+`--switch-audio` / `--select-subs` / `--extract` exercise the optional
+capabilities (background reload, audio-track switch, embedded
+subtitles, scrub preview) end-to-end.
+
+`live` runs a live MPEG-TS session against a built-in fixture that
+serves an endless broadcast by looping a seed `.ts` with rewritten
+timestamps. Flags simulate the failure modes the live path hardens
+against: `--drop-after N` (mid-stream connection drop + reconnect),
+`--discontinuity-at N` (program-boundary PTS / PCR jump),
+`--realtime` (1x wall-clock pacing), `--dvr-window N` (timeshift),
+`--measure-rss` (sliding-window retention). `dvr` runs the rewind
+matrix across the native and SW paths (`--path native|sw|both`).
+
 For repeatable runs, `Scripts/fetch-fixtures.sh` generates a small
 set of synthetic FFmpeg test clips in `./Fixtures/` (H.264 SDR,
 HEVC HDR10, AV1, VP9) covering both the native AVPlayer path and
@@ -505,7 +628,7 @@ go in `./Fixtures/user/` (gitignored).
 Things AetherEngine deliberately doesn't do, so you don't have to read the source to find out:
 
 - No built-in UI. No controls, no transport bar, no pretty HUD.
-- No external analytics or session reporting. A 1 Hz `@Published liveTelemetry: LiveTelemetry?` surface is provided for host UIs that want to render runtime stats locally; nothing leaves the device.
+- No external analytics or session reporting. A 1 Hz `engine.diagnostics.liveTelemetry` surface is provided for host UIs that want to render runtime stats locally; nothing leaves the device.
 - No playlist / queue management. Call `load(url:)` when you want the next one.
 - No subtitle overlay. The engine decodes packets and emits `SubtitleCue` (text or `CGImage` with normalised position); your UI paints them with whatever style and animation you want.
 - No Metal shaders. Everything renders through Apple's native display stack.
@@ -519,7 +642,7 @@ Things that work today but have a documented edge case, or are deferred behind a
 - **`.surroundCompat` audio bridge caps 7.1 sources to 5.1.** FFmpeg's EAC3 encoder currently caps at 6 channels. Once [FFmpeg PR 21668](https://github.com/FFmpeg/FFmpeg/pull/21668) lands the cap and the dynamic bitrate auto-scale to 1024 kbps engage without a code change here. Use `.lossless` (FLAC) today if 7.1 matters.
 - **Manual `MPNowPlayingInfoCenter` writes race the HLS-loopback path on tvOS 26.** The combination produces a `libdispatch` race. Only `AVPlayerViewController` with its standard transport bar safely surfaces Now Playing. Hosts that need a custom transport should use `MPNowPlayingSession` against the engine's `currentAVPlayer` publisher instead of `MPNowPlayingInfoCenter.default().nowPlayingInfo`.
 - **Audio session is activated per playback, not at process launch.** The engine declares the `AVAudioSession` category (`.playback` / `.moviePlayback` / `.longFormAudio`) and multichannel support at init, but does NOT activate the session there. Activating once at launch used to pin the route to whatever the HDMI link reported at that instant: with tvOS Continuous Audio Connection off the link idles at stereo, so the launch-time activation negotiated the route to 2 channels and pinned it, downmixing non-Atmos multichannel for the whole session (AetherEngine #24). The native video path now lets the host's `AVPlayerViewController` activate the session per playback, so tvOS negotiates the route against the live sink once playback actually starts; the renderer paths (software decode, audio-only) activate it themselves. Hosts that mount the engine's bare `AVPlayerLayer` instead of an `AVPlayerViewController` should ensure the session is active at playback. A genuine sink-side ch=2 (an AVR caching its HDMI EDID incorrectly after standby) can still force a downmix; power-cycling the sink restores it. Atmos passthrough is unaffected either way because EAC3+JOC ships as MAT 2.0 over a 2-channel carrier.
-- **Live MPEG-TS sliding-window eviction and DVR rewind are implemented but pending on-device verification.** RSS bound stability and `behindLiveSeconds` accuracy under prolonged IPTV / broadcaster feeds have not yet been confirmed on physical hardware.
+- **Live MPEG-TS sliding-window eviction and DVR rewind are verified off-device, pending on-device confirmation.** The sliding playlist bounds the resident footprint (no retention growth tracking consumed bytes) and `behindLiveSeconds` is stable at real-time pacing, both measured via the `aetherctl` harness. Confirmation on Apple TV with a real broadcast feed (where the tvOS jetsam budget and real tuner timing apply) is still recommended before relying on it in production.
 - **AV1 on Apple TV is software-decoded.** No current Apple TV chip ships HW AV1. The `SoftwarePlaybackHost` + dav1d path handles it, but CPU use is meaningfully higher than HW HEVC. On iOS 17+ / macOS 14+ AV1 routes through Apple's HW pipeline transparently. Future Apple TV chips with HW AV1 will be picked up automatically by `VTCapabilityProbe`.
 - **AV1 Dolby Vision Profile 10.0 has wrong colours when software-decoded.** dav1d / libavcodec cannot decode the proprietary DV colour space, so a Profile 10.0 source (DV-only, no fallback base layer) renders with incorrect colours on the SW path. Profiles 10.1 and 10.4 are unaffected because they carry an HDR10 / HLG base layer that the decoder reads correctly. Profile 10.0 only renders correctly through the native AVPlayer path on hosts with HW AV1 decode (M3+ Mac, iPhone 15 Pro+, future Apple TV chips); on software-decode hosts (all current Apple TVs) it is a known colour limitation.
 - **Dolby Vision Profile 5 thumbnails (FrameExtractor) have wrong colours.** `FrameExtractor` tone-maps HDR10 / HLG / DV P8.x stills correctly via its zscale + tonemap path, but DV Profile 5 is IPT-PQ with no HDR10 base layer, so the software decode the extractor uses cannot resolve its colour space (same root cause as the AV1 Profile 10.0 limitation above). Full playback of P5 is unaffected: it routes through the native AVPlayer path, which engages the display's DV pipeline.
@@ -534,13 +657,13 @@ AetherEngine uses [Semantic Versioning](https://semver.org). The public API surf
 
 `internal` types and properties are not part of the contract and may change in any release. `@testable import AetherEngine` reaches them for the package's own tests, not for production use.
 
-Pin `from: "2.0.0"` in your `Package.swift` to allow patch + minor updates while excluding breaking changes:
+Pin `from: "3.2.0"` in your `Package.swift` to allow patch + minor updates while excluding breaking changes:
 
 ```swift
-.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "2.0.0")
+.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "3.2.0")
 ```
 
-Pin to `.upToNextMinor(from: "2.0.0")` for stricter teams that prefer to opt into minor bumps explicitly. See [CHANGELOG.md](CHANGELOG.md) for the per-release index.
+Pin to `.upToNextMinor(from: "3.2.0")` for stricter teams that prefer to opt into minor bumps explicitly. See [CHANGELOG.md](CHANGELOG.md) for the per-release index.
 
 ## Requirements
 
@@ -563,6 +686,8 @@ AetherEngine is vibe-coded, designed and shipped by [Vincent Herbst](https://git
 ## Testing and feedback
 
 Big thanks to [@DrHurt](https://github.com/DrHurt) for the relentless on-device DV / HDR matrix testing in [#4](https://github.com/superuser404notfound/AetherEngine/issues/4). The empirical builds 159-172 sweeps across panel modes (SDR / HDR10 / DV) cross-matched with Match Content states exposed the timing race in `DisplayCriteriaController.waitForSwitch` that the 1.4.0 two-stage poll now fixes.
+
+Thanks to [@ohjey](https://github.com/ohjey) for the SwiftUI render-storm investigation in [#29](https://github.com/superuser404notfound/AetherEngine/issues/29): the report drove the `engine.clock` split (3.0.0), the elimination repro isolating the tvOS 26 `Menu` blink, the follow-up that caught the remaining 1 Hz publisher (`engine.diagnostics`, 3.2.0), and the UIKit menu-button pattern now documented under Host setup on tvOS.
 
 ## License
 

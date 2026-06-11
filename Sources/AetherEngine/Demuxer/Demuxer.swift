@@ -72,6 +72,15 @@ public final class Demuxer: @unchecked Sendable {
         avioProvider?.isSeekable ?? true
     }
 
+    /// Timestamp of the AVIO reader's last unplanned reconnect (drop or
+    /// stall, not a seek). Nil for non-HTTP sources or when no drop has
+    /// occurred. The live producer correlates this with a backward
+    /// source-PTS reset to detect a server that restarted its stream
+    /// from the beginning on re-GET (see `AVIOReader.lastUnplannedReconnectAt`).
+    var lastUnplannedSourceReconnectAt: Date? {
+        (avioProvider as? AVIOReader)?.lastUnplannedReconnectAt
+    }
+
     /// Open a media URL and probe its streams.
     ///
     /// `extraHeaders` are attached to every HTTP request the AVIO
@@ -121,12 +130,14 @@ public final class Demuxer: @unchecked Sendable {
     /// Open a media source backed by a custom `IOReader` (memory buffer,
     /// encrypted archive, etc.). `formatHint` (e.g. "mp4", "matroska")
     /// disambiguates probing when no filename is available; pass nil to
-    /// probe from content only.
-    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback) throws {
+    /// probe from content only. `isLive` suppresses the duration-estimate
+    /// SEEK_END that would latch EOF on a forward-only live reader (same
+    /// fix as the URL live path, 38ad60b, now for custom sources).
+    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false) throws {
         self.openProfile = profile
         let bridge = CustomIOReaderBridge(reader: reader)
         let inputFormat: UnsafePointer<AVInputFormat>? = formatHint.flatMap { av_find_input_format($0) }
-        try openWithProvider(bridge, inputFormat: inputFormat)
+        try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
     }
 
     /// Open an HTTP(S) URL via custom AVIO context + URLSession.
@@ -138,16 +149,19 @@ public final class Demuxer: @unchecked Sendable {
             prefetchEnabled: openProfile.avioPrefetch,
             isLive: isLive
         )
-        try openWithProvider(reader)
+        try openWithProvider(reader, isLive: isLive)
     }
 
     /// Shared open path for AVIO-backed sources. Opens the provider,
     /// attaches its AVIOContext to a fresh AVFormatContext, then runs
     /// avformat_open_input + the stream probe. `inputFormat` forces a
-    /// demuxer when non-nil (custom sources with a format hint).
+    /// demuxer when non-nil (custom sources with a format hint). `isLive`
+    /// suppresses the duration-estimate SEEK_END that would latch EOF on an
+    /// unknown-length live source.
     private func openWithProvider(
         _ provider: AVIOProvider,
-        inputFormat: UnsafePointer<AVInputFormat>? = nil
+        inputFormat: UnsafePointer<AVInputFormat>? = nil,
+        isLive: Bool = false
     ) throws {
         // 1. Open the provider (HEAD probe for HTTP, alloc context for custom).
         try provider.open()
@@ -166,7 +180,7 @@ public final class Demuxer: @unchecked Sendable {
         // 3. Open input, URL is nil because pb is already set.
         var ctxPtr: UnsafeMutablePointer<AVFormatContext>? = ctx
         var opts: OpaquePointer? = nil
-        Self.applyDemuxerOptions(&opts)
+        Self.applyDemuxerOptions(&opts, isLive: isLive)
         let ret = avformat_open_input(&ctxPtr, nil, inputFormat, &opts)
         av_dict_free(&opts)
         guard ret == 0 else {
@@ -231,8 +245,21 @@ public final class Demuxer: @unchecked Sendable {
     ///                       reverted to avoid carrying an option that
     ///                       doesn't change behaviour. See
     ///                       [[project_matroska_nopts_dts]].
-    private static func applyDemuxerOptions(_ opts: inout OpaquePointer?) {
+    private static func applyDemuxerOptions(_ opts: inout OpaquePointer?, isLive: Bool = false) {
         av_dict_set(&opts, "fflags", "+genpts", 0)
+        if isLive {
+            // A live HTTP source has unknown length (Content-Length absent,
+            // fileSize == -1). libavformat's stream-info pass still tries to
+            // estimate the duration by seeking toward SEEK_END; our reader
+            // returns -1 for that seek, and the failed end-seek LATCHES
+            // `pb->eof_reached`. That sticky flag then surfaces as
+            // AVERROR_EOF from av_read_frame once the buffer drains the bytes
+            // pulled during probing (~10 s in), ending the producer pump for
+            // good even though the live feed is still streaming. Skipping the
+            // PTS-based duration estimate avoids the SEEK_END entirely, so the
+            // live source is never given a synthesized EOF.
+            av_dict_set(&opts, "skip_estimate_duration_from_pts", "1", 0)
+        }
     }
 
     /// Common stream probing after open.
@@ -400,6 +427,24 @@ public final class Demuxer: @unchecked Sendable {
         let isAtmos = (codecpar.pointee.codec_id == AV_CODEC_ID_EAC3)
             && codecpar.pointee.profile == 30
 
+        // ASS / SSA tracks carry their script header ([Script Info] +
+        // [V4+ Styles] + the [Events] format line) as codec extradata.
+        // Surface it so hosts that opt into raw ASS event lines
+        // (LoadOptions.preserveASSMarkup) can resolve style references.
+        var assHeader: String? = nil
+        let codecID = codecpar.pointee.codec_id
+        if codecID == AV_CODEC_ID_ASS || codecID == AV_CODEC_ID_SSA,
+           let extradata = codecpar.pointee.extradata,
+           codecpar.pointee.extradata_size > 0 {
+            let bytes = Data(bytes: extradata, count: Int(codecpar.pointee.extradata_size))
+            // Strip NUL bytes: MKV CodecPrivate is frequently
+            // NUL-terminated, and downstream consumers (libass parses
+            // C-string-style) silently stop at the first NUL, hiding
+            // anything a host appends after the header.
+            assHeader = String(data: bytes, encoding: .utf8)?
+                .replacingOccurrences(of: "\0", with: "")
+        }
+
         return TrackInfo(
             id: index,
             name: name,
@@ -407,8 +452,43 @@ public final class Demuxer: @unchecked Sendable {
             language: language,
             channels: channels,
             isDefault: isDefault,
-            isAtmos: isAtmos
+            isAtmos: isAtmos,
+            assHeader: assHeader
         )
+    }
+
+    /// Font files attached to the container (MKV attachment streams).
+    /// Payload bytes live in the attachment stream's codec extradata;
+    /// filename and MIME type in its stream metadata. Non-font
+    /// attachments (cover art lives on ATTACHED_PIC video streams and
+    /// never reaches here; chapters/XML attachments are filtered by
+    /// the MIME/extension check) are skipped.
+    func fontAttachmentInfos() -> [FontAttachment] {
+        guard let ctx = formatContext else { return [] }
+        var fonts: [FontAttachment] = []
+        for i in 0..<Int(ctx.pointee.nb_streams) {
+            guard let stream = ctx.pointee.streams[i],
+                  let codecpar = stream.pointee.codecpar,
+                  codecpar.pointee.codec_type == AVMEDIA_TYPE_ATTACHMENT,
+                  let extradata = codecpar.pointee.extradata,
+                  codecpar.pointee.extradata_size > 0
+            else { continue }
+            let filename = metadataValue(stream.pointee.metadata, key: "filename")
+            let mimeType = metadataValue(stream.pointee.metadata, key: "mimetype")
+            guard FontAttachment.isFontPayload(mimeType: mimeType, filename: filename) else { continue }
+            let fallbackExt: String
+            switch mimeType?.lowercased() {
+            case "font/otf", "application/vnd.ms-opentype", "application/x-font-otf": fallbackExt = "otf"
+            case "font/collection": fallbackExt = "ttc"
+            default: fallbackExt = "ttf"
+            }
+            fonts.append(FontAttachment(
+                filename: filename ?? "font-\(i).\(fallbackExt)",
+                mimeType: mimeType ?? "",
+                data: Data(bytes: extradata, count: Int(codecpar.pointee.extradata_size))
+            ))
+        }
+        return fonts
     }
 
     /// Read a metadata value from an AVDictionary.
@@ -545,6 +625,16 @@ public final class Demuxer: @unchecked Sendable {
         // Flush internal parser state after seek, prevents assertion
         // failures in matroskadec.c when reading the next packet.
         avformat_flush(ctx)
+    }
+
+    /// Fast, lock-free unblock: mark the AVIO reader closed so its read
+    /// callback returns -1 immediately and a suspended `av_read_frame`
+    /// (including one parked in the live reconnect loop) returns at once.
+    /// Frees no resources. Call this synchronously when cancelling a pump so
+    /// the pump can unwind without waiting on the (potentially slow) `close()`
+    /// teardown. Idempotent; `close()` calls it again before freeing.
+    func markClosed() {
+        avioProvider?.markClosed()
     }
 
     /// Close the format context and release resources.

@@ -79,9 +79,10 @@ public struct LoadOptions: Sendable, Equatable {
     /// runs for embedded subtitles). Use this for `Authorization`
     /// tokens, custom auth headers, or anything else the source server
     /// requires. Headers are NOT forwarded to AVPlayer (AVPlayer hits
-    /// the engine's loopback HLS server, not the source). Headers are
-    /// NOT applied to sidecar subtitle fetches via
-    /// `selectSidecarSubtitle(url:)`; that path has its own load entry.
+    /// the engine's loopback HLS server, not the source). Sidecar
+    /// subtitle fetches via `selectSidecarSubtitle(url:)` forward
+    /// these by default; pass that call's own `httpHeaders` parameter
+    /// to override per fetch (#32).
     /// Default is empty (no extra headers).
     public var httpHeaders: [String: String]
 
@@ -195,6 +196,28 @@ public struct LoadOptions: Sendable, Equatable {
     /// `isLive == false`. Default nil.
     public var dvrWindowSeconds: Double?
 
+    /// Play the URL as a native AVPlayer HLS stream directly: build an
+    /// `AVPlayerItem` from the (remote) URL and hand it to the native
+    /// `AVPlayer`, skipping the demuxer probe, the display-criteria
+    /// handshake, and the entire HLS segment-producer / muxer / loopback
+    /// stack. Use this for a live source the upstream server already
+    /// exposes as HLS (e.g. Jellyfin live `master.m3u8`): AVPlayer manages
+    /// the live edge, buffering, and reconnect natively. Same lean-bypass
+    /// shape as `audioOnly`, but for native HLS video. Pair with
+    /// `isLive: true` for the live UI surfaces. Default `false`.
+    public var nativeRemoteHLS: Bool
+
+    /// Emit ASS / SSA subtitle cues as the RAW event line (the full
+    /// `ReadOrder,Layer,Style,...,Text` payload including override
+    /// tags like `{\pos(...)}` and `\N` escapes) instead of the
+    /// engine's default plain-text extraction, which strips all
+    /// styling. Opt-in for hosts that render ASS styling themselves;
+    /// pair with `TrackInfo.assHeader` (the track's `[Script Info]` +
+    /// `[V4+ Styles]` header) to resolve style references. Only
+    /// affects tracks whose codec is ASS / SSA; SubRip / WebVTT /
+    /// bitmap tracks are untouched. Default `false` (AetherEngine#30).
+    public var preserveASSMarkup: Bool
+
     public init(
         omitCriteriaColorExtensions: Bool = false,
         suppressDisplayCriteria: Bool = false,
@@ -205,7 +228,9 @@ public struct LoadOptions: Sendable, Equatable {
         audioBridgeMode: AudioBridgeMode = .surroundCompat,
         isLive: Bool = false,
         audioOnly: Bool = false,
-        dvrWindowSeconds: Double? = nil
+        dvrWindowSeconds: Double? = nil,
+        nativeRemoteHLS: Bool = false,
+        preserveASSMarkup: Bool = false
     ) {
         self.omitCriteriaColorExtensions = omitCriteriaColorExtensions
         self.suppressDisplayCriteria = suppressDisplayCriteria
@@ -217,6 +242,8 @@ public struct LoadOptions: Sendable, Equatable {
         self.isLive = isLive
         self.audioOnly = audioOnly
         self.dvrWindowSeconds = dvrWindowSeconds
+        self.nativeRemoteHLS = nativeRemoteHLS
+        self.preserveASSMarkup = preserveASSMarkup
     }
 }
 
@@ -387,7 +414,15 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// count of the bed (typically 5.1).
     public let isAtmos: Bool
 
-    public init(id: Int, name: String, codec: String, language: String?, channels: Int = 0, isDefault: Bool, isAtmos: Bool = false) {
+    /// For ASS / SSA subtitle tracks: the script header from the
+    /// container's codec extradata (`[Script Info]`, `[V4+ Styles]`,
+    /// and the `[Events]` format line). Hosts rendering ASS styling
+    /// themselves (see `LoadOptions.preserveASSMarkup`) need it to
+    /// resolve the style names referenced by each event line. nil for
+    /// every other track kind.
+    public let assHeader: String?
+
+    public init(id: Int, name: String, codec: String, language: String?, channels: Int = 0, isDefault: Bool, isAtmos: Bool = false, assHeader: String? = nil) {
         self.id = id
         self.name = name
         self.codec = codec
@@ -395,6 +430,53 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
         self.channels = channels
         self.isDefault = isDefault
         self.isAtmos = isAtmos
+        self.assHeader = assHeader
+    }
+}
+
+/// An attached file carried by the container (MKV attachment streams),
+/// filtered to font payloads. Anime releases embed the TTF/OTF fonts
+/// their ASS styles reference; hosts that render ASS styling themselves
+/// (see `LoadOptions.preserveASSMarkup`) hand these to their renderer's
+/// font directory so the authored typography resolves (AetherEngine#30).
+public struct FontAttachment: Sendable, Equatable {
+    /// Attachment filename from the container metadata ("filename").
+    public let filename: String
+    /// MIME type from the container metadata ("mimetype"); empty when
+    /// the container does not carry one.
+    public let mimeType: String
+    /// The font file bytes.
+    public let data: Data
+
+    public init(filename: String, mimeType: String, data: Data) {
+        self.filename = filename
+        self.mimeType = mimeType
+        self.data = data
+    }
+
+    private static let fontMIMEs: Set<String> = [
+        "font/ttf", "font/otf", "font/sfnt", "font/collection",
+        "application/x-truetype-font", "application/vnd.ms-opentype",
+        "application/font-sfnt", "application/x-font-ttf",
+        "application/x-font-otf",
+    ]
+
+    private static let fontExtensions: Set<String> = ["ttf", "otf", "ttc"]
+
+    /// True when the MIME type or, as a fallback for missing / generic
+    /// MIME, the filename extension identifies a font payload.
+    static func isFontPayload(mimeType: String?, filename: String?) -> Bool {
+        if let mime = mimeType?.lowercased(), fontMIMEs.contains(mime) {
+            return true
+        }
+        if let ext = filename.flatMap({ ($0 as NSString).pathExtension.lowercased() }),
+           fontExtensions.contains(ext) {
+            // Only trust the extension when the MIME is absent or generic;
+            // a declared non-font MIME wins.
+            let mime = mimeType?.lowercased() ?? ""
+            return mime.isEmpty || mime == "application/octet-stream"
+        }
+        return false
     }
 }
 

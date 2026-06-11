@@ -47,9 +47,22 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// session with no URLCache, completes, and is dismantled via
     /// finishTasksAndInvalidate so the task pool releases its
     /// response data immediately.
-    private static func makeSessionConfig() -> URLSessionConfiguration {
+    /// `longLived: true` is for the persistent / streaming connections
+    /// that intentionally stay open for the whole playback session.
+    /// `timeoutIntervalForResource` is a TOTAL-task-lifetime ceiling
+    /// (it fires even while data is flowing), so the 60 s value that is
+    /// right for probes and chunk fetches silently killed every stream
+    /// connection at exactly t+60 s with NSURLError -1001. For VOD the
+    /// frontier reconnect papered over it (Range resume, invisible);
+    /// for live it made Jellyfin re-serve the transcode from byte 0
+    /// every minute (the source-replay retune churn on device). Idle
+    /// detection for long-lived connections is the reader's own
+    /// `connStallTimeout` machinery, not URLSession's.
+    private static func makeSessionConfig(longLived: Bool = false) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForResource = 60
+        if !longLived {
+            config.timeoutIntervalForResource = 60
+        }
         config.httpMaximumConnectionsPerHost = 2
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         // No URLCache instance — kills the in-memory cache that the
@@ -395,6 +408,17 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// under no lock; read by the same thread before the read path exits).
     private(set) var liveExhausted = false
 
+    /// Timestamp of the last UNPLANNED reconnect (connection drop or socket
+    /// stall, not a seek). The producer correlates this with a backward
+    /// source-PTS reset to detect a server that restarted its stream from
+    /// the beginning on re-GET (Jellyfin transcode respawn re-serving from
+    /// byte 0): the reader cannot see that at the byte level because the
+    /// 200-at-offset answer is indistinguishable from a legitimate "from
+    /// now" live rejoin. Demux-thread-only: written inside `readPersistent`
+    /// and read by the pump thread, which is the same thread (the AVIO read
+    /// callback executes synchronously inside `av_read_frame`).
+    private(set) var lastUnplannedReconnectAt: Date?
+
     init(url: URL, extraHeaders: [String: String] = [:], chunkSize: Int = 4 * 1024 * 1024, prefetchEnabled: Bool = true, isLive: Bool = false) {
         self.url = url
         self.extraHeaders = extraHeaders
@@ -675,13 +699,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 position += Int64(toCopy)
                 totalRead += toCopy
 
-                // Trim consumed data to prevent unbounded memory growth
-                // Keep last 1MB for potential small backward seeks
+                // Trim consumed data to prevent unbounded memory growth.
+                // Keep last 1MB for potential small backward seeks.
+                // subdata, not removeFirst: removeFirst leaves the slice's
+                // backing storage growing with total streamed bytes (see
+                // trimWindowLocked for the full mechanism).
                 streamLock.lock()
                 let consumed = Int(position - streamBytesRead)
                 if consumed > Self.streamTrimThreshold {
                     let trimAmount = consumed - Self.streamTrimThreshold
-                    streamBuffer.removeFirst(trimAmount)
+                    streamBuffer = streamBuffer.subdata(in: trimAmount..<streamBuffer.count)
                     streamBytesRead += Int64(trimAmount)
                 }
                 streamLock.unlock()
@@ -801,6 +828,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                         return totalRead > 0 ? Int32(totalRead) : -1
                     }
                     EngineLog.emit("[AVIOReader] Persistent stall at offset \(frontier), reconnecting", category: .demux)
+                    lastUnplannedReconnectAt = Date()
                     backoffBeforeReconnect(streak: unproductiveReconnects, retryAfter: 0)
                     startPersistentConnection(at: frontier)
                 }
@@ -811,7 +839,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // the response handler cancelled). Reconnect at the frontier with
             // backoff; honour Retry-After for 429/503.
             winCond.unlock()
-            if recordReconnectAndShouldGiveUp() {
+            if recordReconnectAndShouldGiveUp(status: status) {
                 EngineLog.emit("[AVIOReader] Persistent reconnect exhausted at offset \(frontier) status=\(status) (\(unproductiveReconnects) unproductive)\(isLive ? " [live source lost]" : "")", category: .demux)
                 if isLive {
                     liveExhausted = true
@@ -819,7 +847,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 }
                 return totalRead > 0 ? Int32(totalRead) : -1
             }
-            EngineLog.emit("[AVIOReader] Persistent conn ended at offset \(frontier) status=\(status), reconnecting (retryAfter=\(retryAfter)s)", category: .demux)
+            EngineLog.emit("[AVIOReader] Persistent conn ended at offset \(frontier) status=\(status), reconnecting (streak=\(unproductiveReconnects) retryAfter=\(retryAfter)s)", category: .demux)
+            lastUnplannedReconnectAt = Date()
             backoffBeforeReconnect(streak: unproductiveReconnects, retryAfter: retryAfter)
             startPersistentConnection(at: frontier)
         }
@@ -831,12 +860,28 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// the cursor exceeds the lookback by a full batch, so the front-drop
     /// runs in ~`winTrimBatch` steps instead of on every read. Caller holds
     /// `winCond`.
+    ///
+    /// The trim MUST re-base into fresh storage (`subdata`), never
+    /// `removeFirst`. `Data.removeFirst` only advances the slice's lower
+    /// bound; the backing `__DataStorage` stays addressed from its origin,
+    /// and the `count.setter` growth in `appendPersistentData` reallocates
+    /// it to fit the slice's ever-increasing upper bound. Net effect: the
+    /// allocation grows with every byte ever streamed through the
+    /// connection even though `window.count` holds at ~20 MB. On an
+    /// 80 Mbps remux this leaked ~14 MB/s into one realloc block until
+    /// jetsam (AetherEngine#31, Instruments stack: appendPersistentData →
+    /// Data count.setter → ensureUniqueBufferReference(growingTo:);
+    /// verified standalone: 512 MB streamed through a 20 MB
+    /// removeFirst-trimmed window = +513 MB footprint, subdata re-base =
+    /// +9 MB flat). `subdata` copies the live ~18 MB into a compact buffer
+    /// and releases the old storage; at the ~4 MB batch cadence that is a
+    /// few cheap memcpys per second.
     private func trimWindowLocked() {
         let behind = Int(position - winStart)
         let dropThreshold = Self.winLookback + Self.winTrimBatch
         if behind > dropThreshold {
             let drop = behind - Self.winLookback
-            window.removeFirst(drop)
+            window = window.subdata(in: drop..<window.count)
             winStart += Int64(drop)
         }
     }
@@ -856,7 +901,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// otherwise it grows. Returns true once the streak exceeds the cap, so
     /// a dead or flapping origin neither hangs the demux thread nor hammers
     /// the CDN forever. Demux-thread-only.
-    private func recordReconnectAndShouldGiveUp() -> Bool {
+    private func recordReconnectAndShouldGiveUp(status: Int = 0) -> Bool {
         let now = cumulativeBytesFetched
         if now - bytesAtLastReconnect >= Self.minReconnectProgress {
             unproductiveReconnects = 0
@@ -864,8 +909,35 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             unproductiveReconnects += 1
         }
         bytesAtLastReconnect = now
-        return unproductiveReconnects > Self.reconnectMaxUnproductive
+        // A hard HTTP error (4xx/5xx without retry semantics; 429/503
+        // carry Retry-After and stay on the normal budget) on a source
+        // that has NEVER delivered a byte is a server-side open failure,
+        // e.g. Jellyfin's ffmpeg cannot read the channel and answers 500
+        // only after its full transcode-failure latency (~15-20s per
+        // attempt). Grinding the regular budget against that costs a
+        // minute+ before the user sees an error. One retry, then out.
+        let isHardError = status >= 400 && status != 429 && status != 503
+        if now == 0 && isHardError {
+            return unproductiveReconnects > 1
+        }
+        // A source that has NEVER delivered a single byte is dead-on-arrival
+        // (hard HTTP 5xx on a live tuner, wrong URL), not a flaky-but-alive
+        // link; the full 13-attempt budget kept such opens grinding for
+        // minutes (and, before the probe-abort hook, into the next
+        // sessions). Give those up after a handful of attempts. Anything
+        // that ever produced data keeps the full progress-aware budget so
+        // mid-stream resilience is unchanged.
+        let cap = now == 0
+            ? Self.reconnectMaxUnproductiveNeverProductive
+            : Self.reconnectMaxUnproductive
+        return unproductiveReconnects > cap
     }
+
+    /// Reconnect budget for a connection that has never delivered any data
+    /// (see `recordReconnectAndShouldGiveUp`). 4 attempts ride out a
+    /// transient transcode spin-up hiccup (~10-15 s with backoff) without
+    /// grinding a dead tuner for minutes.
+    private static let reconnectMaxUnproductiveNeverProductive = 4
 
     /// Sleep before a reconnect. A productive reconnect (streak 0) retries
     /// immediately so a single clean drop doesn't stall playback; the delay
@@ -923,7 +995,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             extraHeaders: extraHeaders
         )
         let session = URLSession(
-            configuration: Self.makeSessionConfig(),
+            configuration: Self.makeSessionConfig(longLived: true),
             delegate: delegate,
             delegateQueue: nil
         )
@@ -1000,7 +1072,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         generation: Int
     ) -> Bool {
         let status = http.statusCode
-        let isOK = status == 200 || status == 206
+        var isOK = status == 200 || status == 206
         var retryAfter: TimeInterval = 0
         if status == 429 || status == 503 {
             retryAfter = Self.parseRetryAfter(http)
@@ -1010,7 +1082,25 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             connStatus = status
             connRetryAfter = retryAfter
         }
+        // VOD only: a 200 for a connection opened at offset > 0 means
+        // the server ignored the Range header and is sending the full
+        // body from byte 0; the window would label those bytes at
+        // `winStart = offset` and feed FFmpeg data from the wrong file
+        // position (silent corruption). Reject the body; the
+        // reconnect/backoff machinery turns this into an honest failure
+        // instead. LIVE is exempt: a live transcode reconnect at the
+        // frontier legitimately answers 200 with the stream "from now",
+        // the byte offset is synthetic there and continuation-by-time
+        // is exactly what the live window models.
+        let requestedOffset = (generation == connGeneration) ? winStart : 0
         winCond.unlock()
+        if status == 200 && requestedOffset > 0 && !isLive {
+            EngineLog.emit(
+                "[AVIOReader] server ignored Range (200 for offset \(requestedOffset)); rejecting body",
+                category: .demux
+            )
+            isOK = false
+        }
 
         if isOK {
             if let resolvedURL { recordResolvedURL(resolvedURL) }
@@ -1088,7 +1178,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
 
         let streamSession = URLSession(
-            configuration: Self.makeSessionConfig(),
+            configuration: Self.makeSessionConfig(longLived: true),
             delegate: delegate,
             delegateQueue: nil
         )
@@ -1374,6 +1464,21 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                         if usingCachedURL && Self.isResolvedExpiryStatus(status) {
                             invalidateResolvedURL()
                         }
+                        return nil
+                    }
+                    // VOD only: a 200 for a Range request at offset > 0
+                    // means the server ignored Range and sent the FULL
+                    // body from byte 0; storing it labeled at `offset`
+                    // would feed FFmpeg bytes from the wrong file
+                    // position (silent stream corruption). Reject; an
+                    // honest failure beats corrupt media. (Live never
+                    // uses the chunked path, but keep the guard
+                    // consistent with the persistent one.)
+                    if status == 200 && offset > 0 && !isLive {
+                        EngineLog.emit(
+                            "[AVIOReader] server ignored Range (200 for offset \(offset)); rejecting chunk",
+                            category: .demux
+                        )
                         return nil
                     }
                 }

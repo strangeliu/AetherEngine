@@ -502,7 +502,92 @@ final class AudioBridge: @unchecked Sendable {
         if let f = fifo {
             av_audio_fifo_reset(f)
         }
+        // Drop the decoder's reference frames and the resampler's delay
+        // buffer too: after a backward scrub they still hold
+        // pre-restart samples that would otherwise bleed a few ms of
+        // old-position audio into the new position (and a stale decoder
+        // frame could surface as garbage content on the rebased
+        // timeline). swr_init on a configured context re-initializes it
+        // in place, clearing the fractional-delay state.
+        if let dec = decoderCtx {
+            avcodec_flush_buffers(dec)
+        }
+        if let swr = swrCtx {
+            _ = swr_init(swr)
+        }
         rebaseFromNextSourcePTS = true
+    }
+
+    /// Live program-boundary correction. The bridge stamps its output
+    /// from the free-running `nextEncoderPTS` sample counter, which
+    /// collapses any audio splice gap sample-continuously, while the
+    /// video timeline keeps the relative gap the rebase preserved. The
+    /// producer calls this with the residual (audio gap minus video
+    /// gap, in seconds) so the bridged audio timeline reproduces the
+    /// same relationship: positive deltas advance the encoder PTS
+    /// (AVPlayer renders the gap as silence), negative ones (an audio
+    /// overlap at the splice) are clamped, the counter cannot rewind.
+    /// Called on the pump thread, same thread as `feed`. Samples still
+    /// sitting in the FIFO (< one encoder frame) are stamped post-jump;
+    /// that error is bounded by one frame (~32 ms) and one-shot.
+    /// Drain everything still buffered in the bridge at source EOF:
+    /// remaining decoder frames, the FIFO leftover (< one encoder
+    /// frame), and the encoder's internal delay. Without this the
+    /// final ~100-200 ms of audio of every VOD title were silently
+    /// dropped (the FIFO drain in `feed` only emits FULL encoder
+    /// frames, and nothing ever sent the encoder its EOF frame).
+    /// Returns the final encoded packets; the caller writes them via
+    /// the same muxer path as `feed` output. Call once, at pump EOF,
+    /// before muxer finalize. Not meaningful for live (no EOF).
+    func flush() -> [UnsafeMutablePointer<AVPacket>] {
+        guard let dec = decoderCtx, let enc = encoderCtx,
+              let swr = swrCtx, let fifoPtr = fifo else { return [] }
+        var results: [UnsafeMutablePointer<AVPacket>] = []
+
+        // 1. Drain the decoder's internal delay.
+        _ = avcodec_send_packet(dec, nil)
+        var srcFrame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
+        defer { av_frame_free(&srcFrame) }
+        if let sf = srcFrame {
+            while avcodec_receive_frame(dec, sf) >= 0 {
+                try? resampleAndPushIntoFIFO(srcFrame: sf, enc: enc, swr: swr, fifo: fifoPtr)
+            }
+        }
+
+        // 2. Encode the FIFO remainder, including the final partial
+        //    frame (requireFull: false pads/short-frames it).
+        try? drainFIFOIntoEncoder(enc: enc, fifo: fifoPtr, requireFull: false, results: &results)
+
+        // 3. Flush the encoder's internal delay.
+        _ = avcodec_send_frame(enc, nil)
+        while true {
+            guard let outPkt = trackedPacketAlloc() else { break }
+            let recvRet = avcodec_receive_packet(enc, outPkt)
+            guard recvRet >= 0 else {
+                var p: UnsafeMutablePointer<AVPacket>? = outPkt
+                trackedPacketFree(&p)
+                break
+            }
+            results.append(outPkt)
+        }
+        if !results.isEmpty {
+            EngineLog.emit(
+                "[AudioBridge] EOF flush emitted \(results.count) tail packet(s)",
+                category: .session
+            )
+        }
+        return results
+    }
+
+    func noteTimelineJump(deltaSeconds: Double) {
+        guard deltaSeconds > 0, encoderTimeBase.den > 0 else { return }
+        let samples = Int64((deltaSeconds * Double(encoderTimeBase.den)).rounded())
+        nextEncoderPTS += samples
+        EngineLog.emit(
+            "[AudioBridge] live timeline jump: +\(String(format: "%.3f", deltaSeconds))s "
+            + "(\(samples) samples) at encoder pts \(nextEncoderPTS)",
+            category: .session
+        )
     }
 
     private func cleanup() {
@@ -568,6 +653,14 @@ final class AudioBridge: @unchecked Sendable {
         let packetPts = packet.pointee.pts
 
         let sendRet = avcodec_send_packet(dec, packet)
+        if sendRet == AVERROR_INVALIDDATA_VALUE {
+            // Corrupt source packet (glitchy live MPEG-TS, broken mp2
+            // header). The decoder stays usable for the next valid packet,
+            // so skip this one rather than throwing. Throwing per-packet on
+            // a persistently corrupt stream floods the caller with caught
+            // errors (hundreds per second on a bad feed) for no benefit.
+            return results
+        }
         if sendRet < 0 && sendRet != AVERROR_EOF_VALUE {
             throw AudioBridgeError.sendPacketFailed(code: sendRet)
         }
@@ -620,6 +713,17 @@ final class AudioBridge: @unchecked Sendable {
     ) throws {
         let outNbSamples = swr_get_out_samples(swr, sf.pointee.nb_samples)
         guard outNbSamples > 0 else { return }
+
+        // Corrupt source audio (a glitchy live MPEG-TS feed, an mp2 stream
+        // with missing frame headers) can decode into a frame that reports
+        // nb_samples > 0 but carries no allocated sample buffer:
+        // extended_data points at a channel-pointer array whose entries are
+        // NULL. swr_convert then dereferences that NULL channel pointer and
+        // crashes with EXC_BAD_ACCESS at 0x0. Skip such frames; the video
+        // path already tolerates the same corruption, audio must too.
+        guard sf.pointee.nb_samples > 0,
+              let ext = sf.pointee.extended_data,
+              ext.pointee != nil else { return }
 
         let nChannels = enc.pointee.ch_layout.nb_channels
         let isPlanar = av_sample_fmt_is_planar(pcmSampleFmt) != 0
@@ -757,3 +861,8 @@ final class AudioBridge: @unchecked Sendable {
 /// for EAGAIN and a tagged sentinel for EOF.
 private let AVERROR_EAGAIN_VALUE: Int32 = -35
 private let AVERROR_EOF_VALUE: Int32 = -0x20464F45  // FFERRTAG('E','O','F',' ')
+/// `AVERROR_INVALIDDATA` = `FFERRTAG('I','N','D','A')`. Returned by a
+/// decoder fed a corrupt elementary-stream packet (e.g. a broken MPEG
+/// audio frame with a missing header, common on a glitchy live MPEG-TS
+/// source). Treated as "skip this packet", not fatal.
+private let AVERROR_INVALIDDATA_VALUE: Int32 = -0x41444E49
