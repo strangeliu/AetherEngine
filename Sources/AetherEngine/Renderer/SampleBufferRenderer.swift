@@ -12,23 +12,9 @@ final class SampleBufferRenderer: @unchecked Sendable {
 
     private(set) var displayLayer: AVSampleBufferDisplayLayer
 
-    /// Fired when the display layer instance is replaced. The host view
-    /// must swap the old sublayer out of its CALayer hierarchy and add
-    /// the new one. Required because once the layer has ping-ponged
-    /// between AVSampleBufferRenderSynchronizer and controlTimebase a
-    /// few times, Apple's "undefined behavior" warning cashes in: the
-    /// layer stays status=.rendering but silently stops consuming
-    /// frames, and no flush() can revive it. Only a fresh layer works.
-    var onLayerReplaced: ((AVSampleBufferDisplayLayer) -> Void)?
-
     /// Track the HDR output setting so we can restore it on recreated
     /// layers. Defaults match init().
     private var currentlyHDR: Bool = false
-
-    /// Track the requested video gravity so it survives the
-    /// recreate-display-layer-on-every-load() dance. The host sets it
-    /// once via `setVideoGravity` and we reapply on every fresh layer.
-    private var currentGravity: AVLayerVideoGravity = .resizeAspect
 
     /// Reorder buffer: collects frames from the decoder (which may arrive
     /// out of display order due to B-frames) and flushes them to the
@@ -49,31 +35,27 @@ final class SampleBufferRenderer: @unchecked Sendable {
     /// Cached CMVideoFormatDescription for sample-buffer wrapping.
     /// Format descriptions are expensive to create (allocation + Core
     /// Foundation refcount), cache keyed by pixel buffer dimensions +
-    /// format so we only rebuild when the stream changes.
+    /// full pixel format + colorimetry attachments so we only rebuild
+    /// when the stream actually changes (a mid-stream colorimetry
+    /// switch at identical dimensions must NOT reuse the stale
+    /// description: CMVideoFormatDescriptionCreateForImageBuffer
+    /// snapshots the color attachments at creation time).
+    ///
+    /// Guarded by `reorderLock`: written on the decoder thread in
+    /// `createSampleBuffer`, nil'd by `flush()`
+    /// from other threads.
     private var cachedFormatDesc: CMVideoFormatDescription?
-    private var cachedFormatKey: UInt64 = 0
+    private var cachedFormatKey: FormatDescriptionKey?
 
-    /// Tracks whether at least one frame has reached the display layer
-    /// since the last reset. Used by `AetherEngine.load()` to wait for
-    /// the first video frame to actually render before returning, so
-    /// callers that pause immediately after load (foreground reload)
-    /// don't freeze on an empty layer (black). Touched from both the
-    /// decoder callback thread (set) and the engine actor (read +
-    /// reset), hence the explicit lock.
-    private let firstFrameLock = NSLock()
-    nonisolated(unsafe) private var _hasRenderedFirstFrame = false
-    nonisolated var hasRenderedFirstFrame: Bool {
-        firstFrameLock.lock(); defer { firstFrameLock.unlock() }
-        return _hasRenderedFirstFrame
-    }
-
-    /// Reset the first-frame tracker. Call before waiting for the
-    /// next post-flush frame so a pre-flush frame doesn't satisfy
-    /// the wait spuriously.
-    func resetFirstFrameTracking() {
-        firstFrameLock.lock()
-        _hasRenderedFirstFrame = false
-        firstFrameLock.unlock()
+    /// See `cachedFormatDesc`. Colorimetry fields are bridged Strings so
+    /// the struct stays Equatable without CF reference identity traps.
+    private struct FormatDescriptionKey: Equatable {
+        var width: Int
+        var height: Int
+        var pixelFormat: OSType
+        var primaries: String?
+        var transfer: String?
+        var matrix: String?
     }
 
     private var loggedLayerFailed = false
@@ -148,16 +130,6 @@ final class SampleBufferRenderer: @unchecked Sendable {
         return layer
     }
 
-    /// Set how the rendered video frame fills its CALayer rect.
-    /// Survives layer recreation across `load()` cycles, the renderer
-    /// caches the value and re-applies it on every fresh layer.
-    func setVideoGravity(_ gravity: AVLayerVideoGravity) {
-        currentGravity = gravity
-        displayLayer.videoGravity = gravity
-    }
-
-    var videoGravity: AVLayerVideoGravity { currentGravity }
-
     /// Opt the display layer into HDR output. Call with `true` only when
     /// the decoder is delivering HDR10/DV pixel buffers directly (no
     /// tone-map). Call with `false` (or leave at default) for SDR output
@@ -173,37 +145,6 @@ final class SampleBufferRenderer: @unchecked Sendable {
             }
             #endif
         }
-    }
-
-    /// Swap the display layer for a fresh instance. Called by
-    /// AetherEngine on every load() to avoid carrying over stale
-    /// Synchronizer/controlTimebase state across sessions, the
-    /// observed failure mode is status=.rendering but no frame
-    /// consumption, which no in-place reset can recover from.
-    /// The host view is notified via onLayerReplaced and must
-    /// remove the old sublayer and add the new one.
-    func recreateDisplayLayer() {
-        // Drop the cached format description, it's associated with
-        // the old layer's pipeline, and a new layer starts clean.
-        reorderLock.lock()
-        reorderBuffer.removeAll()
-        cachedFormatDesc = nil
-        cachedFormatKey = 0
-        reorderLock.unlock()
-
-        firstFrameLock.lock()
-        _hasRenderedFirstFrame = false
-        firstFrameLock.unlock()
-
-        let newLayer = Self.makeDisplayLayer(isHDR: currentlyHDR, gravity: currentGravity)
-        displayLayer = newLayer
-        onLayerReplaced?(newLayer)
-
-        #if DEBUG
-        enqueueCount = 0
-        loggedLayerFailed = false
-        EngineLog.emit("[Renderer] display layer recreated", category: .swPlayback)
-        #endif
     }
 
     /// After seek, drop frames with PTS before the target to prevent
@@ -260,12 +201,8 @@ final class SampleBufferRenderer: @unchecked Sendable {
         // and CMVideoFormatDescriptionCreateForImageBuffer snapshots those
         // into the description at creation time.
         cachedFormatDesc = nil
-        cachedFormatKey = 0
+        cachedFormatKey = nil
         reorderLock.unlock()
-
-        firstFrameLock.lock()
-        _hasRenderedFirstFrame = false
-        firstFrameLock.unlock()
 
         if #available(tvOS 18.0, iOS 18.0, macOS 15.0, *) {
             displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true) { }
@@ -327,13 +264,6 @@ final class SampleBufferRenderer: @unchecked Sendable {
         }
         target.enqueue(sampleBuffer)
 
-        // Mark first frame after the most recent reset. Lock-protected
-        // because flushFrame runs on the decoder callback thread while
-        // AetherEngine reads / resets this from its actor.
-        firstFrameLock.lock()
-        _hasRenderedFirstFrame = true
-        firstFrameLock.unlock()
-
         enqueueCount += 1
         // Sparse progress trail so a stall after enqueue #30 (the
         // existing log point) is distinguishable from "we just stop
@@ -354,17 +284,28 @@ final class SampleBufferRenderer: @unchecked Sendable {
     }
 
     private func createSampleBuffer(from pixelBuffer: CVPixelBuffer, pts: CMTime) -> CMSampleBuffer? {
-        // Reuse the format description unless dimensions or pixel format
+        // Reuse the format description unless the format actually
         // changed, rebuilding per frame wastes an allocation and Core
         // Foundation refcount churn in the hot path.
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        let key = (UInt64(width) << 40) | (UInt64(height) << 16) | UInt64(fmt & 0xFFFF)
+        let key = FormatDescriptionKey(
+            width: CVPixelBufferGetWidth(pixelBuffer),
+            height: CVPixelBufferGetHeight(pixelBuffer),
+            pixelFormat: CVPixelBufferGetPixelFormatType(pixelBuffer),
+            primaries: CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) as? String,
+            transfer: CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) as? String,
+            matrix: CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+        )
+
+        // Cache access under reorderLock: flush() nils the cache from other threads, and an unsynchronized strong
+        // ref read against that write is an ARC race.
+        reorderLock.lock()
+        let cachedDesc: CMVideoFormatDescription? =
+            (cachedFormatKey == key) ? cachedFormatDesc : nil
+        reorderLock.unlock()
 
         let desc: CMVideoFormatDescription
-        if let cached = cachedFormatDesc, key == cachedFormatKey {
-            desc = cached
+        if let cachedDesc {
+            desc = cachedDesc
         } else {
             var formatDesc: CMVideoFormatDescription?
             let status = CMVideoFormatDescriptionCreateForImageBuffer(
@@ -373,8 +314,10 @@ final class SampleBufferRenderer: @unchecked Sendable {
                 formatDescriptionOut: &formatDesc
             )
             guard status == noErr, let new = formatDesc else { return nil }
+            reorderLock.lock()
             cachedFormatDesc = new
             cachedFormatKey = key
+            reorderLock.unlock()
             desc = new
         }
 

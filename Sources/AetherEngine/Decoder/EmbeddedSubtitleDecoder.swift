@@ -234,10 +234,36 @@ final class EmbeddedSubtitleDecoder {
         guard endTime > startTime else { return nil }
         guard !isClearEvent || isPGS else { return nil }
 
+        // Bound the dedupe set: a long zero-seek live session with
+        // DVB/PGS subs would otherwise accumulate one key per event
+        // forever. The reset only weakens dedupe (a re-emitted duplicate
+        // renders as an identical overlay at identical times, invisible),
+        // never correctness.
+        if seenKeys.count > 4096 {
+            seenKeys.removeAll(keepingCapacity: true)
+        }
+
         // Dedupe full duplicate non-empty events; keep clear events
-        // distinct since each one trims a different previous cue.
+        // distinct since each one trims a different previous cue. The key
+        // includes the CONTENT, not just times + body count: two
+        // simultaneous speaker lines (classic anime ASS, one MKV block
+        // packet each with identical pts/duration and one text body each)
+        // are distinct events and must both survive; a times+count key
+        // collided them and silently dropped the second line.
         if !isClearEvent {
-            let key = "\(startTime)|\(endTime)|\(bodies.count)"
+            let contentKey = bodies.map { body -> String in
+                switch body {
+                case .text(let t):
+                    return "t:\(t)"
+                case .image(let img):
+                    // Bitmap cues: dimensions + position discriminate
+                    // cheaply (hashing pixels per event is not worth it;
+                    // identical-rect repeats ARE the duplicate case this
+                    // dedupe exists for).
+                    return "i:\(img.cgImage.width)x\(img.cgImage.height)@\(img.position)"
+                }
+            }.joined(separator: "\u{1F}")
+            let key = "\(startTime)|\(endTime)|\(contentKey)"
             if seenKeys.contains(key) { return nil }
             seenKeys.insert(key)
         }
@@ -259,14 +285,6 @@ final class EmbeddedSubtitleDecoder {
             isPGS: isPGS,
             pgsTrimAt: isPGS ? startTime : nil
         )
-    }
-
-    /// Reset the dedupe set + cue counter when restarting at a new
-    /// position (e.g. after a scrub). Called by HLSVideoEngine when
-    /// the producer restarts.
-    func resetState() {
-        seenKeys.removeAll(keepingCapacity: true)
-        nextCueID = 0
     }
 
     // MARK: - Codec checks
@@ -456,38 +474,9 @@ final class EmbeddedSubtitleDecoder {
     }
 
     private static func textForSubtitleRect(_ rect: UnsafeMutablePointer<AVSubtitleRect>) -> String? {
-        if let textPtr = rect.pointee.text {
-            let s = String(cString: textPtr)
-            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-        }
-        if let assPtr = rect.pointee.ass {
-            var line = String(cString: assPtr)
-            if line.hasPrefix("Dialogue: ") {
-                line.removeFirst("Dialogue: ".count)
-            }
-            // ASS dialogue layout: 9 comma-separated fields; the body
-            // is the 9th and may contain commas.
-            let parts = line.split(separator: ",", maxSplits: 8, omittingEmptySubsequences: false)
-            let raw = parts.count == 9 ? String(parts[8]) : line
-            return cleanASSBody(raw)
-        }
-        return nil
+        SubtitleRectText.plainText(for: rect)
     }
 
-    private static func cleanASSBody(_ raw: String) -> String? {
-        var s = raw
-        s = s.replacingOccurrences(of: "\\N", with: "\n")
-        s = s.replacingOccurrences(of: "\\n", with: "\n")
-        s = s.replacingOccurrences(of: "\\h", with: " ")
-        s = s.replacingOccurrences(
-            of: "\\{[^}]*\\}",
-            with: "",
-            options: .regularExpression
-        )
-        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
 
     /// Render a bitmap subtitle rect (PGS / DVB / HDMV) into a
     /// CGImage with normalised position. Walks the indexed-pixel
@@ -514,6 +503,9 @@ final class EmbeddedSubtitleDecoder {
         let width = Int(r.w)
         let height = Int(r.h)
         let stride = Int(r.linesize.0)
+        // Corrupt-input hardening: a malformed rect reporting a stride
+        // smaller than its width would read past the plane allocation.
+        guard stride >= width else { return nil }
 
         // Walk once to find the bounding box of non-zero-alpha pixels.
         // Some Blu-ray-to-MKV conversions emit PGS events as full

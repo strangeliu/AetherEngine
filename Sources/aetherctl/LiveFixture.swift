@@ -79,12 +79,6 @@ final class LiveFixture: @unchecked Sendable {
     private let seedPackets: [Data]
     /// Per-loop timestamp increment in 90 kHz ticks (PTS / DTS / PCR base).
     private let loopPeriodTicks: Int64
-    /// The lowest PTS / DTS / PCR-base value found in the seed, used so
-    /// the served stream can start near zero rather than at the seed's
-    /// intrinsic start offset (not strictly required, kept at 0 here, the
-    /// per-loop offset is what matters for monotonicity).
-    private let seedBasePTS: Int64
-
     // MARK: - Socket state
 
     private var listenFd: Int32 = -1
@@ -157,6 +151,22 @@ final class LiveFixture: @unchecked Sendable {
         label: "com.aetherengine.livefixture.accept",
         qos: .userInitiated
     )
+    /// Fixture-global wall-clock zero for the broadcast timeline. Each
+    /// connection derives its starting loop index from "now", so a
+    /// reconnecting client (e.g. after a --drop-after RST) sees the
+    /// clock having ADVANCED across the gap, like a real broadcast.
+    /// Per-connection resets to zero made reconnect tests exercise the
+    /// engine's backward-discontinuity handling instead of its
+    /// reconnect-resume behaviour.
+    private let fixtureStart = Date()
+
+    /// Highest loopIndex any connection has emitted, fixture-global.
+    /// Guarded by `stateLock`. A reconnect must start ABOVE this: the
+    /// wall-clock derivation alone only matches a paced (1x) serve; an
+    /// unpaced first connection races far ahead of real time, and a
+    /// reconnect starting at wall-clock would still jump backward.
+    private var highWaterLoopIndex: Int64 = -1
+
     private let workQueue = DispatchQueue(
         label: "com.aetherengine.livefixture.work",
         qos: .userInitiated,
@@ -191,7 +201,6 @@ final class LiveFixture: @unchecked Sendable {
         // Scan the seed for the PTS span so the per-loop offset lands the
         // next loop exactly one frame after the previous loop's last.
         let span = LiveFixture.measureTimestampSpan(packets: packets)
-        self.seedBasePTS = span.minPTS
         // loopPeriod = span + one frame interval. Falls back to a 5 s
         // period (450000 ticks) when the seed has no parseable PTS deltas.
         let frameInterval = span.frameInterval > 0 ? span.frameInterval : 3750
@@ -301,6 +310,11 @@ final class LiveFixture: @unchecked Sendable {
                 let err = errno
                 if err == EBADF || err == EINVAL { return }
                 if err == EINTR || err == EAGAIN { continue }
+                // Unexpected errno (e.g. EMFILE under fd exhaustion):
+                // say so. A silent exit leaves the fixture parked but
+                // not accepting, which looks exactly like an
+                // engine-side connect failure during debugging.
+                print("[LiveFixture] accept failed: errno=\(err); accept loop exiting")
                 return
             }
 
@@ -329,16 +343,15 @@ final class LiveFixture: @unchecked Sendable {
     /// (simulating a single recoverable drop). The next accepted connection
     /// (the reconnect) is served normally.
     private func serve(_ fd: Int32) {
-        // Track whether we own the close of this fd. The drop timer may
-        // close it first (to force RST); in that case the defer below
-        // must not double-close.
-        var fdClosedByDropTimer = false
-
+        // Close ownership: whoever removes the fd from `clientFds` (under
+        // stateLock) owns the close. The drop timer, stop(), and this
+        // defer all follow that rule, so the fd is closed exactly once
+        // and a recycled fd number can never be closed by a stale party.
         defer {
             stateLock.lock()
-            clientFds.remove(fd)
+            let owned = clientFds.remove(fd) != nil
             stateLock.unlock()
-            if !fdClosedByDropTimer {
+            if owned {
                 close(fd)
             }
         }
@@ -370,10 +383,17 @@ final class LiveFixture: @unchecked Sendable {
             let item = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.stateLock.lock()
-                let alreadyFired = self.didFireDrop
-                if !alreadyFired { self.didFireDrop = true }
+                // Claim close ownership by removing the fd from clientFds.
+                // If the connection already ended (serve()'s defer removed
+                // it), the fd number may have been recycled by a new
+                // accept(), so closing it here would kill the very
+                // reconnect this drop exists to exercise. In that case
+                // don't latch didFireDrop either: the drop re-arms on the
+                // next connection so it still fires mid-stream once.
+                let owned = !self.didFireDrop && self.clientFds.remove(fd) != nil
+                if owned { self.didFireDrop = true }
                 self.stateLock.unlock()
-                if !alreadyFired {
+                if owned {
                     print("[LiveFixture] Injecting mid-stream drop after ~\(Int(dropDelay))s (fd=\(fd))")
                     // SO_LINGER l_linger=0 causes close() to send RST.
                     var ling = Darwin.linger()
@@ -382,7 +402,6 @@ final class LiveFixture: @unchecked Sendable {
                     _ = setsockopt(fd, SOL_SOCKET, SO_LINGER,
                                    &ling, socklen_t(MemoryLayout<Darwin.linger>.size))
                     Darwin.close(fd)
-                    fdClosedByDropTimer = true
                 }
             }
             workQueue.asyncAfter(deadline: .now() + dropDelay, execute: item)
@@ -391,7 +410,17 @@ final class LiveFixture: @unchecked Sendable {
         // Per-PID continuity counter, carried across loop boundaries so the
         // seam never produces a continuity_counter discontinuity.
         var ccByPID: [Int: UInt8] = [:]
-        var loopIndex: Int64 = 0
+        // Broadcast-clock start for THIS connection: whole loops elapsed
+        // since the fixture came up (see `fixtureStart`). The pacing gate
+        // below measures against `startLoopIndex`, so only media emitted
+        // on this connection counts toward its 1x budget.
+        let wallDerived: Int64 = loopPeriodTicks > 0
+            ? Int64((Date().timeIntervalSince(fixtureStart) * 90_000.0) / Double(loopPeriodTicks))
+            : 0
+        stateLock.lock()
+        let startLoopIndex = max(wallDerived, highWaterLoopIndex + 1)
+        stateLock.unlock()
+        var loopIndex: Int64 = startLoopIndex
 
         // One-shot program-boundary discontinuity. After `discontinuityAfter`
         // seconds of serving, every subsequent packet's PTS / DTS / PCR gets
@@ -456,7 +485,7 @@ final class LiveFixture: @unchecked Sendable {
                 // lead is exceeded, which keeps overhead negligible while still
                 // holding the long-run rate.
                 if paced {
-                    let emittedMedia = Double(loopIndex) * loopPeriodSeconds
+                    let emittedMedia = Double(loopIndex - startLoopIndex) * loopPeriodSeconds
                         + (Double(packetIndex) / Double(packetsPerLoop)) * loopPeriodSeconds
                     // Serve the preroll window unpaced so the producer can
                     // establish a live window before the 1x clamp engages. Once
@@ -504,6 +533,9 @@ final class LiveFixture: @unchecked Sendable {
             }
 
             loopIndex &+= 1
+            stateLock.lock()
+            if loopIndex > highWaterLoopIndex { highWaterLoopIndex = loopIndex }
+            stateLock.unlock()
         }
     }
 
@@ -524,25 +556,24 @@ final class LiveFixture: @unchecked Sendable {
                 return false
             }
             buffer.append(contentsOf: chunk[0..<n])
-            if let end = headersTerminator(buffer) {
-                _ = end
+            if headersComplete(buffer) {
                 return true
             }
             if buffer.count > 8192 { return false }
         }
     }
 
-    private func headersTerminator(_ buf: [UInt8]) -> Int? {
-        guard buf.count >= 4 else { return nil }
+    private func headersComplete(_ buf: [UInt8]) -> Bool {
+        guard buf.count >= 4 else { return false }
         var i = 0
         while i <= buf.count - 4 {
             if buf[i] == 0x0D && buf[i + 1] == 0x0A
                 && buf[i + 2] == 0x0D && buf[i + 3] == 0x0A {
-                return i
+                return true
             }
             i += 1
         }
-        return nil
+        return false
     }
 
     /// Blocking send loop. Returns false on broken pipe / error.

@@ -276,6 +276,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private let prefetchEnabled: Bool
     private static let avioBufferSize: Int32 = 256 * 1024  // 256 KB
     private static let streamTrimThreshold = 1024 * 1024  // 1 MB, keep for small backward seeks
+    /// Streaming-mode backpressure bounds: suspend the URLSession task
+    /// once the retained buffer exceeds the high water mark, resume once
+    /// the consumer drains it below the low water mark. Without this the
+    /// delegate appended at line rate while a paused consumer read
+    /// nothing, ballooning streamBuffer by the rest of the file.
+    private static let streamHighWater = 64 * 1024 * 1024
+    private static let streamLowWater = 32 * 1024 * 1024
 
     private let bufferLock = NSLock()
     private var currentBuffer = Data()
@@ -502,6 +509,20 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var isClosed = false
     private var isFullyClosed = false
 
+    /// Streaming-mode session/task, held as fields so `markClosed()` /
+    /// `close()` can cancel the in-flight download. Without this the GET
+    /// kept streaming after teardown (endless for chunked responses with
+    /// no Content-Length) and the semaphore wait in `streamDownloadSync`
+    /// parked a prefetchQueue thread forever: one leaked connection,
+    /// URLSession, and thread per closed streaming session. Guarded by
+    /// `streamLock` (set on the prefetch queue, read from teardown threads).
+    private var streamingSession: URLSession?
+    private var streamingTask: URLSessionDataTask?
+    /// True while the streaming task is suspended for backpressure.
+    /// Guarded by `streamLock`; suspend/resume calls stay balanced
+    /// because every transition flips this flag under the lock.
+    private var streamingTaskSuspended = false
+
     /// Mark as closed without freeing resources. The AVIO read callback
     /// checks this flag and returns -1 immediately, which causes
     /// av_read_frame to return an error and unblock the demux thread.
@@ -512,6 +533,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // Wake any semaphore waits so the read callbacks can exit
         prefetchReady.signal()
         streamDataReady.signal()
+        // Streaming mode: cancel the in-flight download so the origin
+        // stops sending and the completion delegate fires, which releases
+        // the semaphore wait in streamDownloadSync.
+        streamLock.lock()
+        let sTask = streamingTask
+        let wasSuspended = streamingTaskSuspended
+        streamingTaskSuspended = false
+        streamLock.unlock()
+        if wasSuspended { sTask?.resume() }
+        sTask?.cancel()
         // Persistent mode: wake a read blocked waiting for forward data and
         // release a delivery callback blocked on backpressure. Bumping the
         // generation makes any in-flight delegate callback go stale, and the
@@ -543,7 +574,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         guard !isFullyClosed else { return }
         isFullyClosed = true
         isClosed = true
-        if context != nil {
+        if let ctx = context {
+            // avio_context_free releases the struct but NOT ctx->buffer
+            // (verified against aviobuf.c); without this av_free every
+            // demuxer open leaked the 256 KB AVIO buffer. Must free
+            // ctx.pointee.buffer, not our original av_malloc pointer:
+            // FFmpeg can realloc the buffer internally (ffio_set_buf_size).
+            av_free(ctx.pointee.buffer)
             avio_context_free(&context)
         }
         context = nil
@@ -557,8 +594,19 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         streamLock.lock()
         streamEnded = true
         streamBuffer = Data()
+        let sTask = streamingTask
+        let sSession = streamingSession
+        let wasSuspended = streamingTaskSuspended
+        streamingTaskSuspended = false
+        streamingTask = nil
+        streamingSession = nil
         streamLock.unlock()
+        if wasSuspended { sTask?.resume() }
         streamDataReady.signal()
+        // Cancel a still-running streaming download (markClosed normally
+        // already did; this covers a close() without prior markClosed).
+        sTask?.cancel()
+        sSession?.invalidateAndCancel()
 
         // Persistent mode: invalidate the live connection (stale generation
         // drops any late delivery), drop the window, and release waiters.
@@ -657,7 +705,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
                 if fetchSize <= 0 { break }
 
-                guard let data = fetchChunk(from: position, size: fetchSize) else {
+                guard let data = fetchChunk(from: position, size: fetchSize), !data.isEmpty else {
+                    // nil = transport failure (budget exhausted); EMPTY =
+                    // a 2xx response with no body, which used to refetch
+                    // the same offset forever (the retry budget only
+                    // covers transport errors).
                     break
                 }
 
@@ -669,7 +721,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             }
         }
 
-        return totalRead > 0 ? Int32(totalRead) : AVERROR_EOF_VALUE
+        return totalRead > 0 ? Int32(totalRead) : FFmpegErr.eof
     }
 
     // MARK: - Streaming Read (sequential GET)
@@ -711,17 +763,35 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     streamBuffer = streamBuffer.subdata(in: trimAmount..<streamBuffer.count)
                     streamBytesRead += Int64(trimAmount)
                 }
+                var toResume: URLSessionDataTask?
+                if streamingTaskSuspended, streamBuffer.count < Self.streamLowWater {
+                    streamingTaskSuspended = false
+                    toResume = streamingTask
+                }
                 streamLock.unlock()
+                toResume?.resume()
             } else if ended {
                 break
             } else {
+                // About to wait for data: a backpressure-suspended task
+                // would never deliver any, so resume it first (covers a
+                // forward seek whose target lies beyond the suspended
+                // frontier).
+                streamLock.lock()
+                var toResume: URLSessionDataTask?
+                if streamingTaskSuspended {
+                    streamingTaskSuspended = false
+                    toResume = streamingTask
+                }
+                streamLock.unlock()
+                toResume?.resume()
                 // Wait for more data from the streaming task
                 let timeout = streamDataReady.wait(timeout: .now() + .seconds(15))
                 if timeout == .timedOut { break }
             }
         }
 
-        return totalRead > 0 ? Int32(totalRead) : AVERROR_EOF_VALUE
+        return totalRead > 0 ? Int32(totalRead) : FFmpegErr.eof
     }
 
     // MARK: - Persistent Read (single forward-streaming connection)
@@ -800,7 +870,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // comparison.
             if !isLive && fileSize > 0 && curPosition >= fileSize {
                 winCond.unlock()
-                return totalRead > 0 ? Int32(totalRead) : AVERROR_EOF_VALUE
+                return totalRead > 0 ? Int32(totalRead) : FFmpegErr.eof
             }
 
             // Forward seek beyond the live stream's reach: reconnect at target.
@@ -1166,7 +1236,18 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             guard let self, !self.isClosed else { return }
             self.streamLock.lock()
             self.streamBuffer.append(data)
+            // Backpressure: park the transfer once the retained buffer
+            // exceeds the high water mark; readStreaming resumes it when
+            // the consumer drains below the low water mark (and before
+            // any wait, so a far-forward seek can't deadlock against a
+            // suspended producer).
+            var toSuspend: URLSessionDataTask?
+            if !self.streamingTaskSuspended, self.streamBuffer.count > Self.streamHighWater {
+                self.streamingTaskSuspended = true
+                toSuspend = self.streamingTask
+            }
             self.streamLock.unlock()
+            toSuspend?.suspend()
             self.addBytesFetched(data.count)
             self.streamDataReady.signal()
         } onComplete: { [weak self] in
@@ -1183,18 +1264,33 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             delegateQueue: nil
         )
         let task = streamSession.dataTask(with: request)
+
+        // Register BEFORE resume so a racing markClosed()/close() can
+        // cancel the task; re-check the close flag afterwards to cover a
+        // teardown that ran between the registration and the resume.
+        streamLock.lock()
+        streamingSession = streamSession
+        streamingTask = task
+        streamLock.unlock()
+
         task.resume()
+        if isClosed { task.cancel() }
 
         #if DEBUG
         EngineLog.emit("[AVIOReader] Streaming started: \(url.lastPathComponent)", category: .demux)
         #endif
 
-        // Wait until stream ends or reader is closed
+        // Wait until stream ends, errors out, or a teardown cancels the
+        // task (markClosed/close): all three fire the completion delegate.
         semaphore.wait()
 
         #if DEBUG
         EngineLog.emit("[AVIOReader] Streaming ended", category: .demux)
         #endif
+        streamLock.lock()
+        streamingSession = nil
+        streamingTask = nil
+        streamLock.unlock()
         streamSession.invalidateAndCancel()
     }
 
@@ -1306,6 +1402,18 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             }
             bufferLock.unlock()
         } else {
+            // Streaming mode: the connection is forward-only and only
+            // `streamTrimThreshold` bytes behind the cursor are retained.
+            // A backward seek below the retained window can never be
+            // served; pre-fix this path reported success and the
+            // following readStreaming then waited 15 s for data that
+            // would never arrive and collapsed into a silent EOF, with
+            // FFmpeg believing the seek had landed. Report failure
+            // instead so the demuxer treats the position as unseekable.
+            streamLock.lock()
+            let oldestRetained = streamBytesRead
+            streamLock.unlock()
+            if newPosition < oldestRetained { return -1 }
             position = newPosition
         }
 
@@ -1548,6 +1656,28 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     }
 }
 
+/// Shared redirect policy for every AVIOReader delegate: preserve the
+/// `Range` header + caller-supplied extra headers across cross-host
+/// redirects. URLSession's default behaviour strips custom request
+/// headers when a redirect changes host; without this the redirected
+/// origin (e.g. a Cloudflare CDN behind an AIOStreams proxy) sees a
+/// plain GET and either streams the whole body (busted memory) or
+/// 400s on proxies that require Range.
+private func redirectPreservingHeaders(
+    task: URLSessionTask,
+    newRequest request: URLRequest,
+    extraHeaders: [String: String]
+) -> URLRequest {
+    var updated = request
+    if let originalRange = task.originalRequest?.value(forHTTPHeaderField: "Range") {
+        updated.setValue(originalRange, forHTTPHeaderField: "Range")
+    }
+    for (name, value) in extraHeaders {
+        updated.setValue(value, forHTTPHeaderField: name)
+    }
+    return updated
+}
+
 // MARK: - Persistent Read Delegate
 
 /// Per-connection delegate for the persistent forward-streaming reader.
@@ -1570,9 +1700,7 @@ private final class PersistentReadDelegate: NSObject, URLSessionDataDelegate, @u
         self.extraHeaders = extraHeaders
     }
 
-    /// Preserve the `Range` header + caller-supplied extra headers across
-    /// cross-host redirects (URLSession strips custom headers otherwise),
-    /// same as the chunk + probe delegates.
+    /// See `redirectPreservingHeaders`.
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -1580,14 +1708,8 @@ private final class PersistentReadDelegate: NSObject, URLSessionDataDelegate, @u
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        var updated = request
-        if let originalRange = task.originalRequest?.value(forHTTPHeaderField: "Range") {
-            updated.setValue(originalRange, forHTTPHeaderField: "Range")
-        }
-        for (name, value) in extraHeaders {
-            updated.setValue(value, forHTTPHeaderField: name)
-        }
-        completionHandler(updated)
+        completionHandler(redirectPreservingHeaders(
+            task: task, newRequest: request, extraHeaders: extraHeaders))
     }
 
     func urlSession(
@@ -1652,12 +1774,7 @@ private final class ChunkFetchDelegate: NSObject, URLSessionDataDelegate, @unche
         self.extraHeaders = extraHeaders
     }
 
-    /// Preserve the `Range` header + caller-supplied extra headers on
-    /// cross-host redirects. URLSession strips custom headers when a
-    /// redirect changes host; without this the CDN sees a plain GET
-    /// instead of a partial fetch and either streams the whole body
-    /// (busted memory) or 400s on proxies that require Range. See
-    /// the same hook on `ProbeDelegate` for the original incident.
+    /// See `redirectPreservingHeaders`.
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -1665,14 +1782,8 @@ private final class ChunkFetchDelegate: NSObject, URLSessionDataDelegate, @unche
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        var updated = request
-        if let originalRange = task.originalRequest?.value(forHTTPHeaderField: "Range") {
-            updated.setValue(originalRange, forHTTPHeaderField: "Range")
-        }
-        for (name, value) in extraHeaders {
-            updated.setValue(value, forHTTPHeaderField: name)
-        }
-        completionHandler(updated)
+        completionHandler(redirectPreservingHeaders(
+            task: task, newRequest: request, extraHeaders: extraHeaders))
     }
 
     func urlSession(
@@ -1781,13 +1892,7 @@ private final class ProbeDelegate: NSObject, URLSessionDataDelegate, @unchecked 
         self.extraHeaders = extraHeaders
     }
 
-    /// Preserve the `Range` header (and the caller-supplied extra
-    /// headers) on cross-host redirects. URLSession's default
-    /// `willPerformHTTPRedirection` strips custom request headers when
-    /// the redirect changes host; without this, the redirected origin
-    /// (e.g. Cloudflare CDN behind an AIOStreams proxy) sees a regular
-    /// GET and either streams the full body or `400 Bad Request`s on
-    /// proxies that require Range.
+    /// See `redirectPreservingHeaders`.
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -1795,14 +1900,8 @@ private final class ProbeDelegate: NSObject, URLSessionDataDelegate, @unchecked 
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        var updated = request
-        if let originalRange = task.originalRequest?.value(forHTTPHeaderField: "Range") {
-            updated.setValue(originalRange, forHTTPHeaderField: "Range")
-        }
-        for (name, value) in extraHeaders {
-            updated.setValue(value, forHTTPHeaderField: name)
-        }
-        completionHandler(updated)
+        completionHandler(redirectPreservingHeaders(
+            task: task, newRequest: request, extraHeaders: extraHeaders))
     }
 
     /// Capture Content-Range total size, then cancel so the body
@@ -1848,9 +1947,6 @@ private final class ProbeDelegate: NSObject, URLSessionDataDelegate, @unchecked 
 
 // MARK: - C Callbacks
 
-/// FFmpeg AVERROR_EOF, the C macro can't be imported into Swift.
-/// FFERRTAG(0xF8,'E','O','F') = -541478725
-private let AVERROR_EOF_VALUE: Int32 = -541478725
 
 /// FFmpeg AVERROR(EIO): input/output error. Used as the terminal error
 /// code when a live source's reconnect cap is hit, so the demuxer raises
@@ -1882,14 +1978,12 @@ private func seekCallback(
 
 enum AVIOReaderError: Error, CustomStringConvertible {
     case allocationFailed
-    case httpError(code: Int)
     case noResponse
     case requestTimeout
 
     var description: String {
         switch self {
         case .allocationFailed: return "Failed to allocate AVIO buffer"
-        case .httpError(let code): return "HTTP error \(code)"
         case .noResponse: return "No response from server"
         case .requestTimeout: return "Request timed out"
         }

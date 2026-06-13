@@ -158,6 +158,69 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// The source demuxer the pump reads packets from. Owned by this
     /// producer for the session's lifetime.
     private let demuxer: Demuxer
+
+    /// Optional SECOND demuxer carrying the audio of a demuxed-audio
+    /// HLS ingest (video-only variant + separate audio rendition,
+    /// ARD-style). When non-nil, the pump pull-merges packets from both
+    /// demuxers by DTS (see `readNextSourcePacket`) and classifies audio
+    /// by ORIGIN instead of stream index: the side demuxer's stream
+    /// numbering is independent of the main demuxer's, so its audio
+    /// index can collide with the main video index. Owned by
+    /// HLSVideoEngine (which closes it in stop()); the producer only
+    /// reads from it. nil for every muxed-audio session, in which case
+    /// the pump behaves exactly as before.
+    private let sideAudioDemuxer: Demuxer?
+
+    /// One-packet lookahead per source for the dual-demuxer pull-merge.
+    /// `readNextSourcePacket` keeps both filled and yields the lower-DTS
+    /// one, so packets enter the (single) downstream pipeline in global
+    /// decode order even though they come from two independent FIFOs.
+    /// Freed in the pump's exit path when the loop breaks between fills.
+    private var mergeMainLookahead: UnsafeMutablePointer<AVPacket>?
+    private var mergeSideLookahead: UnsafeMutablePointer<AVPacket>?
+
+    /// Synthesized timestamp clock for PACKED side audio (Apple HLS
+    /// packed audio: raw ADTS AAC rendition). FFmpeg's raw "aac"
+    /// demuxer puts the stream on its own zero-based clock and never
+    /// sees Apple's ID3 PRIV program-clock anchor, so its timestamps
+    /// would break the DTS merge ordering and strand the audio gate in
+    /// the wrong clock domain. Instead the clock starts at the PRIV
+    /// timestamp (rescaled into the side stream's time base by the
+    /// engine) and advances by each packet's duration, putting the
+    /// synthesized pts/dts on the same 90 kHz program clock as the
+    /// video, exactly like a TS companion's real timestamps. Pulled out
+    /// as a struct so the accumulation is unit-testable.
+    struct PackedAudioSynthClock {
+        /// Next pts/dts to stamp, in the side audio stream's time base.
+        private(set) var nextPts: Int64
+        /// Advance for packets whose demuxer duration is missing or
+        /// zero: one AAC frame (1024 samples) in the stream time base,
+        /// computed by the engine from the stream's sample rate.
+        let fallbackDurationPts: Int64
+
+        init(startPts: Int64, fallbackDurationPts: Int64) {
+            self.nextPts = startPts
+            self.fallbackDurationPts = max(1, fallbackDurationPts)
+        }
+
+        /// Timestamp for the current packet; advances the clock by the
+        /// packet's own duration when valid, else by the fallback.
+        mutating func stamp(packetDuration: Int64) -> Int64 {
+            let pts = nextPts
+            nextPts += packetDuration > 0 ? packetDuration : fallbackDurationPts
+            return pts
+        }
+    }
+
+    /// Non-nil only for packed side-audio sessions (see the struct doc).
+    private var packedSideAudioClock: PackedAudioSynthClock?
+    /// EOF latches per merge source. The first EOF on EITHER source ends
+    /// the merged stream: a healthy live rendition never EOFs, and
+    /// draining the survivor alone would produce a silent (or frozen)
+    /// tail the engine cannot recover from. Ending the pump routes into
+    /// the same host-retune path as a main-source loss.
+    private var mergeMainEOF = false
+    private var mergeSideEOF = false
     private let videoStreamIndex: Int32
     private let videoOutputStreamIndex: Int32 = 0
     private let cache: SegmentCache
@@ -219,13 +282,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// removed once reported to keep the map bounded over a long session.
     private var liveSegmentStartByIndex: [Int: Double] = [:]
 
-    /// Fires once per finalized live segment (cut or EOF), off the pump
-    /// thread, with the segment's absolute index, measured duration in
+    /// Fires once per finalized live segment (cut or EOF), SYNCHRONOUSLY
+    /// ON the pump thread (via advanceMuxer -> reportLiveSegmentFinalized),
+    /// with the segment's absolute index, measured duration in
     /// seconds, start-PTS in seconds, and a `discontinuous` flag (true when
     /// the segment opened at a detected program-boundary PTS jump). The
     /// engine wires this to the provider's `appendLiveSegment` so the
     /// growing playlist exposes the segment, with `#EXT-X-DISCONTINUITY`
     /// prefixed on the boundary segment. Live-only; nil for VOD.
+    /// The callee must therefore be lock-safe and must not block
+    /// (appendLiveSegment is; a blocking callee would stall the pump).
     var onLiveSegmentFinalized: (@Sendable (Int, Double, Double, Bool) -> Void)?
 
     /// Live PTS-discontinuity detection. A real broadcast / IPTV feed can
@@ -451,14 +517,38 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// stats overlay can show how aggressively AVPlayer is re-priming
     /// segment requests after scrubs. Reset to 0 on every new session
     /// (each producer instance is per-session).
-    private(set) var restartCount: Int = 0
+    ///
+    /// Written on the pump thread, read by the telemetry sampler:
+    /// guarded by `packetCounterLock` like the packet counters.
+    var restartCount: Int {
+        packetCounterLock.lock()
+        defer { packetCounterLock.unlock() }
+        return _restartCount
+    }
+    private var _restartCount: Int = 0
+    func bumpRestartCount() {
+        packetCounterLock.lock()
+        _restartCount &+= 1
+        packetCounterLock.unlock()
+    }
 
     /// Most recently measured open-audio-gate vs. open-video-gate gap,
     /// in source-clock milliseconds. Already computed inline for the
     /// existing log line at the gap-detection site; stored here so the
     /// engine memprobe and the live telemetry sampler can read it
-    /// without re-deriving it.
-    private(set) var lastAVGapMs: Double = 0
+    /// without re-deriving it. Same cross-thread shape as
+    /// `restartCount`, same lock.
+    var lastAVGapMs: Double {
+        packetCounterLock.lock()
+        defer { packetCounterLock.unlock() }
+        return _lastAVGapMs
+    }
+    private var _lastAVGapMs: Double = 0
+    private func setLastAVGapMs(_ value: Double) {
+        packetCounterLock.lock()
+        _lastAVGapMs = value
+        packetCounterLock.unlock()
+    }
 
     /// Source-TB pts of the first kept video packet (= the AV_PKT_FLAG_KEY
     /// packet that opened the video gate). Used to detect and drop pre-
@@ -714,6 +804,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         videoStreamIndex: Int32,
         video: StreamConfig,
         audio: AudioConfig? = nil,
+        sideAudioDemuxer: Demuxer? = nil,
         cache: SegmentCache,
         baseIndex: Int = 0,
         targetSegmentDurationSeconds: Double = 6.0,
@@ -723,9 +814,22 @@ final class HLSSegmentProducer: @unchecked Sendable {
         desiredFirstVideoTfdtPts: Int64,
         desiredFirstAudioTfdtPts: Int64 = 0,
         segmentBoundaries: [Int64],
-        isLive: Bool = false
+        isLive: Bool = false,
+        packedSideAudioStartPts: Int64? = nil,
+        packedSideAudioFallbackDurationPts: Int64 = 0
     ) throws {
         self.demuxer = demuxer
+        self.sideAudioDemuxer = sideAudioDemuxer
+        // Packed (raw ADTS) side audio: synthesize program-clock
+        // timestamps anchored at the segment's ID3 PRIV value. TS-side
+        // sessions (startPts nil) keep using the demuxer's real
+        // program-clock timestamps.
+        if let startPts = packedSideAudioStartPts {
+            self.packedSideAudioClock = PackedAudioSynthClock(
+                startPts: startPts,
+                fallbackDurationPts: packedSideAudioFallbackDurationPts
+            )
+        }
         self.videoStreamIndex = videoStreamIndex
         self.videoConfig = video
         self.audioConfig = audio
@@ -761,15 +865,36 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // packets for the secondary audio + every PGS subtitle bitmap
         // (large per-frame payloads) that we then `continue` out of
         // the pump anyway — pure heap churn.
-        var keep: Set<Int32> = [videoStreamIndex]
-        if let audio = audio {
-            keep.insert(audio.sourceStreamIndex)
+        //
+        // Dual-demuxer sessions split the keep sets: the audio config's
+        // sourceStreamIndex numbers a stream in the SIDE demuxer, not in
+        // the main one (it could alias an unrelated main stream), so the
+        // main demuxer keeps only video and the side demuxer keeps only
+        // its audio stream.
+        if let side = sideAudioDemuxer {
+            demuxer.discardAllStreamsExcept([videoStreamIndex])
+            if let audio = audio {
+                side.discardAllStreamsExcept([audio.sourceStreamIndex])
+            }
+        } else {
+            var keep: Set<Int32> = [videoStreamIndex]
+            if let audio = audio {
+                keep.insert(audio.sourceStreamIndex)
+            }
+            demuxer.discardAllStreamsExcept(keep)
         }
-        demuxer.discardAllStreamsExcept(keep)
 
         let audioDesc = audio.map { a -> String in
             let mode = a.bridge != nil ? "bridge" : "stream-copy"
-            return " audio=\(mode) inTb=\(a.inputTimeBase.num)/\(a.inputTimeBase.den)"
+            let origin: String
+            if packedSideAudioClock != nil {
+                origin = " (side demuxer, packed synth clock start=\(packedSideAudioStartPts ?? 0))"
+            } else if sideAudioDemuxer != nil {
+                origin = " (side demuxer)"
+            } else {
+                origin = ""
+            }
+            return " audio=\(mode)\(origin) inTb=\(a.inputTimeBase.num)/\(a.inputTimeBase.den)"
         } ?? ""
         EngineLog.emit(
             "[HLSSegmentProducer] init OK (baseIndex=\(baseIndex), "
@@ -780,12 +905,6 @@ final class HLSSegmentProducer: @unchecked Sendable {
             category: .session
         )
     }
-
-    /// Map an absolute video PTS (in source video TB) to the segment
-    /// index that contains it. Returns `baseIndex` for any pts before
-    /// the first boundary (defensive: shouldn't happen post-gate);
-    /// returns the last segment index for any pts past the last
-    /// boundary.
 
     /// Live-mode segment index for a VIDEO packet. Forward-only keyframe
     /// cutter: the first keyframe opens segment `baseIndex`; a later
@@ -845,6 +964,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return Double(sourceVideoTimeBase.num) / Double(sourceVideoTimeBase.den)
     }
 
+    /// Map an absolute video PTS (in source video TB) to the segment
+    /// index that contains it. Returns `baseIndex` for any pts before
+    /// the first boundary (defensive: shouldn't happen post-gate);
+    /// returns the last segment index for any pts past the last
+    /// boundary.
     private func segmentIndex(forSourcePts pts: Int64) -> Int {
         guard !segmentBoundaries.isEmpty else { return baseIndex }
         // Callers pass POST-shift (output-timeline) values: the
@@ -953,7 +1077,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     }
                 }
             )
+            // currentMuxer is read under stateLock by the telemetry
+            // getters (muxerLifetimeFragmentBytes / muxerFragmentCuts);
+            // the write must take the same lock or the reader-side lock
+            // is useless (ARC race on the strong ref).
+            stateLock.lock()
             self.currentMuxer = muxer
+            stateLock.unlock()
             self.currentMuxerSegmentIndex = initialSegmentIndex
             return muxer
         } catch {
@@ -988,6 +1118,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
             if isLive {
                 reportLiveSegmentFinalized(index: currentMuxerSegmentIndex,
                                            nextIndex: newIdx)
+            }
+            // The cut completed but the muxer failed to open the NEXT
+            // staging file: it has no fd, so every byte of the next
+            // segment would be silently discarded. End the pump here, at
+            // the actual failure point (the completed segment above was
+            // still adopted).
+            if muxer.isWedged {
+                EngineLog.emit(
+                    "[HLSSegmentProducer] muxer wedged after seg-\(currentMuxerSegmentIndex) cut "
+                    + "(next staging fd open failed), ending pump",
+                    category: .session
+                )
+                return nil
             }
         } else {
             // A failed fragment cut leaves the muxer WITHOUT an open
@@ -1078,7 +1221,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 category: .session
             )
         }
+        // Locked for the same reason as the write in allocateMuxer: the
+        // telemetry getters read currentMuxer under stateLock.
+        stateLock.lock()
         currentMuxer = nil
+        stateLock.unlock()
         currentMuxerSegmentIndex = .min
     }
 
@@ -1146,11 +1293,127 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return true
     }
 
+    // MARK: - Dual-source pull-merge
+
+    /// Where a merged packet came from. Classification in the pump keys
+    /// off this when a side demuxer is active (see `sideAudioDemuxer`).
+    private enum PacketOrigin { case main, side }
+
+    /// Next packet for the pump, in global decode order. Single-demuxer
+    /// sessions read the main demuxer directly (the pre-merge fast
+    /// path, byte-for-byte the old behaviour). Dual-demuxer sessions
+    /// keep one lookahead per source and yield the lower DTS first,
+    /// rescaled to a common clock via each stream's time_base (both are
+    /// MPEG-TS 1/90000 in practice, but the rescale keeps the merge
+    /// correct for any pairing).
+    ///
+    /// Blocking and pacing: each underlying read blocks until that
+    /// source's ingest FIFO has bytes. Holding one lookahead per source
+    /// means the pump only ever waits for whichever rendition is
+    /// BEHIND, which naturally paces both ingests to the live rate;
+    /// both renditions come off the same CDN clock, so neither can run
+    /// unboundedly ahead. A stall on either source stalls the pump the
+    /// same way a muxed-audio stall always has.
+    ///
+    /// EOF: the FIRST source to EOF ends the merged stream (nil), even
+    /// if the other still has a lookahead pending; see the latch docs.
+    /// The unconsumed lookahead is freed by the pump's exit path. Read
+    /// errors throw through unchanged so the pump exits with the same
+    /// `.readError` reason that triggers the host-retune path today.
+    private func readNextSourcePacket() throws -> (packet: UnsafeMutablePointer<AVPacket>, origin: PacketOrigin)? {
+        guard let side = sideAudioDemuxer else {
+            guard let packet = try demuxer.readPacket() else { return nil }
+            return (packet, .main)
+        }
+        // Fill both lookaheads. Order matters for teardown: a stop()
+        // marks both demuxers closed, so neither read can block forever.
+        if mergeMainLookahead == nil, !mergeMainEOF {
+            mergeMainLookahead = try demuxer.readPacket()
+            if mergeMainLookahead == nil { mergeMainEOF = true }
+        }
+        if mergeSideLookahead == nil, !mergeSideEOF {
+            mergeSideLookahead = try side.readPacket()
+            if mergeSideLookahead == nil {
+                mergeSideEOF = true
+            } else if packedSideAudioClock != nil, let pkt = mergeSideLookahead {
+                // Stamp synthesized program-clock timestamps at the
+                // lookahead fill, BEFORE the merge compares DTS, so
+                // ordering / NOPTS repair / gates / rebase / mux all see
+                // the same values a TS companion would deliver.
+                stampPackedSideAudio(pkt)
+            }
+        }
+        guard !mergeMainEOF, !mergeSideEOF,
+              let main = mergeMainLookahead, let sidePkt = mergeSideLookahead else {
+            // Either source ended; the merged stream ends with it.
+            return nil
+        }
+        let sideTb = audioConfig?.sourceTimeBase ?? sourceVideoTimeBase
+        let sideFirst = DualSourceMergeOrder.sideFirst(
+            mainTicks: Self.mergeOrderingTicks(main),
+            mainTimeBase: sourceVideoTimeBase,
+            sideTicks: Self.mergeOrderingTicks(sidePkt),
+            sideTimeBase: sideTb
+        )
+        if sideFirst {
+            mergeSideLookahead = nil
+            return (sidePkt, .side)
+        }
+        mergeMainLookahead = nil
+        return (main, .main)
+    }
+
+    /// Ordering key for the merge: dts when valid, else pts. A packet
+    /// with NEITHER (rare demuxer glitch) keys to Int64.min so it is
+    /// yielded immediately instead of wedging the comparison; the
+    /// pump's NOPTS repair downstream handles it like any other
+    /// timestamp-less packet.
+    private static func mergeOrderingTicks(_ packet: UnsafeMutablePointer<AVPacket>) -> Int64 {
+        if packet.pointee.dts != Int64.min { return packet.pointee.dts }
+        return packet.pointee.pts
+    }
+
+    /// Overwrite a packed side-audio packet's timestamps with the
+    /// synthesized program clock. The raw "aac" demuxer's own values
+    /// (zero-based, its private 1/28224000 clock with no PRIV anchor)
+    /// are useless for the merge and the audio gate; the synth clock
+    /// puts the stream on the variant group's shared 90 kHz program
+    /// clock (rescaled into the side stream's time base), so everything
+    /// downstream of this point treats the session exactly like a
+    /// TS-companion one.
+    ///
+    /// KNOWN LIMITATION: if the VIDEO rebases on a live discontinuity,
+    /// this free-running clock does NOT jump with it; A/V sync is lost
+    /// from that boundary on (a loud warning fires at the video rebase
+    /// site). Packed-audio providers (ARD live) have no in-stream
+    /// discontinuities in practice, so this stays a documented edge
+    /// instead of carrying speculative re-anchor machinery.
+    private func stampPackedSideAudio(_ packet: UnsafeMutablePointer<AVPacket>) {
+        guard audioConfig.map({ packet.pointee.stream_index == $0.sourceStreamIndex }) ?? false,
+              var clock = packedSideAudioClock else { return }
+        let pts = clock.stamp(packetDuration: packet.pointee.duration)
+        packedSideAudioClock = clock
+        packet.pointee.pts = pts
+        packet.pointee.dts = pts
+        if packet.pointee.duration <= 0 {
+            packet.pointee.duration = clock.fallbackDurationPts
+        }
+    }
+
+    /// Free any unconsumed merge lookaheads. Called once from the
+    /// pump's exit path: the loop can break (stop / error / EOF latch)
+    /// between a fill and a yield, leaving up to one packet per source
+    /// in the lookahead slots.
+    private func freeMergeLookaheads() {
+        trackedPacketFree(&mergeMainLookahead)
+        trackedPacketFree(&mergeSideLookahead)
+    }
+
     // MARK: - Pump
 
     private func runPumpLoop() {
         if restartTargetVideoDts > Int64.min {
-            restartCount &+= 1
+            bumpRestartCount()
         }
         let pumpStart = DispatchTime.now()
         var packetsRead = 0
@@ -1167,8 +1430,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     break readLoop
                 }
 
-                guard let packet = try demuxer.readPacket() else {
-                    // EOF
+                guard let (packet, origin) = try readNextSourcePacket() else {
+                    // EOF (for dual-source sessions: EOF on EITHER source)
                     break readLoop
                 }
                 packetsRead += 1
@@ -1202,7 +1465,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 // AVPlayer's decoder at the seam), and log loudly: the
                 // full fix (versioned init.mp4 + per-discontinuity
                 // EXT-X-MAP) is gated on a real-world repro channel.
-                if isLive, packet.pointee.stream_index == videoStreamIndex {
+                if isLive, origin == .main, packet.pointee.stream_index == videoStreamIndex {
                     var sdSize: Int = 0
                     if let sd = av_packet_get_side_data(packet, AV_PKT_DATA_NEW_EXTRADATA, &sdSize),
                        sdSize > 0 {
@@ -1253,8 +1516,22 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 // seek had happened). `lastValidDts + 1` keeps the
                 // packet flowing without violating monotonicity; the
                 // next packet with a real dts re-anchors.
-                let isVideoPkt = (pktStreamIdx == videoStreamIndex)
-                let isAudioPkt = (audioConfig.map { pktStreamIdx == $0.sourceStreamIndex }) ?? false
+                // Classification is ORIGIN-aware when a side demuxer is
+                // active: the two demuxers number their streams
+                // independently, so the side audio's sourceStreamIndex can
+                // alias an unrelated main-demuxer stream (typically the
+                // video at index 0). Side packets are audio iff they carry
+                // the configured stream; main packets can never be audio in
+                // a dual-source session (the main variant is video-only).
+                // Single-demuxer sessions keep the original index checks.
+                let isVideoPkt = origin == .main && (pktStreamIdx == videoStreamIndex)
+                let isAudioPkt: Bool
+                if sideAudioDemuxer != nil {
+                    isAudioPkt = origin == .side
+                        && (audioConfig.map { pktStreamIdx == $0.sourceStreamIndex } ?? false)
+                } else {
+                    isAudioPkt = (audioConfig.map { pktStreamIdx == $0.sourceStreamIndex }) ?? false
+                }
                 if packet.pointee.dts == Int64.min {
                     let anchor: Int64 = isVideoPkt ? lastVideoSourceDts
                                       : isAudioPkt ? lastAudioSourceDts
@@ -1346,6 +1623,24 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             + "newShift=\(newShift) lastOutDts=\(lastOutputDts)",
                             category: .session
                         )
+                        if packedSideAudioClock != nil {
+                            // See stampPackedSideAudio: the synthesized
+                            // side-audio clock free-runs from the join
+                            // anchor and cannot follow this jump, so the
+                            // audio-side inherit below will never apply
+                            // (synth timestamps never leap). Expect A/V
+                            // desync from this boundary on. Packed-audio
+                            // providers have no in-stream discontinuities
+                            // in practice; this warning is the breadcrumb
+                            // if one ever does.
+                            EngineLog.emit(
+                                "[HLSSegmentProducer] WARNING: live video rebase with a "
+                                + "packed-audio synth clock active; synthesized side-audio "
+                                + "timestamps do NOT follow the jump, A/V sync is lost from "
+                                + "this boundary on",
+                                category: .session
+                            )
+                        }
                         let videoDeltaTicks = newShift - videoShiftPts
                         videoShiftPts = newShift
                         // dts-1 so the monotonic gate below is a no-op for this
@@ -1684,7 +1979,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         // AVPlayer rejected the asset with -12860 and
                         // `AVPlayerWaitingWithNoItemToPlay` followed by
                         // an indefinite stall).
-                        let isKey = (packet.pointee.flags & 0x0001) != 0   // AV_PKT_FLAG_KEY
+                        let isKey = (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
                         let targetSatisfied = restartTargetVideoDts == Int64.min
                             || (packet.pointee.dts != Int64.min && packet.pointee.dts >= restartTargetVideoDts)
                         guard isKey, targetSatisfied else {
@@ -1931,7 +2226,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         let gapMs = audioTb.den > 0
                             ? Double(gapInAudioTb) * Double(audioTb.num) * 1000.0 / Double(audioTb.den)
                             : 0
-                        self.lastAVGapMs = gapMs
+                        self.setLastAVGapMs(gapMs)
                         EngineLog.emit(
                             "[HLSSegmentProducer] audio gate open: "
                             + "actual=\(firstActualAudioDts) "
@@ -2076,8 +2371,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 // packets with the encoder's own duration set
                 // correctly, so it bypasses the look-behind. Stream-
                 // copy audio gets the same look-behind treatment as
-                // video.
-                if let audio = audioConfig, pktStreamIdx == audio.sourceStreamIndex {
+                // video. Gated on the origin-aware isAudioPkt (not a
+                // raw index compare) so a dual-source session can't
+                // route an aliasing main-stream index here.
+                if let audio = audioConfig, isAudioPkt {
                     if let bridge = audio.bridge {
                         let flacPackets: [UnsafeMutablePointer<AVPacket>]
                         do {
@@ -2089,7 +2386,21 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             )
                             continue
                         }
+                        // Symmetric with the video path: a nil muxer
+                        // (stop requested or alloc failure) ends the
+                        // pump. The old per-packet `continue` kept the
+                        // pump reading and silently dropping every
+                        // bridged frame until the next VIDEO packet
+                        // tripped the same nil. The flag drains the
+                        // remaining bridged packets (each must still be
+                        // freed) before exiting the read loop.
+                        var bridgedMuxerGone = false
                         for fp in flacPackets {
+                            var fpVar: UnsafeMutablePointer<AVPacket>? = fp
+                            if bridgedMuxerGone {
+                                trackedPacketFree(&fpVar)
+                                continue
+                            }
                             // FLAC packet pts is in audio inputTimeBase.
                             // Rescale to source video TB for the segment
                             // lookup so audio and video share one segmentation.
@@ -2108,15 +2419,18 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 fpSeg = segmentIndex(forSourcePts: fpPtsInVideoTb)
                             }
                             guard let muxer = ensureMuxer(forSegmentIndex: fpSeg) else {
-                                var fpVar: UnsafeMutablePointer<AVPacket>? = fp
                                 trackedPacketFree(&fpVar)
+                                bridgedMuxerGone = true
                                 continue
                             }
                             fp.pointee.stream_index = muxer.audioOutputStreamIndex
                             av_packet_rescale_ts(fp, audio.inputTimeBase, muxer.muxerAudioTimeBase)
                             _ = muxer.writePacket(fp)
-                            var fpVar: UnsafeMutablePointer<AVPacket>? = fp
                             trackedPacketFree(&fpVar)
+                        }
+                        if bridgedMuxerGone {
+                            exitReason = .muxerFailed
+                            break readLoop
                         }
                         continue
                     }
@@ -2177,6 +2491,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
             stateLock.unlock()
             if stopped { exitReason = .stopRequested }
         }
+
+        // Dual-source sessions: drop any unconsumed merge lookaheads
+        // (the loop can break between a fill and a yield).
+        freeMergeLookaheads()
 
         // Flush look-behind pending packets. No successor packet
         // available so duration is set from the fallback (computed
@@ -2361,4 +2679,39 @@ final class HLSSegmentProducer: @unchecked Sendable {
         trackedPacketFree(&pkt)
     }
 
+}
+
+/// Pure DTS ordering for the producer's dual-source pull-merge. Pulled
+/// out of the pump so the decision is unit-testable without demuxers:
+/// given the two lookahead packets' ordering ticks and time bases,
+/// decide whether the SIDE (audio rendition) packet is yielded before
+/// the MAIN (video variant) packet.
+enum DualSourceMergeOrder {
+
+    /// Compare in a 1/1000000 common clock (microseconds), the same
+    /// rescale convention `av_rescale_q` uses for cross-timebase
+    /// comparisons elsewhere in the engine. Both live HLS renditions
+    /// are MPEG-TS 1/90000 in practice, where the rescale is exact;
+    /// for any other pairing the rounding error is sub-microsecond,
+    /// far below frame spacing.
+    ///
+    /// Ties yield MAIN first: at equal timestamps the video packet
+    /// should lead the interleave (the muxer's segment cut decisions
+    /// key off video keyframes, and a video-first tie matches how
+    /// libavformat interleaves a muxed TS).
+    static func sideFirst(
+        mainTicks: Int64,
+        mainTimeBase: AVRational,
+        sideTicks: Int64,
+        sideTimeBase: AVRational
+    ) -> Bool {
+        // Int64.min is the "no timestamp" key (see mergeOrderingTicks):
+        // yield such a packet immediately rather than rescaling NOPTS.
+        if sideTicks == Int64.min { return true }
+        if mainTicks == Int64.min { return false }
+        let micro = AVRational(num: 1, den: 1_000_000)
+        let mainUs = av_rescale_q(mainTicks, mainTimeBase, micro)
+        let sideUs = av_rescale_q(sideTicks, sideTimeBase, micro)
+        return sideUs < mainUs
+    }
 }

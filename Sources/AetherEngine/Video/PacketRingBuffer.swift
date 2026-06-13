@@ -146,16 +146,37 @@ final class PacketRingBuffer {
     }
 
     /// All packets with `pts >= pts`, in order, with bytes read from
-    /// disk.
+    /// disk. Entries whose backing file was evicted between the index
+    /// snapshot and the off-lock read are skipped instead of failing the
+    /// whole reseed (`packet(atSeq:)` handles the identical race the
+    /// same way). Eviction only removes from the FRONT of the window, so
+    /// skipping evicted leading entries preserves the keyframe-alignment
+    /// guarantee of what remains.
     func packets(fromPts startPts: Double) throws -> [Packet] {
         lock.lock()
         let slice = entries.filter { $0.pts >= startPts }
         lock.unlock()
 
-        return try slice.map { entry in
-            let data = try Data(contentsOf: entry.fileURL, options: [.alwaysMapped, .uncached])
+        var packets = slice.compactMap { entry -> Packet? in
+            guard let data = try? Data(contentsOf: entry.fileURL, options: [.alwaysMapped, .uncached]) else {
+                return nil
+            }
             return Packet(pts: entry.pts, isKeyframe: entry.isKeyframe, isVideo: entry.isVideo, bytes: data)
         }
+        // Re-establish the keyframe alignment the caller relies on: the
+        // off-lock file reads can race eviction's deferred deletions, so
+        // the leading (keyframe) entry can be the one that failed while
+        // later doomed-but-undeleted files still read fine. Decoding
+        // would then start on a non-keyframe and artifact until the next
+        // GOP. Trim to the first video keyframe (audio-only results pass
+        // through untouched).
+        if packets.contains(where: { $0.isVideo }),
+           let kf = packets.firstIndex(where: { $0.isVideo && $0.isKeyframe }) {
+            if kf > 0 { packets.removeFirst(kf) }
+        } else if packets.contains(where: { $0.isVideo }) {
+            return []
+        }
+        return packets
     }
 
     // MARK: - Sequential consumption (live feeder)

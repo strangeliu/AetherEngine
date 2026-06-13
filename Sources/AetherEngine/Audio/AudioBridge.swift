@@ -376,6 +376,9 @@ final class AudioBridge: @unchecked Sendable {
         } else {
             av_channel_layout_default(&inLayout, nChannels)
         }
+        // copy() allocates a channel map for custom-order layouts; the
+        // stack struct must be uninit'd or that map leaks per session.
+        defer { av_channel_layout_uninit(&inLayout) }
 
         let swrRet = swr_alloc_set_opts2(
             &swrCtx,
@@ -518,18 +521,6 @@ final class AudioBridge: @unchecked Sendable {
         rebaseFromNextSourcePTS = true
     }
 
-    /// Live program-boundary correction. The bridge stamps its output
-    /// from the free-running `nextEncoderPTS` sample counter, which
-    /// collapses any audio splice gap sample-continuously, while the
-    /// video timeline keeps the relative gap the rebase preserved. The
-    /// producer calls this with the residual (audio gap minus video
-    /// gap, in seconds) so the bridged audio timeline reproduces the
-    /// same relationship: positive deltas advance the encoder PTS
-    /// (AVPlayer renders the gap as silence), negative ones (an audio
-    /// overlap at the splice) are clamped, the counter cannot rewind.
-    /// Called on the pump thread, same thread as `feed`. Samples still
-    /// sitting in the FIFO (< one encoder frame) are stamped post-jump;
-    /// that error is bounded by one frame (~32 ms) and one-shot.
     /// Drain everything still buffered in the bridge at source EOF:
     /// remaining decoder frames, the FIFO leftover (< one encoder
     /// frame), and the encoder's internal delay. Without this the
@@ -579,6 +570,18 @@ final class AudioBridge: @unchecked Sendable {
         return results
     }
 
+    /// Live program-boundary correction. The bridge stamps its output
+    /// from the free-running `nextEncoderPTS` sample counter, which
+    /// collapses any audio splice gap sample-continuously, while the
+    /// video timeline keeps the relative gap the rebase preserved. The
+    /// producer calls this with the residual (audio gap minus video
+    /// gap, in seconds) so the bridged audio timeline reproduces the
+    /// same relationship: positive deltas advance the encoder PTS
+    /// (AVPlayer renders the gap as silence), negative ones (an audio
+    /// overlap at the splice) are clamped, the counter cannot rewind.
+    /// Called on the pump thread, same thread as `feed`. Samples still
+    /// sitting in the FIFO (< one encoder frame) are stamped post-jump;
+    /// that error is bounded by one frame (~32 ms) and one-shot.
     func noteTimelineJump(deltaSeconds: Double) {
         guard deltaSeconds > 0, encoderTimeBase.den > 0 else { return }
         let samples = Int64((deltaSeconds * Double(encoderTimeBase.den)).rounded())
@@ -652,8 +655,36 @@ final class AudioBridge: @unchecked Sendable {
         // off the decoded data.
         let packetPts = packet.pointee.pts
 
-        let sendRet = avcodec_send_packet(dec, packet)
-        if sendRet == AVERROR_INVALIDDATA_VALUE {
+        var srcFrame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
+        defer { av_frame_free(&srcFrame) }
+        guard let sf = srcFrame else { return results }
+
+        // Drain every currently-decodable frame into the FIFO. The PTS
+        // rebase fires on the first decoded frame after a segment
+        // boundary so the FLAC stream timestamps track the source rather
+        // than drifting on the FIFO leftover. See the packetPts capture
+        // above for why we use that rather than sf.pts.
+        func receiveDecodedFrames() throws {
+            while avcodec_receive_frame(dec, sf) >= 0 {
+                if rebaseFromNextSourcePTS, packetPts != Self.avNoPTS {
+                    nextEncoderPTS = av_rescale_q(packetPts, srcTimeBase, encoderTimeBase)
+                    rebaseFromNextSourcePTS = false
+                }
+                try resampleAndPushIntoFIFO(srcFrame: sf, enc: enc, swr: swr, fifo: fifoPtr)
+            }
+        }
+
+        var sendRet = avcodec_send_packet(dec, packet)
+        if sendRet == FFmpegErr.eagain {
+            // Standard FFmpeg contract: EAGAIN from send_packet means the
+            // decoder's output queue is full (possible on multi-frame
+            // packets, e.g. TrueHD bursts) and frames must be received
+            // first, then the send retried. The old code lumped EAGAIN in
+            // with real errors and threw, dropping the packet.
+            try receiveDecodedFrames()
+            sendRet = avcodec_send_packet(dec, packet)
+        }
+        if sendRet == FFmpegErr.invalidData {
             // Corrupt source packet (glitchy live MPEG-TS, broken mp2
             // header). The decoder stays usable for the next valid packet,
             // so skip this one rather than throwing. Throwing per-packet on
@@ -661,26 +692,11 @@ final class AudioBridge: @unchecked Sendable {
             // errors (hundreds per second on a bad feed) for no benefit.
             return results
         }
-        if sendRet < 0 && sendRet != AVERROR_EOF_VALUE {
+        if sendRet < 0 && sendRet != FFmpegErr.eof {
             throw AudioBridgeError.sendPacketFailed(code: sendRet)
         }
 
-        var srcFrame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
-        defer { av_frame_free(&srcFrame) }
-        guard let sf = srcFrame else { return results }
-
-        while avcodec_receive_frame(dec, sf) >= 0 {
-            // Rebase encoder PTS off the first decoded frame after a
-            // segment boundary so the FLAC stream timestamps track
-            // the source rather than drifting on the FIFO leftover.
-            // See the packetPts capture above for why we use that
-            // rather than sf.pts here.
-            if rebaseFromNextSourcePTS, packetPts != Self.avNoPTS {
-                nextEncoderPTS = av_rescale_q(packetPts, srcTimeBase, encoderTimeBase)
-                rebaseFromNextSourcePTS = false
-            }
-            try resampleAndPushIntoFIFO(srcFrame: sf, enc: enc, swr: swr, fifo: fifoPtr)
-        }
+        try receiveDecodedFrames()
 
         // Drain the FIFO into encoder-frame-size chunks. Each chunk
         // becomes one AVFrame fed to the encoder.
@@ -830,7 +846,7 @@ final class AudioBridge: @unchecked Sendable {
             _ = nChannels
 
             let sendFrameRet = avcodec_send_frame(enc, of)
-            if sendFrameRet < 0 && sendFrameRet != AVERROR_EOF_VALUE {
+            if sendFrameRet < 0 && sendFrameRet != FFmpegErr.eof {
                 throw AudioBridgeError.sendFrameFailed(code: sendFrameRet)
             }
 
@@ -838,7 +854,7 @@ final class AudioBridge: @unchecked Sendable {
             while true {
                 guard let outPkt = trackedPacketAlloc() else { break }
                 let recvRet = avcodec_receive_packet(enc, outPkt)
-                if recvRet == AVERROR_EAGAIN_VALUE || recvRet == AVERROR_EOF_VALUE {
+                if recvRet == FFmpegErr.eagain || recvRet == FFmpegErr.eof {
                     var p: UnsafeMutablePointer<AVPacket>? = outPkt
                     trackedPacketFree(&p)
                     break
@@ -854,15 +870,3 @@ final class AudioBridge: @unchecked Sendable {
     }
 }
 
-/// `AVERROR(EAGAIN)` and `AVERROR_EOF` are macros Swift can't import,
-/// so we rederive them. EAGAIN is POSIX 35 on Apple platforms, and
-/// FFmpeg's macro is `-(35)` after the FFERRTAG transform; but in
-/// practice the constant FFmpeg returns is the negated POSIX value
-/// for EAGAIN and a tagged sentinel for EOF.
-private let AVERROR_EAGAIN_VALUE: Int32 = -35
-private let AVERROR_EOF_VALUE: Int32 = -0x20464F45  // FFERRTAG('E','O','F',' ')
-/// `AVERROR_INVALIDDATA` = `FFERRTAG('I','N','D','A')`. Returned by a
-/// decoder fed a corrupt elementary-stream packet (e.g. a broken MPEG
-/// audio frame with a missing header, common on a glitchy live MPEG-TS
-/// source). Treated as "skip this packet", not fatal.
-private let AVERROR_INVALIDDATA_VALUE: Int32 = -0x41444E49

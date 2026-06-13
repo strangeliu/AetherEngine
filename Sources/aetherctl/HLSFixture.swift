@@ -73,10 +73,16 @@ func runHLSFixture(args: [String]) -> Int32 {
     let inputPath = rest.removeFirst()
 
     // Flags.
-    let port          = takeIntArg("--port",             from: &rest) ?? 8090
-    let segSeconds    = takeIntArg("--segment-seconds",  from: &rest) ?? 4
-    let discAt        = takeIntArg("--discontinuity-at", from: &rest)
-    let dropSeg       = takeIntArg("--drop-segment",     from: &rest)
+    let port          = takeIntFlag("--port", from: &rest) ?? 8090
+    let segSeconds    = takeIntFlag("--segment-seconds", from: &rest) ?? 4
+    // 0 made currentSequence() divide by zero (Int(inf) traps on the
+    // first playlist request); negatives produced a nonsense playlist.
+    guard segSeconds >= 1 else {
+        print("ERROR: --segment-seconds must be >= 1 (got \(segSeconds))")
+        return 64
+    }
+    let discAt        = takeIntFlag("--discontinuity-at", from: &rest)
+    let dropSeg       = takeIntFlag("--drop-segment", from: &rest)
     let withMaster    = takeFlag("--master",       from: &rest)
     let slowRefresh   = takeFlag("--slow-refresh", from: &rest)
     let encrypted     = takeFlag("--encrypted",    from: &rest)
@@ -109,9 +115,15 @@ func runHLSFixture(args: [String]) -> Int32 {
         fmp4: fmp4
     )
     let server = HLSFixtureServer(config: config)
+    // exactly: the blind UInt16(port) conversion trapped on
+    // out-of-range user input (e.g. --port 70000) instead of erroring.
+    guard let preferredPort = UInt16(exactly: port) else {
+        print("ERROR: --port must be 0-65535 (got \(port))")
+        return 64
+    }
     let listenPort: UInt16
     do {
-        listenPort = try server.start(preferredPort: UInt16(port))
+        listenPort = try server.start(preferredPort: preferredPort)
     } catch {
         print("ERROR: server start failed: \(error.localizedDescription)")
         return 1
@@ -376,6 +388,8 @@ final class HLSFixtureServer: @unchecked Sendable {
                 let e = errno
                 if e == EBADF || e == EINVAL { return }
                 if e == EINTR || e == EAGAIN { continue }
+                // Unexpected errno: say so (see LiveFixture.acceptLoop).
+                print("[HLSFixture] accept failed: errno=\(e); accept loop exiting")
                 return
             }
 
@@ -426,7 +440,10 @@ final class HLSFixtureServer: @unchecked Sendable {
 
         case _ where path.hasPrefix("/seg") && path.hasSuffix(".ts"):
             let indexStr = path.dropFirst("/seg".count).dropLast(".ts".count)
-            guard let index = Int(indexStr) else { send404(fd: fd); return }
+            // index >= 0: Swift's % is sign-preserving, so a manual
+            // curl typo like /seg-1.ts indexed slices[-1] and crashed
+            // the whole fixture process mid-debugging-session.
+            guard let index = Int(indexStr), index >= 0 else { send404(fd: fd); return }
             if let drop = config.dropSegment, drop == index {
                 send404(fd: fd)
                 return
@@ -572,18 +589,4 @@ final class HLSFixtureServer: @unchecked Sendable {
     }
 }
 
-// MARK: - Arg helpers (scoped to this file)
 
-private func takeFlag(_ name: String, from rest: inout [String]) -> Bool {
-    guard let idx = rest.firstIndex(of: name) else { return false }
-    rest.remove(at: idx)
-    return true
-}
-
-private func takeIntArg(_ name: String, from rest: inout [String]) -> Int? {
-    guard let idx = rest.firstIndex(of: name),
-          idx + 1 < rest.count,
-          let v = Int(rest[idx + 1]) else { return nil }
-    rest.removeSubrange(idx...(idx + 1))
-    return v
-}

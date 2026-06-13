@@ -27,7 +27,17 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
 
     // MARK: - Public surface (mirrors SoftwareVideoDecoder)
 
-    var onFrame: DecodedFrameHandler?
+    /// Guarded by `skipLock` (a leaf lock, see `skipUntilPTS`): the VT
+    /// callback queue reads this in `handleDecodedFrame` while `close()`
+    /// nils it from another thread; an unsynchronized closure swap
+    /// against that read is a data race (multi-word write + release of
+    /// the old value). The main `lock` is NOT usable here: close() holds
+    /// it across the VT wait that drains this very callback.
+    var onFrame: DecodedFrameHandler? {
+        get { skipLock.lock(); defer { skipLock.unlock() }; return _onFrame }
+        set { skipLock.lock(); _onFrame = newValue; skipLock.unlock() }
+    }
+    private var _onFrame: DecodedFrameHandler?
     /// HDR10+ side data isn't extracted in the POC; the flag is here
     /// so the host's wiring stays identical to the software path.
     /// A follow-up pass will mirror `SoftwareVideoDecoder.extractHDR10PlusBytes`
@@ -38,7 +48,29 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// After a seek, skip frames before this PTS to avoid the
     /// "fast forward" effect of dumping pre-seek RASL frames to the
     /// renderer. Decoded for reference but not delivered upstream.
-    var skipUntilPTS: CMTime?
+    ///
+    /// Guarded by its own `skipLock`: the host writes from the seek
+    /// path while VT's callback queue reads in `handleDecodedFrame`
+    /// (CMTime is a multi-word struct, so the old unsynchronized access
+    /// was a torn-read candidate on top of the ARC race). Deliberately
+    /// NOT the main `lock`: `close()` holds that across
+    /// `VTDecompressionSessionWaitForAsynchronousFrames`, which waits
+    /// for the very callback that would need the lock (deadlock).
+    var skipUntilPTS: CMTime? {
+        get { skipLock.lock(); defer { skipLock.unlock() }; return _skipUntilPTS }
+        set { skipLock.lock(); _skipUntilPTS = newValue; skipLock.unlock() }
+    }
+    private var _skipUntilPTS: CMTime?
+    private let skipLock = NSLock()
+
+    /// Clear the skip threshold only if it is still the one we acted on.
+    private func clearSkip(ifStillAt threshold: CMTime) {
+        skipLock.lock()
+        if let current = _skipUntilPTS, CMTimeCompare(current, threshold) == 0 {
+            _skipUntilPTS = nil
+        }
+        skipLock.unlock()
+    }
 
     // MARK: - Internals
 
@@ -153,38 +185,16 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         //    BiPlanarType8/10 hints. IOSurface-backed + Metal-compat
         //    so the layer can render via the GPU path.
         let bitsPerSample = codecpar.pointee.bits_per_raw_sample
-        let isHDRTransfer = codecpar.pointee.color_trc == AVCOL_TRC_SMPTE2084
-            || codecpar.pointee.color_trc == AVCOL_TRC_ARIB_STD_B67
+        let isHDRTransfer = ColorAttachments.isHDRTransfer(codecpar.pointee.color_trc)
         let use10Bit = bitsPerSample > 8 || isHDRTransfer
         self.isHDR = isHDRTransfer
 
         // Capture color metadata from codecpar so every decoded
-        // pixel buffer gets the right attachments. Mapping matches
-        // SoftwareVideoDecoder.attachColorSpace.
-        self.colorPrimaries = {
-            switch codecpar.pointee.color_primaries {
-            case AVCOL_PRI_BT709:       return kCVImageBufferColorPrimaries_ITU_R_709_2
-            case AVCOL_PRI_BT2020:      return kCVImageBufferColorPrimaries_ITU_R_2020
-            case AVCOL_PRI_SMPTE432:    return kCVImageBufferColorPrimaries_P3_D65
-            default:                    return nil
-            }
-        }()
-        self.colorTransfer = {
-            switch codecpar.pointee.color_trc {
-            case AVCOL_TRC_BT709:        return kCVImageBufferTransferFunction_ITU_R_709_2
-            case AVCOL_TRC_SMPTE2084:    return kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
-            case AVCOL_TRC_ARIB_STD_B67: return kCVImageBufferTransferFunction_ITU_R_2100_HLG
-            default:                     return nil
-            }
-        }()
-        self.colorMatrix = {
-            switch codecpar.pointee.color_space {
-            case AVCOL_SPC_BT709:       return kCVImageBufferYCbCrMatrix_ITU_R_709_2
-            case AVCOL_SPC_BT2020_NCL, AVCOL_SPC_BT2020_CL:
-                                        return kCVImageBufferYCbCrMatrix_ITU_R_2020
-            default:                    return nil
-            }
-        }()
+        // pixel buffer gets the right attachments (shared mapping,
+        // see ColorAttachments).
+        self.colorPrimaries = ColorAttachments.primaries(codecpar.pointee.color_primaries)
+        self.colorTransfer = ColorAttachments.transfer(codecpar.pointee.color_trc)
+        self.colorMatrix = ColorAttachments.matrix(codecpar.pointee.color_space)
         let pixelFormat: OSType = use10Bit
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -406,12 +416,18 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     ) {
         // Seek-pre-roll trim: while skipUntilPTS is set, drop frames
         // whose PTS is earlier than the target. The renderer would
-        // skip them anyway but dropping here saves an enqueue.
-        if let threshold = skipUntilPTS, CMTimeCompare(pts, threshold) < 0 {
-            return
-        }
-        if skipUntilPTS != nil, CMTimeCompare(pts, skipUntilPTS!) >= 0 {
-            skipUntilPTS = nil
+        // skip them anyway but dropping here saves an enqueue. Single
+        // locked read into a local: the old triple read (with a force
+        // unwrap in the middle) could trap when the host's seek path
+        // nil'd the threshold between the check and the unwrap.
+        if let threshold = skipUntilPTS {
+            if CMTimeCompare(pts, threshold) < 0 {
+                return
+            }
+            // Compare-and-clear: a host seek can install a NEW threshold
+            // between the read above and this clear; blindly nil-ing
+            // would discard it and flash pre-seek frames.
+            clearSkip(ifStillAt: threshold)
         }
 
         // Attach color metadata so AVSampleBufferDisplayLayer renders

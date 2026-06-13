@@ -68,10 +68,13 @@ final class CustomIOReaderBridge: AVIOProvider, @unchecked Sendable {
         guard !isFullyClosed else { return }
         isFullyClosed = true
         isClosed = true
-        if context != nil {
-            // Mirrors AVIOReader.close(): free the context, drop our buffer
-            // reference. (FFmpeg may have swapped avio->buffer internally;
-            // we follow the established AVIOReader pattern verbatim.)
+        if let ctx = context {
+            // avio_context_free releases the struct but NOT ctx->buffer
+            // (verified against aviobuf.c); the canonical pattern frees the
+            // buffer first. Must free ctx.pointee.buffer, not our original
+            // av_malloc pointer: FFmpeg can realloc the buffer internally
+            // (ffio_set_buf_size), making the original pointer stale.
+            av_free(ctx.pointee.buffer)
             avio_context_free(&context)
         }
         context = nil
@@ -91,7 +94,7 @@ final class CustomIOReaderBridge: AVIOProvider, @unchecked Sendable {
         let n = reader.read(buf, size: size)
         // IOReader's contract uses 0 for EOF; FFmpeg's avio expects
         // AVERROR_EOF and can spin on a literal 0. Map it.
-        if n == 0 { return AVERROR_EOF_BRIDGE }
+        if n == 0 { return FFmpegErr.eof }
         return n
     }
 
@@ -103,9 +106,6 @@ final class CustomIOReaderBridge: AVIOProvider, @unchecked Sendable {
 
 // MARK: - C Callbacks
 
-/// FFmpeg AVERROR_EOF, FFERRTAG(0xF8,'E','O','F') = -541478725. The C macro
-/// cannot be imported into Swift; mirrors AVIOReader's private constant.
-private let AVERROR_EOF_BRIDGE: Int32 = -541478725
 
 private func customBridgeReadCallback(
     opaque: UnsafeMutableRawPointer?,

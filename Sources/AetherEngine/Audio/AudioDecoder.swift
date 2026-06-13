@@ -151,6 +151,12 @@ final class AudioDecoder: @unchecked Sendable {
         } else {
             av_channel_layout_default(&inLayout, channels)
         }
+        // copy() allocates a channel map for custom-order layouts; the
+        // stack structs must be uninit'd or that map leaks per init.
+        defer {
+            av_channel_layout_uninit(&inLayout)
+            av_channel_layout_uninit(&outLayout)
+        }
 
         let inFmt = AVSampleFormat(rawValue: frame.pointee.format)
         let inRate = frame.pointee.sample_rate > 0 ? frame.pointee.sample_rate : sampleRate
@@ -216,33 +222,6 @@ final class AudioDecoder: @unchecked Sendable {
 
     deinit {
         close()
-    }
-
-    // MARK: - Resampler
-
-    private func setupResampler(ctx: UnsafeMutablePointer<AVCodecContext>) throws {
-        var outLayout = AVChannelLayout()
-        av_channel_layout_default(&outLayout, channels)
-
-        let ret = swr_alloc_set_opts2(
-            &swrContext,
-            &outLayout,
-            AV_SAMPLE_FMT_FLT,
-            sampleRate,
-            &ctx.pointee.ch_layout,
-            ctx.pointee.sample_fmt,
-            ctx.pointee.sample_rate,
-            0,
-            nil
-        )
-        guard ret >= 0, swrContext != nil else {
-            throw AudioDecoderError.resamplerFailed
-        }
-
-        guard swr_init(swrContext) >= 0 else {
-            swr_free(&swrContext)
-            throw AudioDecoderError.resamplerFailed
-        }
     }
 
     // MARK: - Format Description
@@ -387,8 +366,13 @@ final class AudioDecoder: @unchecked Sendable {
             return nil
         }
 
+        // Single timing entry: CoreMedia treats `duration` as the duration
+        // of EACH sample, so for LPCM it must be 1/sampleRate. Stamping the
+        // buffer total here made CMSampleBufferGetDuration report
+        // totalSamples^2/sampleRate (~22 s for a 1024-sample buffer), which
+        // wedged AudioPlaybackHost's buffer-ahead gate after one packet.
         var timing = CMSampleTimingInfo(
-            duration: CMTimeMake(value: Int64(totalSamples), timescale: sampleRate),
+            duration: CMTime(value: 1, timescale: sampleRate),
             presentationTimeStamp: startPTS,
             decodeTimeStamp: .invalid
         )

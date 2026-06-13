@@ -4,6 +4,37 @@ import Foundation
 struct HLSVariant: Equatable {
     let bandwidth: Int
     let uri: String
+    /// GROUP-ID from the STREAM-INF's AUDIO attribute, nil when the
+    /// variant declares no alternate-audio group.
+    let audioGroupID: String?
+}
+
+/// One out-of-band audio rendition of a master playlist
+/// (#EXT-X-MEDIA:TYPE=AUDIO with a URI attribute). The reader ingests
+/// the chosen rendition through a companion `HLSLiveIngestReader` so
+/// demuxed-audio variants (ARD-style) direct-play with sound.
+struct HLSAudioRendition: Equatable {
+    let groupID: String
+    let uri: String
+    /// DEFAULT=YES on the EXT-X-MEDIA line. The reader prefers the
+    /// default rendition of the selected variant's group.
+    let isDefault: Bool
+}
+
+/// Parsed master playlist: the variants plus the audio GROUP-IDs whose
+/// renditions live OUT-OF-BAND (#EXT-X-MEDIA:TYPE=AUDIO with a URI
+/// attribute), and those renditions themselves. A variant referencing
+/// such a group is video-only; its audio is ingested from the
+/// rendition's own playlist via a companion reader (see
+/// HLSLiveIngestReader). `demuxedAudioGroupIDs` is derivable from
+/// `audioRenditions` but kept as a stable set so the reader's group
+/// membership check stays O(1) and the pre-companion API survives.
+/// EXT-X-MEDIA entries WITHOUT a URI mean the audio is muxed into the
+/// variant stream itself and play fine.
+struct HLSMasterPlaylist: Equatable {
+    let variants: [HLSVariant]
+    let demuxedAudioGroupIDs: Set<String>
+    let audioRenditions: [HLSAudioRendition]
 }
 
 /// One media segment of a media playlist.
@@ -26,7 +57,7 @@ struct HLSMediaPlaylist: Equatable {
 }
 
 enum HLSPlaylist: Equatable {
-    case master([HLSVariant])
+    case master(HLSMasterPlaylist)
     case media(HLSMediaPlaylist)
 }
 
@@ -55,21 +86,44 @@ enum HLSPlaylistParser {
 
     // MARK: - Private
 
-    private static func parseMaster(_ lines: [String]) throws -> [HLSVariant] {
+    private static func parseMaster(_ lines: [String]) throws -> HLSMasterPlaylist {
         var variants: [HLSVariant] = []
+        var demuxedAudioGroups: Set<String> = []
+        var audioRenditions: [HLSAudioRendition] = []
         var pendingBandwidth: Int?
+        var pendingAudioGroup: String?
         for line in lines {
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
                 pendingBandwidth = attribute("BANDWIDTH", in: line).flatMap(Int.init) ?? 0
+                pendingAudioGroup = attribute("AUDIO", in: line)
+            } else if line.hasPrefix("#EXT-X-MEDIA:") {
+                // TYPE=AUDIO renditions WITH a URI carry their audio in a
+                // separate playlist (demuxed); without a URI the audio is
+                // in the variant stream itself.
+                if attribute("TYPE", in: line) == "AUDIO",
+                   let uri = attribute("URI", in: line),
+                   let group = attribute("GROUP-ID", in: line) {
+                    demuxedAudioGroups.insert(group)
+                    audioRenditions.append(HLSAudioRendition(
+                        groupID: group,
+                        uri: uri,
+                        isDefault: attribute("DEFAULT", in: line) == "YES"
+                    ))
+                }
             } else if !line.hasPrefix("#"), let bw = pendingBandwidth {
-                variants.append(HLSVariant(bandwidth: bw, uri: line))
+                variants.append(HLSVariant(bandwidth: bw, uri: line, audioGroupID: pendingAudioGroup))
                 pendingBandwidth = nil
+                pendingAudioGroup = nil
             }
         }
         guard !variants.isEmpty else {
             throw HLSIngestError.playlistInvalid(reason: "master playlist without variants")
         }
-        return variants
+        return HLSMasterPlaylist(
+            variants: variants,
+            demuxedAudioGroupIDs: demuxedAudioGroups,
+            audioRenditions: audioRenditions
+        )
     }
 
     private static func parseMedia(_ lines: [String]) throws -> HLSMediaPlaylist {
@@ -126,15 +180,38 @@ enum HLSPlaylistParser {
     }
 
     /// Extract a KEY=VALUE attribute from a tag line; tolerates quoted values.
+    ///
+    /// The match is anchored: the character before the key must be `:`
+    /// or `,` (the attribute-list separators). A bare substring search
+    /// matched `BANDWIDTH=` inside `AVERAGE-BANDWIDTH=` (which precedes
+    /// it on typical `#EXT-X-STREAM-INF:` lines), so variant selection
+    /// ranked streams by their AVERAGE values and could pick the wrong
+    /// variant.
     private static func attribute(_ key: String, in line: String) -> String? {
-        guard let range = line.range(of: "\(key)=") else { return nil }
-        let rest = line[range.upperBound...]
-        if rest.hasPrefix("\"") {
-            let afterQuote = rest.dropFirst()
-            guard let end = afterQuote.firstIndex(of: "\"") else { return nil }
-            return String(afterQuote[..<end])
+        let needle = "\(key)="
+        var searchStart = line.startIndex
+        while let range = line.range(of: needle, range: searchStart..<line.endIndex) {
+            searchStart = range.upperBound
+            if range.lowerBound != line.startIndex {
+                let before = line[line.index(before: range.lowerBound)]
+                guard before == ":" || before == "," else { continue }
+            }
+            // Reject matches inside a quoted value: CODECS="a,KEY=1"
+            // contains a legal comma-KEY sequence that is content, not
+            // an attribute boundary. Inside-quotes == odd number of
+            // quotes before the match.
+            let quotesBefore = line[line.startIndex..<range.lowerBound]
+                .reduce(0) { $1 == "\"" ? $0 + 1 : $0 }
+            guard quotesBefore % 2 == 0 else { continue }
+            let rest = line[range.upperBound...]
+            if rest.hasPrefix("\"") {
+                let afterQuote = rest.dropFirst()
+                guard let end = afterQuote.firstIndex(of: "\"") else { return nil }
+                return String(afterQuote[..<end])
+            }
+            let end = rest.firstIndex(of: ",") ?? rest.endIndex
+            return String(rest[..<end])
         }
-        let end = rest.firstIndex(of: ",") ?? rest.endIndex
-        return String(rest[..<end])
+        return nil
     }
 }

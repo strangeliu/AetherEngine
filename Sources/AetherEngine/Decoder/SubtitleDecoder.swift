@@ -27,14 +27,57 @@ enum SubtitleDecoder {
     /// via `Task.cancel()`; throws on open / codec failure. Returns
     /// cues sorted by `startTime`.
     static func decodeFile(url: URL, httpHeaders: [String: String] = [:]) async throws -> [SubtitleCue] {
-        try await Task.detached(priority: .userInitiated) {
-            try decodeFileSync(url: url, httpHeaders: httpHeaders)
-        }.value
+        // Task.cancel() does NOT propagate into a detached task (and
+        // `Task.isCancelled` inside it refers to the detached task, so it
+        // was always false): a superseded sidecar load used to decode the
+        // whole file to the end, HTTP traffic included. Bridge the
+        // caller's cancellation explicitly: the handler trips a shared
+        // flag the decode loop polls, and aborts the AVIO reader so a
+        // read blocked on a stalled source unwinds promptly.
+        let token = CancelFlag()
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try decodeFileSync(url: url, httpHeaders: httpHeaders, cancel: token)
+            }.value
+        } onCancel: {
+            token.cancel()
+        }
+    }
+
+    /// Thread-safe cancellation token bridged into the detached decode
+    /// task (cf. `FrameExtractor.CancelToken`). Also aborts a registered
+    /// AVIO reader so cancellation isn't stuck behind a blocked read.
+    private final class CancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var reader: AVIOReader?
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let r = reader
+            lock.unlock()
+            r?.markClosed()
+        }
+
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }; return cancelled
+        }
+
+        func register(_ r: AVIOReader) {
+            lock.lock()
+            let wasCancelled = cancelled
+            reader = r
+            lock.unlock()
+            if wasCancelled { r.markClosed() }
+        }
     }
 
     // MARK: - Synchronous core
 
-    private static func decodeFileSync(url: URL, httpHeaders: [String: String]) throws -> [SubtitleCue] {
+    private static func decodeFileSync(
+        url: URL, httpHeaders: [String: String], cancel: CancelFlag
+    ) throws -> [SubtitleCue] {
         let isHTTP = url.scheme == "http" || url.scheme == "https"
 
         var formatContext: UnsafeMutablePointer<AVFormatContext>?
@@ -44,6 +87,12 @@ enum SubtitleDecoder {
             // Auth headers (WebDAV-hosted sidecars and friends, #32)
             // ride the same AVIO reader path as the media source.
             let reader = AVIOReader(url: url, extraHeaders: httpHeaders)
+            // Register BEFORE open(): open does a synchronous network
+            // probe (up to ~60 s against a stalled origin), and a
+            // superseded load cancelled during it must be able to abort
+            // via markClosed instead of holding the connection + the
+            // detached task until the probe times out.
+            cancel.register(reader)
             try reader.open()
             avioReader = reader
             guard let ctx = avformat_alloc_context() else {
@@ -128,8 +177,11 @@ enum SubtitleDecoder {
 
         var cues: [SubtitleCue] = []
         var nextID = 0
+        // PTS anchor for events surfaced by the post-loop flush, which
+        // have no packet of their own.
+        var lastPktPTS: Double = 0
 
-        while !Task.isCancelled {
+        while !cancel.isCancelled {
             var pktPtr: UnsafeMutablePointer<AVPacket>? = trackedPacketAlloc()
             guard let pkt = pktPtr else { break }
             let readRet = av_read_frame(fmt, pkt)
@@ -152,6 +204,7 @@ enum SubtitleDecoder {
                 let pktPTS = pkt.pointee.pts == Int64.min
                     ? 0.0
                     : Double(pkt.pointee.pts) * tbSec
+                lastPktPTS = pktPTS
                 let startOffset = Double(sub.start_display_time) / 1000.0
                 let endOffset: Double
                 if sub.end_display_time > 0 {
@@ -193,14 +246,51 @@ enum SubtitleDecoder {
             trackedPacketFree(&pktPtr)
         }
 
-        // Flush, ASS/SSA decoders sometimes buffer events.
-        var flushPkt = AVPacket()
-        flushPkt.data = nil
-        flushPkt.size = 0
-        var flushSub = AVSubtitle()
-        var gotSub: Int32 = 0
-        if avcodec_decode_subtitle2(codecCtx, &flushSub, &gotSub, &flushPkt) >= 0 && gotSub != 0 {
+        // Flush: ASS/SSA decoders can buffer events. Loop until the
+        // decoder reports nothing more and run the SAME cue extraction
+        // as the main loop. The old code decoded exactly one buffered
+        // event and threw it away unextracted, so whenever the decoder
+        // really did buffer, the file's last cue silently vanished.
+        // Timing anchor: a flushed event has no packet of its own, the
+        // last packet's PTS is the only plausible base.
+        while !cancel.isCancelled {
+            var flushPkt = AVPacket()
+            flushPkt.data = nil
+            flushPkt.size = 0
+            var flushSub = AVSubtitle()
+            var gotFlush: Int32 = 0
+            let flushRet = avcodec_decode_subtitle2(codecCtx, &flushSub, &gotFlush, &flushPkt)
+            guard flushRet >= 0, gotFlush != 0 else { break }
+
+            let startOffset = Double(flushSub.start_display_time) / 1000.0
+            let endOffset = flushSub.end_display_time > 0
+                ? Double(flushSub.end_display_time) / 1000.0
+                : startOffset + 5.0
+            var lines: [String] = []
+            if flushSub.num_rects > 0, let rects = flushSub.rects {
+                for i in 0..<Int(flushSub.num_rects) {
+                    guard let rect = rects[i] else { continue }
+                    if let text = textForRect(rect) {
+                        lines.append(text)
+                    }
+                }
+            }
             avsubtitle_free(&flushSub)
+
+            let merged = lines
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let startTime = lastPktPTS + startOffset
+            let endTime = lastPktPTS + endOffset
+            if !merged.isEmpty && endTime > startTime {
+                cues.append(SubtitleCue(
+                    id: nextID,
+                    startTime: startTime,
+                    endTime: endTime,
+                    body: .text(merged)
+                ))
+                nextID += 1
+            }
         }
 
         return cues.sorted { $0.startTime < $1.startTime }
@@ -209,34 +299,7 @@ enum SubtitleDecoder {
     // MARK: - Rect → text
 
     private static func textForRect(_ rect: UnsafeMutablePointer<AVSubtitleRect>) -> String? {
-        if let textPtr = rect.pointee.text {
-            let s = String(cString: textPtr)
-            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-        }
-        if let assPtr = rect.pointee.ass {
-            var line = String(cString: assPtr)
-            if line.hasPrefix("Dialogue: ") {
-                line.removeFirst("Dialogue: ".count)
-            }
-            let parts = line.split(separator: ",", maxSplits: 8, omittingEmptySubsequences: false)
-            let raw = parts.count == 9 ? String(parts[8]) : line
-            return cleanASSBody(raw)
-        }
-        return nil
+        SubtitleRectText.plainText(for: rect)
     }
 
-    private static func cleanASSBody(_ raw: String) -> String? {
-        var s = raw
-        s = s.replacingOccurrences(of: "\\N", with: "\n")
-        s = s.replacingOccurrences(of: "\\n", with: "\n")
-        s = s.replacingOccurrences(of: "\\h", with: " ")
-        s = s.replacingOccurrences(
-            of: "\\{[^}]*\\}",
-            with: "",
-            options: .regularExpression
-        )
-        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
 }

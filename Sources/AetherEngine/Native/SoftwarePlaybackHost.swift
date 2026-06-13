@@ -36,13 +36,27 @@ final class SoftwarePlaybackHost {
     // MARK: - Published state (mirrors NativeAVPlayerHost surface)
 
     /// Frames successfully enqueued into the AVSampleBufferDisplayLayer.
-    /// Incremented each time `renderer.enqueue` is invoked. Read by the
+    /// Incremented from the decoder callback (demux thread), read by the
     /// engine's LiveTelemetrySampler at 1 Hz to compute observed FPS on
-    /// the software path. Atomic read via the existing class-internal
-    /// serialisation; the counter is single-writer (the decode pump) and
-    /// any reader sees a torn `Int` only on 32-bit platforms (tvOS is
-    /// 64-bit, so reads are atomic by ABI).
-    private(set) var framesEnqueued: Int = 0
+    /// the software path. Lock-guarded: the previous bare property was a
+    /// MainActor-isolated var mutated off-main (the compiler only let it
+    /// through because the callback isn't @Sendable-typed).
+    nonisolated var framesEnqueued: Int {
+        framesEnqueuedLock.lock()
+        defer { framesEnqueuedLock.unlock() }
+        return _framesEnqueued
+    }
+    /// Increments and returns the PREVIOUS value (the first-frame log
+    /// site needs to know whether this was frame zero).
+    nonisolated private func bumpFramesEnqueued() -> Int {
+        framesEnqueuedLock.lock()
+        defer { framesEnqueuedLock.unlock() }
+        let previous = _framesEnqueued
+        _framesEnqueued &+= 1
+        return previous
+    }
+    private let framesEnqueuedLock = NSLock()
+    nonisolated(unsafe) private var _framesEnqueued: Int = 0
 
     @Published private(set) var isReady: Bool = false
     @Published private(set) var currentTime: Double = 0
@@ -225,6 +239,21 @@ final class SoftwarePlaybackHost {
         set { feedLock.lock(); _clockArmed = newValue; feedLock.unlock() }
     }
 
+    /// Bumped at the head of every seek. The combined demux loop
+    /// re-checks it around its blocking `readPacket`, so a packet that
+    /// was in flight when the seek flushed the pipeline is discarded
+    /// instead of decoded: a stale pre-seek frame with pts past the
+    /// target would clear the renderer's one-shot skip threshold, and
+    /// the anchor-keyframe frames before the target then played as a
+    /// visible fast-forward burst.
+    nonisolated(unsafe) private var _seekGeneration: UInt64 = 0
+    nonisolated private var seekGeneration: UInt64 {
+        feedLock.lock(); defer { feedLock.unlock() }; return _seekGeneration
+    }
+    nonisolated private func bumpSeekGeneration() {
+        feedLock.lock(); _seekGeneration &+= 1; feedLock.unlock()
+    }
+
     /// Set when pause() stopped the synchronizer, so play() knows to
     /// restore the rate. play() previously never resumed the
     /// synchronizer at all (pause() set its rate to 0, play() only
@@ -400,7 +429,7 @@ final class SoftwarePlaybackHost {
             // produced a pixel buffer, and the renderer accepted the
             // enqueue. If this never fires after several seconds, the
             // failure is between decoder-open and first-frame.
-            if self?.framesEnqueued == 0 {
+            if self?.bumpFramesEnqueued() == 0 {
                 let pfType = CVPixelBufferGetPixelFormatType(pixelBuffer)
                 EngineLog.emit(
                     "[SWHost] first video frame enqueued: "
@@ -410,7 +439,6 @@ final class SoftwarePlaybackHost {
                     category: .swPlayback
                 )
             }
-            self?.framesEnqueued &+= 1
         }
         videoDecoder.onFirstHDR10PlusDetected = { [weak self] in
             self?.onFirstHDR10PlusDetected?()
@@ -478,6 +506,20 @@ final class SoftwarePlaybackHost {
         // view's CALayer hierarchy via presentCurrentLayer) and kick
         // off the demux loop. Idempotent across repeated play() calls;
         // the layer-attach + loop-spin-up only fire on the first one.
+        // Resume the synchronizer after a pause(). Handled BEFORE the
+        // demuxLoopStarted flip below: the guard distinguishes a real
+        // resume (loop already ran, clock armed by its first decoded
+        // sample) from a pause()-before-first-play(), where an eager
+        // setRate would tick the un-anchored clock forward through the
+        // spin-up and drop the first samples as "in the past". With the
+        // flip first, the guard was always true and the cold case
+        // eager-started anyway (mirrors AudioPlaybackHost's ordering).
+        if pausedByHost {
+            pausedByHost = false
+            if demuxLoopStarted {
+                audioOutput?.setRate(lastRate)
+            }
+        }
         if !demuxLoopStarted, let aOut = audioOutput {
             aOut.attachVideoLayer(renderer.displayLayer)
         }
@@ -485,32 +527,10 @@ final class SoftwarePlaybackHost {
             demuxLoopStarted = true
             startDemuxLoop()
         }
-
-        // Don't eager-start the audio synchronizer. The pre-collapse
-        // pattern was: start(at:) fires only on the first decoded audio
-        // sample, so the master clock's time-zero aligns with the
-        // sample's PTS. Eager-starting here with an empty renderer queue
-        // means the clock ticks forward through the demux loop's spin-up
-        // and the first sample lands "in the past" — dropped, with a
-        // visible initial flicker or audio gap. The demux loop calls
-        // `audioOutput.start(at: .zero)` itself on first enqueue;
-        // `start()` is idempotent so the duplicate call from `seek()`'s
-        // resume path is a no-op.
-        // Resume the synchronizer after a pause(). Guarded so a cold
-        // start stays lazy (the clock is armed off the first decoded
-        // sample, see the comment above); an unguarded setRate here
-        // would tick the clock forward through the spin-up and drop the
-        // first samples as "in the past".
-        if pausedByHost {
-            pausedByHost = false
-            // Only when the loop already ran: a pause() before the first
-            // play() must not eager-start the un-anchored synchronizer
-            // (the lazy first-sample arming would be defeated and early
-            // samples dropped).
-            if demuxLoopStarted {
-                audioOutput?.setRate(lastRate)
-            }
-        }
+        // Don't eager-start the audio synchronizer on a cold start: the
+        // demux loop arms the master clock via `seekClock` on the first
+        // decoded audio sample, so the clock's time-zero aligns with
+        // that sample's PTS.
         rate = lastRate
         isPlaying = true
     }
@@ -536,7 +556,9 @@ final class SoftwarePlaybackHost {
     func seek(to seconds: Double) async {
         guard let dem = demuxer else { return }
         // Pause the demux loop so we don't race the seek against
-        // in-flight packet reads.
+        // in-flight packet reads, and invalidate any packet the loop has
+        // already pulled out of the demuxer (see _seekGeneration).
+        bumpSeekGeneration()
         let wasPlaying = isPlaying
         isPlaying = false
 
@@ -589,6 +611,13 @@ final class SoftwarePlaybackHost {
             audioOutput?.seekClock(to: targetTime, rate: 0)
             pausedByHost = true
         }
+        // The clock is positioned either way; the demux loop must not
+        // re-arm it at the (stale) initialClockTime. Without this latch a
+        // seek landing before the first decoded audio packet got snapped
+        // back to the session start by the loop's one-shot arming (frozen
+        // picture until the clock walked to the target). The DVR path
+        // (seekLiveDVR) has carried the same latch since the feeder split.
+        clockArmed = true
     }
 
     /// Live DVR rewind: reseed the decoder pipeline from the retained
@@ -749,12 +778,6 @@ final class SoftwarePlaybackHost {
     /// internal locks, so off-main use is safe.
     private func startDemuxLoop() {
         guard let dem = demuxer else { return }
-        // `AVSampleBufferDisplayLayer` isn't Sendable in Apple's
-        // headers, but we only read `isReadyForMoreMediaData` off-main
-        // (which is documented as thread-safe by AVFoundation).
-        // Wrapping in `UncheckedSendable` quiets the closure-capture
-        // diagnostic without forcing the loop back to the main actor.
-        let layer = UncheckedSendable(renderer.displayLayer)
         let vDec = videoDecoder
         let vIdx = videoStreamIndex
         let aDec = audioDecoder
@@ -797,6 +820,16 @@ final class SoftwarePlaybackHost {
         // play/pause; the feeder decodes from its cursor with renderer
         // back-pressure. Live-only (no ring) and VOD keep the combined
         // loop below.
+        let getClockArmed: @Sendable () -> Bool = { [weak self] in
+            self?.clockArmed ?? true
+        }
+        let setClockArmed: @Sendable () -> Void = { [weak self] in
+            self?.clockArmed = true
+        }
+        let getSeekGeneration: @Sendable () -> UInt64 = { [weak self] in
+            self?.seekGeneration ?? 0
+        }
+
         if liveSession, let ring {
             let readCursor: @Sendable () -> Int = { [weak self] in
                 self?.readFeedCursor() ?? 0
@@ -812,12 +845,6 @@ final class SoftwarePlaybackHost {
             }
             let getSourceEnded: @Sendable () -> Bool = { [weak self] in
                 self?.sourceEnded ?? true
-            }
-            let getClockArmed: @Sendable () -> Bool = { [weak self] in
-                self?.clockArmed ?? true
-            }
-            let setClockArmed: @Sendable () -> Void = { [weak self] in
-                self?.clockArmed = true
             }
             demuxQueue.async {
                 Self.runLiveReaderLoop(
@@ -849,6 +876,7 @@ final class SoftwarePlaybackHost {
                     readCursor: readCursor,
                     advanceCursor: advanceCursor,
                     clampCursor: clampCursor,
+                    initialRate: initialRate,
                     isPlaying: getIsPlaying,
                     stopRequested: getStopRequested,
                     sourceEnded: getSourceEnded,
@@ -869,7 +897,6 @@ final class SoftwarePlaybackHost {
                 audioOutput: aOut,
                 audioStreamIndex: aIdx,
                 renderer: rndr,
-                displayLayer: layer.value,
                 condition: condition,
                 initialClockTime: initialClock,
                 initialRate: initialRate,
@@ -880,6 +907,9 @@ final class SoftwarePlaybackHost {
                 noteEdge: noteEdge,
                 isPlaying: getIsPlaying,
                 stopRequested: getStopRequested,
+                clockArmed: getClockArmed,
+                markClockArmed: setClockArmed,
+                seekGeneration: getSeekGeneration,
                 onError: onError,
                 onEnd: onEnd
             )
@@ -962,6 +992,20 @@ final class SoftwarePlaybackHost {
                         )
                     }
                 }
+            }
+
+            // NOPTS repair. In the reader/feeder split the ring is the
+            // ONLY route to the decoder, and the ring append below gates
+            // on a valid pts: dropping NOPTS packets (not unusual for
+            // MPEG-TS / field-coded H.264) starved the decoder of
+            // reference frames and produced decode artifacts in DVR mode
+            // (the combined loop decodes such packets regardless).
+            // Synthesize a pts from the dts; decode order matches
+            // presentation order for the typical field-pair case, and a
+            // slightly mis-ordered ring entry beats a missing reference.
+            if streamIdx == videoStreamIndex || streamIdx == audioStreamIndex,
+               packet.pointee.pts == Int64.min, packet.pointee.dts != Int64.min {
+                packet.pointee.pts = packet.pointee.dts
             }
 
             // Live PTS-discontinuity detection + reconciliation, same
@@ -1048,6 +1092,7 @@ final class SoftwarePlaybackHost {
         readCursor: @Sendable () -> Int,
         advanceCursor: @Sendable (Int) -> Void,
         clampCursor: @Sendable (Int, Int) -> Void,
+        initialRate: Float,
         isPlaying: @Sendable () -> Bool,
         stopRequested: @Sendable () -> Bool,
         sourceEnded: @Sendable () -> Bool,
@@ -1139,7 +1184,11 @@ final class SoftwarePlaybackHost {
                 let shouldArm = (audioDecoder == nil) ? pkt.isVideo : producedAudio
                 if shouldArm {
                     let armTime = CMTime(seconds: pkt.pts, preferredTimescale: 90000)
-                    aOut.seekClock(to: armTime, rate: 1.0)
+                    // initialRate, not a hard 1.0: a rate set before the
+                    // arming would otherwise be silently reset to 1x
+                    // until the next setRate (the combined loop already
+                    // arms with initialRate).
+                    aOut.seekClock(to: armTime, rate: initialRate)
                     markClockArmed()
                 }
             }
@@ -1163,7 +1212,6 @@ final class SoftwarePlaybackHost {
         audioOutput: AudioOutput?,
         audioStreamIndex: Int32,
         renderer: SampleBufferRenderer,
-        displayLayer: AVSampleBufferDisplayLayer,
         condition: NSCondition,
         initialClockTime: CMTime,
         initialRate: Float,
@@ -1174,6 +1222,9 @@ final class SoftwarePlaybackHost {
         noteEdge: @Sendable (Double) -> Void,
         isPlaying: @Sendable () -> Bool,
         stopRequested: @Sendable () -> Bool,
+        clockArmed: @Sendable () -> Bool,
+        markClockArmed: @Sendable () -> Void,
+        seekGeneration: @Sendable () -> UInt64,
         onError: @Sendable (String) -> Void,
         onEnd: @Sendable () -> Void
     ) {
@@ -1182,7 +1233,11 @@ final class SoftwarePlaybackHost {
         // is NOT idempotent (it always re-sets the synchronizer rate
         // and time), so calling it on every packet would snap the clock
         // back to `initialClockTime` 50× per second and freeze playback.
-        var clockArmed = false
+        // The latch is SHARED with the host (not loop-local): seek()
+        // anchors the clock itself and sets it, so a seek landing before
+        // the first decoded packet isn't overridden by a late re-arm at
+        // the stale initialClockTime (the DVR feeder has used the shared
+        // flag since the feeder split; this loop predates it).
 
         // Live PTS-discontinuity reconciliation (SW path). A program
         // boundary leaps the source PTS (forward or backward) far beyond
@@ -1205,6 +1260,12 @@ final class SoftwarePlaybackHost {
         var discontinuityOffsetSec = 0.0
         var loggedSWDiscontinuity = false
 
+        // Clock-arming fallback bookkeeping: a declared audio track whose
+        // decoder never produces buffers (corrupt stream) must not leave
+        // the session unarmed forever. See the video-branch arming below.
+        var audioPacketsSeen = 0
+        var audioBuffersProduced = false
+
         while !stopRequested() {
             if !isPlaying() {
                 condition.lock()
@@ -1215,6 +1276,7 @@ final class SoftwarePlaybackHost {
                 continue
             }
 
+            let genBeforeRead = seekGeneration()
             let packet: UnsafeMutablePointer<AVPacket>?
             do {
                 packet = try demuxer.readPacket()
@@ -1230,6 +1292,17 @@ final class SoftwarePlaybackHost {
                 renderer.drainReorderBuffer()
                 onEnd()
                 break
+            }
+
+            // A seek landed while this packet was in flight: it predates
+            // the seek's pipeline flush, and decoding it would clear the
+            // renderer's/decoder's one-shot skip threshold ahead of the
+            // real post-seek frames (visible fast-forward burst after a
+            // backward seek). Discard and re-read at the new position.
+            if seekGeneration() != genBeforeRead {
+                av_packet_unref(packet)
+                av_packet_free_safe(packet)
+                continue
             }
 
             let streamIdx = packet.pointee.stream_index
@@ -1332,13 +1405,38 @@ final class SoftwarePlaybackHost {
                 // Back-pressure against the renderer's actual queue, not
                 // the display layer's deprecated property — see
                 // `SampleBufferRenderer.isReadyForMoreMediaData` doc.
+                // While paused with a full queue, park on the condition
+                // instead of spinning: the renderer consumes nothing at
+                // rate 0, so the 5 ms poll otherwise burns CPU at 200 Hz
+                // for the whole pause.
                 while !renderer.isReadyForMoreMediaData && !stopRequested() {
-                    Thread.sleep(forTimeInterval: 0.005)
+                    if !isPlaying() {
+                        condition.lock()
+                        while !isPlaying() && !stopRequested() {
+                            _ = condition.wait(until: Date(timeIntervalSinceNow: 0.5))
+                        }
+                        condition.unlock()
+                    } else {
+                        Thread.sleep(forTimeInterval: 0.005)
+                    }
                 }
                 if stopRequested() {
                     av_packet_unref(packet)
                     av_packet_free_safe(packet)
                     break
+                }
+                // Re-check the seek generation AFTER the back-pressure
+                // wait: that wait is where the loop spends most of its
+                // time during playback, and a seek landing there flushes
+                // the renderer (freeing the queue and ending the wait)
+                // with this pre-seek packet still in hand. Decoding it
+                // would clear the decoder/renderer skip thresholds ahead
+                // of the real post-seek frames, the exact fast-forward
+                // burst the gen check at the read site exists to prevent.
+                if seekGeneration() != genBeforeRead {
+                    av_packet_unref(packet)
+                    av_packet_free_safe(packet)
+                    continue
                 }
                 videoDecoder.decode(packet: packet)
                 // Video-only source (no audio stream, or the audio
@@ -1346,12 +1444,21 @@ final class SoftwarePlaybackHost {
                 // nothing below would ever arm the master clock, so the
                 // session rendered one frozen frame with currentTime
                 // stuck at 0. Arm off the first video packet instead.
-                if !clockArmed, audioDecoder == nil, let aOut = audioOutput {
+                // ALSO the fallback for a declared-but-undecodable audio
+                // track (decoder opened but never produces buffers, e.g.
+                // a corrupt stream): without it neither arming branch
+                // ever fires and the session freezes on one frame. Many
+                // audio packets with zero produced buffers means the
+                // decoder is not going to recover.
+                if !clockArmed(), let aOut = audioOutput,
+                   audioDecoder == nil || (audioPacketsSeen >= 50 && !audioBuffersProduced) {
                     aOut.seekClock(to: initialClockTime, rate: initialRate)
-                    clockArmed = true
+                    markClockArmed()
                 }
             } else if streamIdx == audioStreamIndex, let aDec = audioDecoder, let aOut = audioOutput {
+                audioPacketsSeen += 1
                 let buffers = aDec.decode(packet: packet)
+                if !buffers.isEmpty { audioBuffersProduced = true }
                 for buf in buffers {
                     aOut.enqueue(sampleBuffer: buf)
                 }
@@ -1360,9 +1467,9 @@ final class SoftwarePlaybackHost {
                 // resume / audio-switch reload) the first time we've
                 // got real audio in the renderer. Latched so subsequent
                 // packets don't keep snapping the clock back.
-                if !clockArmed, !buffers.isEmpty {
+                if !clockArmed(), !buffers.isEmpty {
                     aOut.seekClock(to: initialClockTime, rate: initialRate)
-                    clockArmed = true
+                    markClockArmed()
                 }
             }
 
@@ -1426,17 +1533,4 @@ final class SoftwarePlaybackHost {
 func av_packet_free_safe(_ packet: UnsafeMutablePointer<AVPacket>) {
     var p: UnsafeMutablePointer<AVPacket>? = packet
     trackedPacketFree(&p)
-}
-
-// MARK: - Sendable wrapper
-
-/// Box for non-Sendable reference types that we only touch on a single
-/// background queue. Captures the value once at construction so the
-/// closure that owns it can be marked `@Sendable` without Swift 6
-/// strict concurrency rejecting the capture. Used for
-/// `AVSampleBufferDisplayLayer`, whose `isReadyForMoreMediaData`
-/// reads are documented as thread-safe.
-private struct UncheckedSendable<T>: @unchecked Sendable {
-    let value: T
-    init(_ value: T) { self.value = value }
 }

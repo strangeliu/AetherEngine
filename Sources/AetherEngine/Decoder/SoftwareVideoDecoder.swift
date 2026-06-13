@@ -44,7 +44,27 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
 
     /// After a seek, skip frames before this PTS to avoid the
     /// "fast forward" effect. Decoded for reference but not converted.
-    var skipUntilPTS: CMTime?
+    ///
+    /// Guarded by its own `skipLock` (not the main `lock`: `emit()` runs
+    /// WITH the main lock held, so a same-lock accessor would deadlock).
+    /// The host writes from the seek path while the demux thread reads
+    /// in `emit`; CMTime is a multi-word struct, so the old
+    /// unsynchronized access was a torn-read candidate.
+    var skipUntilPTS: CMTime? {
+        get { skipLock.lock(); defer { skipLock.unlock() }; return _skipUntilPTS }
+        set { skipLock.lock(); _skipUntilPTS = newValue; skipLock.unlock() }
+    }
+    private var _skipUntilPTS: CMTime?
+    private let skipLock = NSLock()
+
+    /// Clear the skip threshold only if it is still the one we acted on.
+    private func clearSkip(ifStillAt threshold: CMTime) {
+        skipLock.lock()
+        if let current = _skipUntilPTS, CMTimeCompare(current, threshold) == 0 {
+            _skipUntilPTS = nil
+        }
+        skipLock.unlock()
+    }
 
     /// Protects codecContext from concurrent access between the demux
     /// thread (decode) and the main thread (close/flush).
@@ -108,8 +128,7 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
 
         // Use 10-bit output for HDR content to preserve dynamic range.
         let bitsPerSample = codecpar.pointee.bits_per_raw_sample
-        let isHDRTransfer = codecpar.pointee.color_trc == AVCOL_TRC_SMPTE2084
-            || codecpar.pointee.color_trc == AVCOL_TRC_ARIB_STD_B67
+        let isHDRTransfer = ColorAttachments.isHDRTransfer(codecpar.pointee.color_trc)
         use10Bit = bitsPerSample > 8 || isHDRTransfer
 
         // Release-visible: this is the only line that tells a
@@ -194,7 +213,10 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             if CMTimeCompare(framePTS, threshold) < 0 {
                 return
             }
-            skipUntilPTS = nil
+            // Compare-and-clear: a host seek can install a NEW threshold
+            // between the read above and this clear; blindly nil-ing
+            // would discard it and flash pre-seek frames.
+            clearSkip(ifStillAt: threshold)
         }
 
         guard let pixelBuffer = convertFrameToPixelBuffer(f) else { return }
@@ -284,8 +306,12 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         pixelBufferPool = nil
         poolWidth = 0
         poolHeight = 0
-        lock.unlock()
+        // Inside the locked section: emit() reads onFrame under the same
+        // lock from the demux thread, and an unsynchronized closure write
+        // (multi-word + release of the old value) against that read is a
+        // data race with crash potential on a stop mid-decode.
         onFrame = nil
+        lock.unlock()
     }
 
     deinit {
@@ -402,29 +428,9 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// This tells AVSampleBufferDisplayLayer the correct color space
     /// for rendering, critical for HDR10 (BT.2020 + PQ).
     private func attachColorSpace(from frame: UnsafeMutablePointer<AVFrame>, to pb: CVPixelBuffer) {
-        // Color primaries (e.g. BT.709, BT.2020)
-        let primaries: CFString? = switch frame.pointee.color_primaries {
-        case AVCOL_PRI_BT709:       kCVImageBufferColorPrimaries_ITU_R_709_2
-        case AVCOL_PRI_BT2020:      kCVImageBufferColorPrimaries_ITU_R_2020
-        case AVCOL_PRI_SMPTE432:    kCVImageBufferColorPrimaries_P3_D65
-        default:                    nil
-        }
-
-        // Transfer function (e.g. SDR gamma, PQ for HDR10, HLG)
-        let transfer: CFString? = switch frame.pointee.color_trc {
-        case AVCOL_TRC_BT709:       kCVImageBufferTransferFunction_ITU_R_709_2
-        case AVCOL_TRC_SMPTE2084:   kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
-        case AVCOL_TRC_ARIB_STD_B67: kCVImageBufferTransferFunction_ITU_R_2100_HLG
-        default:                    nil
-        }
-
-        // YCbCr matrix (e.g. BT.709, BT.2020)
-        let matrix: CFString? = switch frame.pointee.colorspace {
-        case AVCOL_SPC_BT709:       kCVImageBufferYCbCrMatrix_ITU_R_709_2
-        case AVCOL_SPC_BT2020_NCL, AVCOL_SPC_BT2020_CL:
-                                    kCVImageBufferYCbCrMatrix_ITU_R_2020
-        default:                    nil
-        }
+        let primaries = ColorAttachments.primaries(frame.pointee.color_primaries)
+        let transfer = ColorAttachments.transfer(frame.pointee.color_trc)
+        let matrix = ColorAttachments.matrix(frame.pointee.colorspace)
 
         if let primaries {
             CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, primaries, .shouldPropagate)
