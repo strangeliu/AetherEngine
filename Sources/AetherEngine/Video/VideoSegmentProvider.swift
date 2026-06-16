@@ -117,7 +117,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// every session starts with an initial producer at baseIndex 0
     /// or the host's resume target, with the engine updating this
     /// after the first explicit restart it triggers via the public
-    /// `restartProducer(at:)` path.
+    /// `requestRestart(at:)` path.
     ///
     /// Guarded by `stateLock`: the server's workQueue is concurrent, so
     /// `mediaSegment(at:)` / `handleTargetChange(to:)` can race on this
@@ -365,6 +365,18 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
 
     func initSegment() -> Data? {
         return cache.fetchInit(timeout: 30.0)
+    }
+
+    func initVersionID(forSegment index: Int) -> Int {
+        cache.initVersionID(forSegment: index)
+    }
+
+    func initSegment(versionID: Int) -> Data? {
+        // Version 0 may not be captured yet at startup; keep the blocking
+        // fetch for it so AVPlayer's first /init.mp4 waits. Higher versions
+        // are captured synchronously at the switch, so a plain lookup is fine.
+        if versionID == 0 { return cache.fetchInit(timeout: 30.0) }
+        return cache.initData(versionID: versionID)
     }
 
     /// File URL for a cached segment without materializing any bytes.

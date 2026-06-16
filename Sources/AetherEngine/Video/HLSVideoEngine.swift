@@ -315,6 +315,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// only other restarts contend on it.
     private let restartGate = NSLock()
 
+    /// Coalesces rapid restart requests (burst seeks). Mutated only under
+    /// `restartLock`. See `RestartCoalescer` and AetherEngine#35.
+    private var restartCoalescer = RestartCoalescer()
+
     /// Bumped by `stop()` under `restartLock`. A restart that dropped the
     /// lock for its waits re-validates the epoch before installing the
     /// new producer, so a stop() that landed mid-restart wins and the
@@ -329,47 +333,6 @@ public final class HLSVideoEngine: @unchecked Sendable {
     var onFirstHDR10PlusDetected: (@Sendable () -> Void)?
     private var hasReportedHDR10Plus = false
     private let hdr10PlusLock = NSLock()
-
-    /// Whether the current audio output route can carry an EAC3+JOC
-    /// Atmos bitstream end-to-end. Atmos requires either HDMI
-    /// passthrough to an Atmos-decoding AVR / soundbar (DD+ JOC
-    /// passthrough, or MAT 2.0 carrier for Apple's 2-channel-tunneled
-    /// variant) or Apple's spatial-audio renderer over a spatial-
-    /// capable route (AirPods H1 / H2 with HRTF). The Bluetooth A2DP
-    /// / LE codec stack (SBC / AAC / aptX, all stereo PCM) cannot
-    /// carry EAC3+JOC under any circumstances.
-    ///
-    /// On A2DP / LE routes AVPlayer's variant-selection refuses to
-    /// construct an AVPlayerItem for a JOC variant and fails item
-    /// open with `AVFoundationErrorDomain -11868` / `CoreMediaError
-    /// Domain -17223` before any segment is fetched (errorLog stays
-    /// empty, init.mp4 never requested). Vincent test 2026-05-26 on
-    /// Bose SLIII A2DP sink: stream 1 (EAC3 5.1) downmixed and played
-    /// fine, audio-track switch to stream 2 (EAC3+JOC Atmos) failed
-    /// with the -11868 signature and a "Wiedergabe gestoppt" overlay.
-    ///
-    /// Returns false only when Atmos is provably impossible
-    /// (`.bluetoothA2DP`, `.bluetoothLE`); the cascade then forces
-    /// the FLAC bridge so the bed channels still play (JOC objects
-    /// are discarded, but no renderer on this route could use them
-    /// anyway). Returns true for HDMI, AirPlay, and everything else
-    /// since the downstream path handles fallback there (HDMI
-    /// handshake decides passthrough vs LPCM; AirPlay receivers vary
-    /// and the engine has no portable way to probe them).
-    static func currentRouteSupportsAtmosPassthrough() -> Bool {
-        #if os(iOS) || os(tvOS)
-        let route = AVAudioSession.sharedInstance().currentRoute
-        guard let primary = route.outputs.first else { return true }
-        switch primary.portType {
-        case .bluetoothA2DP, .bluetoothLE:
-            return false
-        default:
-            return true
-        }
-        #else
-        return true
-        #endif
-    }
 
     /// Approximate target segment duration in seconds. The hls muxer
     /// snaps cut points to keyframes at-or-after this threshold, so
@@ -1079,23 +1042,22 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 )
             }
             let compat = AudioCodecCompat.from(codecID)
-            // HE-AAC (SBR, profile 4) / HE-AACv2 (PS, profile 28) cannot take
-            // the ADTS stream-copy path: ADTS signals only the LC core (SBR
-            // is implicit), and the synthesized ASC below would declare plain
-            // LC at the SBR OUTPUT rate (mp4a.40.2 @ 48 kHz for a 24 kHz
-            // core), which AudioToolbox decodes as garbage; on device this
-            // surfaced as AVFoundationErrorDomain -11821 right after
-            // readyToPlay with the item's tracks unreadable (NBC 1,
-            // aac(HE-AAC)). The frame_size check is the belt-and-suspenders
-            // discriminator: SBR outputs 2048 samples per frame where plain
-            // LC outputs 1024 (find_stream_info decodes a frame, so both
-            // profile and frame_size are populated). Route through the FLAC
-            // bridge, which decodes + re-encodes correctly.
+            // HE-AAC (SBR) / HE-AACv2 (PS) only has to bridge when the source
+            // carries NO AudioSpecificConfig (live ADTS/MPEG-TS): there the
+            // ASC is synthesized below and would declare plain LC at the SBR
+            // OUTPUT rate, which AudioToolbox decodes as garbage (-11821, NBC
+            // HE-AAC). A movie-container HE-AAC track already ships a correct
+            // ASC in extradata, so fMP4 stream-copy preserves SBR/PS and
+            // AVPlayer decodes it natively — bridging it was an unnecessary
+            // EAC3/FLAC re-encode (AetherEngine#33). See aacRequiresBridge.
             let acpForHE = audioStream.pointee.codecpar.pointee
+            let hasASC = acpForHE.extradata != nil && acpForHE.extradata_size > 0
             let isHEAAC = acpForHE.codec_id == AV_CODEC_ID_AAC
-                && (acpForHE.profile == 4        // FF_PROFILE_AAC_HE
-                    || acpForHE.profile == 28    // FF_PROFILE_AAC_HE_V2
-                    || acpForHE.frame_size == 2048)
+                && Self.aacRequiresBridge(
+                    profile: acpForHE.profile,
+                    frameSize: acpForHE.frame_size,
+                    hasASC: hasASC
+                )
             if compat.requiresBridge || isHEAAC {
                 bridgePreferred = true
                 EngineLog.emit(
@@ -1187,38 +1149,32 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 // Disney+) all ship `ec-3` for both JOC and non-JOC
                 // EAC3 tracks; Atmos clients read `dec3` to upgrade.
                 let isJOC = compat == .eac3 && acp.profile == 30
-                // Route-driven Atmos downgrade. EAC3+JOC stream-copied
-                // into an fMP4 variant goes out as MAT 2.0 passthrough
-                // and AVPlayer's variant filter only accepts that on
-                // routes that can carry Atmos end-to-end. On Bluetooth
-                // A2DP / LE the filter rejects the item with -11868
-                // before init.mp4 is even fetched. Force the FLAC
-                // bridge here so the source EAC3 is decoded to bed-
-                // channel PCM and re-encoded by the bridge: object
-                // metadata is discarded (no renderer on this route
-                // could use it anyway), but the bed channels still
-                // play and AVPlayer downmixes to the route's available
-                // channel count. See `currentRouteSupportsAtmos
-                // Passthrough()` for the route signature.
-                if isJOC && !Self.currentRouteSupportsAtmosPassthrough() {
-                    EngineLog.emit(
-                        "[HLSVideoEngine] audio: JOC source on non-Atmos route (Bluetooth A2DP / LE) — "
-                        + "forcing FLAC bridge to avoid AVPlayer -11868 at variant selection. "
-                        + "Object metadata discarded; bed channels preserved.",
-                        category: .session
-                    )
-                    bridgePreferred = true
-                    streamCopyAudio = nil
-                    audioHLSCodecs = nil
-                } else {
-                    audioHLSCodecs = compat.hlsCodecsString
-                    EngineLog.emit(
-                        "[HLSVideoEngine] audio: codec=\(compat) → stream-copy as `\(audioHLSCodecs ?? "?")` "
-                        + "\(isJOC ? "[JOC=Atmos] " : "")"
-                        + "(fallback duration=\(audioFallbackDurationPts) in audioTb \(audioTb.num)/\(audioTb.den))",
-                        category: .session
-                    )
-                }
+                // EAC3 (with or without JOC) always stream-copies,
+                // regardless of the current audio output route. A JOC
+                // track is signaled in the playlist as `ec-3`, the exact
+                // same CODECS string as a non-JOC EAC3 5.1 track (the
+                // JOC marker lives only in the per-segment `dec3` box,
+                // which AVPlayer reads at decode time, never at variant
+                // selection). AVPlayer therefore cannot, and does not,
+                // reject a JOC variant on a Bluetooth A2DP / LE route
+                // that it would accept for plain EAC3 5.1 — it opens the
+                // item and lets the downstream renderer decide: HDMI
+                // passes DD+/JOC through to the AVR, AirPods render Atmos
+                // spatially, and plain A2DP / LE downmixes the bed
+                // channels to stereo natively. No FLAC bridge is needed
+                // for any of these (issue #34). The only EAC3 case that
+                // genuinely cannot stream-copy is a source whose codecpar
+                // lacks the `dec3` extradata the mp4 muxer needs to write
+                // the sample entry (typical of EAC3-from-MKV); that is
+                // caught route-independently by `probeWriteHeader` in
+                // `buildProducerWithAudioCascade`, which then bridges.
+                audioHLSCodecs = compat.hlsCodecsString
+                EngineLog.emit(
+                    "[HLSVideoEngine] audio: codec=\(compat) → stream-copy as `\(audioHLSCodecs ?? "?")` "
+                    + "\(isJOC ? "[JOC=Atmos] " : "")"
+                    + "(fallback duration=\(audioFallbackDurationPts) in audioTb \(audioTb.num)/\(audioTb.den))",
+                    category: .session
+                )
             } else {
                 EngineLog.emit(
                     "[HLSVideoEngine] audio: codec id=\(codecID.rawValue) unsupported, video-only",
@@ -1283,7 +1239,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             blockingReloadEnabled: liveBlockingReloadEnabled,
             targetDurationFloorSeconds: liveTargetDurationFloorSeconds,
             restartHandler: isLiveSession ? nil : { [weak self] idx in
-                self?.restartProducer(at: idx)
+                self?.requestRestart(at: idx)
             }
         )
         self.provider = prov
@@ -1513,7 +1469,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     // return zero when the relevant subsystem isn't built yet.
     //
     // Every forwarder snapshots its subsystem ref under `restartLock`
-    // first: stop(), restartProducer(at:), and the live-reopen path
+    // first: stop(), performRestart(at:), and the live-reopen path
     // replace/nil these strong refs under that lock, so a lock-free read
     // from the sampler/memprobe thread was an ARC data race (a read
     // interleaved with the final release in stop() can retain a freed
@@ -1931,7 +1887,42 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// from the original session bring-up and never re-fetches it, so
     /// the cache.setInit overwrite during restart is a no-op from
     /// AVPlayer's perspective.
-    private func restartProducer(at idx: Int) {
+    /// Public restart entry wired to the segment provider's restart
+    /// handler. Coalesces a burst of restart requests so only the
+    /// in-flight restart plus one final restart at the settled target run,
+    /// instead of serializing one full teardown per intermediate scrub
+    /// position (the cascade that wedged the pipeline in #35).
+    func requestRestart(at idx: Int) {
+        restartLock.lock()
+        let shouldRun = restartCoalescer.begin(idx)
+        restartLock.unlock()
+        guard shouldRun else {
+            EngineLog.emit(
+                "[HLSVideoEngine] restart at idx=\(idx) coalesced behind in-flight restart",
+                category: .session
+            )
+            return
+        }
+        var target = idx
+        while true {
+            performRestart(at: target)
+            restartLock.lock()
+            let nextTarget = restartCoalescer.next(justRan: target)
+            restartLock.unlock()
+            guard let nextTarget else { break }
+            EngineLog.emit(
+                "[HLSVideoEngine] coalesced restart advancing to settled target idx=\(nextTarget)",
+                category: .session
+            )
+            target = nextTarget
+        }
+    }
+
+    // Renamed from restartProducer(at:). Now driven exclusively through
+    // requestRestart(at:) so bursts coalesce (#35). The body (restartGate
+    // serialization, sessionEpoch abort guard, demuxer seek, rebuild) is
+    // unchanged.
+    private func performRestart(at idx: Int) {
         // Restarts serialize among themselves on restartGate (held across
         // the waits below). restartLock is only taken for the brief state
         // snapshots/mutations, so a stop() landing mid-restart (SwiftUI
