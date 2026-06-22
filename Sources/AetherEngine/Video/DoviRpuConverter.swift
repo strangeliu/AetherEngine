@@ -1,7 +1,7 @@
 import Foundation
 import Libavcodec
 import Libavutil
-import Dovi
+import Libdovi
 
 /// In-place rewrite of a HEVC video packet's Dolby Vision metadata from
 /// Profile 7 (dual-layer, BL + EL + RPU) to single-layer Profile 8.1.
