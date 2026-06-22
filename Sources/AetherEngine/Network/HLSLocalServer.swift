@@ -626,7 +626,7 @@ final class HLSLocalServer: @unchecked Sendable {
             stateLock.unlock()
 
             EngineLog.emit("[HLSLocalServer] conn opened fd=\(clientFd)",
-                           category: .hlsServer)
+                           category: .hlsServer, level: .verbose)
 
             workQueue.async { [weak self] in
                 self?.handleConnection(clientFd)
@@ -643,7 +643,7 @@ final class HLSLocalServer: @unchecked Sendable {
             stateLock.unlock()
             close(fd)
             EngineLog.emit("[HLSLocalServer] conn closed fd=\(fd)",
-                           category: .hlsServer)
+                           category: .hlsServer, level: .verbose)
         }
 
         // HTTP/1.1 keep-alive loop. AVPlayer reuses a single
@@ -752,6 +752,14 @@ final class HLSLocalServer: @unchecked Sendable {
         }
         let normalizedPath = (path == "/audio.m3u8") ? "/media.m3u8" : path
 
+        // #50 diag: request arrivals normally log at .verbose (per-segment
+        // noise, OSLog .debug only, not mirrored to the host handler). On
+        // 3.11.1 a plain-playback DV-P7 title still dies with loadFailed(404)
+        // yet rrgomes' .info host mirror shows neither a -> 404 nor a -> 503
+        // line, so the fatal request is not reaching our guarded seg paths and
+        // we are blind to which path AVPlayer actually requested last. Promote
+        // arrivals to .info so the existing host mirror names the failing path
+        // without a custom verbose build. Revert once #50 is root-caused.
         EngineLog.emit("[HLSLocalServer] \(firstLine)", category: .hlsServer)
         // Dump full request headers on first request per session.
         // AVPlayer's HLS pipeline may send capability headers
@@ -766,6 +774,9 @@ final class HLSLocalServer: @unchecked Sendable {
         if dumpHeaders {
             let allLines = text.components(separatedBy: "\r\n")
             let headers = allLines.dropFirst().prefix(while: { !$0.isEmpty }).joined(separator: " | ")
+            // #50 diag: once-per-session, promoted to .info to surface any
+            // Range / capability header that explains the 404. Revert with the
+            // arrival-line promotion above once #50 is root-caused.
             EngineLog.emit("[HLSLocalServer] first request headers fd=\(fd): \(headers)", category: .hlsServer)
         }
 
@@ -848,9 +859,9 @@ final class HLSLocalServer: @unchecked Sendable {
                 let head = lines.prefix(8).joined(separator: "\n")
                 let tail = lines.suffix(6).joined(separator: "\n")
                 EngineLog.emit("[HLSLocalServer] media.m3u8 head:\n\(head)",
-                               category: .hlsServer)
+                               category: .hlsServer, level: .verbose)
                 EngineLog.emit("[HLSLocalServer] media.m3u8 tail:\n\(tail)",
-                               category: .hlsServer)
+                               category: .hlsServer, level: .verbose)
             }
             return send200(fd: fd, path: normalizedPath,
                            data: Data(body.utf8),
@@ -907,8 +918,17 @@ final class HLSLocalServer: @unchecked Sendable {
                                        contentType: "video/mp4")
                     }
                     let providerCount = provider?.segmentCount ?? -1
-                    return send404(fd: fd, path: normalizedPath,
-                                   reason: "segment[\(index)] empty (segmentCount=\(providerCount))")
+                    let reason = "segment[\(index)] empty (segmentCount=\(providerCount))"
+                    switch Self.classifySegmentResponse(
+                        index: index, segmentCount: providerCount, hasData: false) {
+                    case .serve:
+                        // Unreachable: hasData is false here.
+                        return send404(fd: fd, path: normalizedPath, reason: reason)
+                    case .retryLater:
+                        return send503(fd: fd, path: normalizedPath, reason: reason)
+                    case .notFound:
+                        return send404(fd: fd, path: normalizedPath, reason: reason)
+                    }
                 }
                 return send404(fd: fd, path: normalizedPath,
                                reason: "unparseable seg index '\(indexStr)'")
@@ -952,7 +972,7 @@ final class HLSLocalServer: @unchecked Sendable {
         let headerData = Self.responseHeader(status: "200 OK", contentLength: data.count, contentType: contentType)
 
         EngineLog.emit("[HLSLocalServer] -> 200 \(path) bytes=\(data.count) type=\(contentType)",
-                       category: .hlsServer)
+                       category: .hlsServer, level: .verbose)
 
         guard writeAll(fd: fd, data: headerData, path: "\(path) [header]") else {
             return false
@@ -978,7 +998,7 @@ final class HLSLocalServer: @unchecked Sendable {
         let headerData = Self.responseHeader(status: "200 OK", contentLength: fileSize, contentType: contentType)
 
         EngineLog.emit("[HLSLocalServer] -> 200 \(path) bytes=\(fileSize) type=\(contentType) [filestream]",
-                       category: .hlsServer)
+                       category: .hlsServer, level: .verbose)
 
         guard writeAll(fd: fd, data: headerData, path: "\(path) [header]") else {
             return false
@@ -992,6 +1012,48 @@ final class HLSLocalServer: @unchecked Sendable {
         EngineLog.emit("[HLSLocalServer] -> 404 \(path) reason=\(reason)",
                        category: .hlsServer)
         return writeAll(fd: fd, data: response, path: path)
+    }
+
+    /// 503 for an in-range segment that simply isn't produced yet (#50).
+    /// A VOD segment whose index is inside the advertised `segmentCount`
+    /// always exists in the source and is regenerable; it must never be
+    /// reported as 404. AVPlayer treats a 404 on a VOD segment as terminal
+    /// `loadFailed` and aborts the session, which is exactly the wedge
+    /// rrgomes captured (every 404 index was N < segmentCount, evicted from
+    /// the ~16-19-segment rolling window while the single producer was
+    /// positioned elsewhere). 503 + `Retry-After` keeps the failure
+    /// recoverable: AVPlayer re-issues the GET, the re-asserting wait in
+    /// `VideoSegmentProvider.serveSegment` nudges the producer back to this
+    /// index, and the retry lands a 200.
+    private func send503(fd: Int32, path: String, reason: String) -> Bool {
+        var header = "HTTP/1.1 503 Service Unavailable\r\n"
+        header += "Content-Length: 0\r\n"
+        header += "Retry-After: 1\r\n"
+        header += "Cache-Control: no-cache\r\n"
+        header += "Connection: keep-alive\r\n\r\n"
+        EngineLog.emit("[HLSLocalServer] -> 503 \(path) reason=\(reason)",
+                       category: .hlsServer)
+        return writeAll(fd: fd, data: Data(header.utf8), path: path)
+    }
+
+    /// How to answer a `/seg{N}.mp4` request, given whether the provider
+    /// produced bytes and the currently advertised segment count. Pure so
+    /// the #50 in-range-is-never-404 rule is unit-testable without sockets.
+    enum SegmentResponseKind: Equatable {
+        /// Bytes are in hand; serve 200.
+        case serve
+        /// In-range (0 ..< segmentCount) but not produced yet; serve a
+        /// retriable 503, never a 404.
+        case retryLater
+        /// Index is out of range (past the advertised count) or the count
+        /// is unknown; a genuine 404.
+        case notFound
+    }
+
+    static func classifySegmentResponse(index: Int, segmentCount: Int, hasData: Bool) -> SegmentResponseKind {
+        if hasData { return .serve }
+        if index >= 0, segmentCount > 0, index < segmentCount { return .retryLater }
+        return .notFound
     }
 
     /// Blocking send loop. Reads `data` via `withUnsafeBytes` so

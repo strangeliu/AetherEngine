@@ -75,13 +75,61 @@ private func seekTestRun(url: URL, seeks: Int, gapMs: Int, settleSeconds: Double
     // Let playback settle for a moment before the burst.
     try? await Task.sleep(nanoseconds: 1_500_000_000)
 
-    struct Sample { let wall: Double; let ct: Double; let playing: Bool }
+    // ---- #37/#38 probe: single backward seek with a concurrent sampler ----
+    // A 20 ms sampler records (currentTime, isSeeking) across one backward
+    // seek. Pre-fix the engine clock bounces back through the pre-seek
+    // position before AVPlayer's seek physically lands (the 100 ms time
+    // observer overwrites the optimistic target with the stale clock);
+    // post-fix the host suppresses that stale publish so the clock holds the
+    // target, and isSeeking spans the real landing. Runs the sampler for a
+    // fixed window so it catches both the in-flight hold (post-fix, inside
+    // the await) and the post-return bounce (pre-fix, after the await).
+    let probeHi = duration * 0.85
+    let probeLo = duration * 0.10
+    await engine.seek(to: probeHi)
+    try? await Task.sleep(nanoseconds: 800_000_000)
+    let preSeekCt = engine.currentTime
+    struct Probe { let ct: Double; let seeking: Bool }
+    let probeBox = UncheckedBox<[Probe]>([])
+    let sampler = Task { @MainActor in
+        for _ in 0..<200 {   // ~4 s at 20 ms
+            probeBox.value.append(Probe(ct: engine.currentTime, seeking: engine.isSeeking))
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+    await engine.seek(to: probeLo)
+    _ = await sampler.value
+    let probes = probeBox.value
+    let tol = max(2.0, duration * 0.02)
+    var firstTargetIdx: Int?
+    var bounceAfterTarget = false
+    for (i, p) in probes.enumerated() {
+        if firstTargetIdx == nil, abs(p.ct - probeLo) <= tol { firstTargetIdx = i }
+        if let ft = firstTargetIdx, i > ft, abs(p.ct - preSeekCt) <= tol { bounceAfterTarget = true }
+    }
+    let sawSeeking = probes.contains { $0.seeking }
+    let endedCleared = !(probes.last?.seeking ?? true)
+    print("")
+    print("=== #37/#38 PROBE (single backward seek, concurrent sampler) ===")
+    print(String(format: "  preSeek=%.1f target=%.1f tol=%.1f samples=%d", preSeekCt, probeLo, tol, probes.count))
+    print("  #37 clock bounce back through pre-seek after reaching target: "
+          + (bounceAfterTarget ? "YES  <-- FAIL" : "no  <-- PASS"))
+    print("  #38 isSeeking observed in-flight=\(sawSeeking ? "yes" : "NO") ended-cleared=\(endedCleared ? "yes" : "NO")  "
+          + ((sawSeeking && endedCleared) ? "<-- PASS" : "<-- FAIL"))
+
+    struct Sample { let wall: Double; let ct: Double; let src: Double; let playing: Bool }
     var samples: [Sample] = []
     let t0 = Date()
     func sample() {
         samples.append(Sample(
             wall: Date().timeIntervalSince(t0),
             ct: engine.currentTime,
+            // sourceTime tracks the rendered frame; ct - src is the published
+            // clock running ahead of the picture (issue #49 clockLead). On a
+            // fast headless AVPlayer the seek lands almost immediately, so this
+            // stays ~0 here; the metric exists to quantify the on-device
+            // rebuffer-stall window where it blows out.
+            src: engine.sourceTime,
             playing: engine.state == .playing
         ))
     }
@@ -152,6 +200,12 @@ private func seekTestRun(url: URL, seeks: Int, gapMs: Int, settleSeconds: Double
         maxForwardStep = max(maxForwardStep, step)
     }
 
+    // clockLead: how far the published clock (ct) runs ahead of the rendered
+    // frame (src) across the burst. Peak + post-settle residual (issue #49).
+    var maxClockLead = 0.0
+    for s in samples { maxClockLead = max(maxClockLead, s.ct - s.src) }
+    let settleClockLead = (samples.last.map { $0.ct - $0.src }) ?? 0
+
     let finalCt = samples.last?.ct ?? engine.currentTime
     let settleError = abs(finalCt - finalTarget)
 
@@ -167,6 +221,8 @@ private func seekTestRun(url: URL, seeks: Int, gapMs: Int, settleSeconds: Double
     print(String(format: "  finalSeekTarget=%.1f finalClock=%.2f settleError=%.2fs",
                  finalTarget, finalCt, settleError))
     print(String(format: "  clock backwardJumps(>1s)=%d  maxForwardStep=%.2fs", backwardJumps, maxForwardStep))
+    print(String(format: "  clockLead (currentTime ahead of sourceTime/picture) peak=%.2fs settle=%.2fs",
+                 maxClockLead, settleClockLead))
     print("  --- restart-machinery log tally ---")
     print("  producer restarted (full restarts) = \(fullRestart)")
     print("  coalesced behind in-flight         = \(coalesced)")

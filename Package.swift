@@ -14,6 +14,10 @@ let package = Package(
             name: "AetherEngine",
             targets: ["AetherEngine"]
         ),
+        .library(
+            name: "AetherEngineSMB",
+            targets: ["AetherEngineSMB"]
+        ),
         // aetherctl is intentionally not exposed as a product. The target
         // uses Foundation.Process, which is unavailable on tvOS/iOS, so
         // exposing it would force SPM consumers to compile it on those
@@ -26,12 +30,17 @@ let package = Package(
         // Resolved over Git rather than a local path so consumers (and
         // Xcode Cloud) can build without a sibling FFmpegBuild checkout.
         .package(name: "MPVKit", path: "../../../Packages/MPVKit"),
+        .package(url: "https://github.com/amosavian/AMSMB2", from: "4.0.3"),
+        // libdovi (Dolby Vision RPU parser/converter). Resolved over Git like
+        // FFmpegBuild so consumers (and Xcode Cloud) build without a sibling
+        // LibDovi checkout; the prebuilt xcframework needs no Rust at build time.
     ],
     targets: [
         .target(
             name: "AetherEngine",
             dependencies: [
                 .product(name: "MPVKit", package: "MPVKit"),
+                .product(name: "Libdovi", package: "MPVKit"),
             ],
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
@@ -42,15 +51,28 @@ let package = Package(
                 .linkedFramework("AudioToolbox"),
             ]
         ),
+        .target(
+            name: "AetherEngineSMB",
+            dependencies: [
+                "AetherEngine",
+                .product(name: "AMSMB2", package: "AMSMB2"),
+            ],
+            path: "Sources/AetherEngineSMB"
+        ),
         .executableTarget(
             name: "aetherctl",
-            dependencies: ["AetherEngine"],
+            dependencies: ["AetherEngine", "AetherEngineSMB"],
             path: "Sources/aetherctl"
         ),
         .testTarget(
             name: "AetherEngineTests",
             dependencies: ["AetherEngine"],
             path: "Tests/AetherEngineTests"
+        ),
+        .testTarget(
+            name: "AetherEngineSMBTests",
+            dependencies: ["AetherEngineSMB"],
+            path: "Tests/AetherEngineSMBTests"
         ),
     ]
 )

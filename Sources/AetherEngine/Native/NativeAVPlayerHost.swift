@@ -25,9 +25,24 @@ final class NativeAVPlayerHost {
 
     @Published private(set) var isReady: Bool = false
     @Published private(set) var currentTime: Double = 0
+    /// AVPlayer's actually-rendered position, published on EVERY periodic
+    /// tick including while a seek is in flight. Unlike `currentTime` (which
+    /// the seek path holds at the optimistic target and the observer
+    /// suppresses across `seekInFlight`, issue #37), this tracks where the
+    /// picture really is: during a not-yet-landed seek AVPlayer keeps
+    /// reporting the pre-seek clock, i.e. the parked on-screen frame. The
+    /// engine folds it onto source PTS and publishes it as `clock.sourceTime`
+    /// so frame-accurate consumers (subtitle overlay) follow the picture
+    /// instead of the scrub target (issue #49).
+    @Published private(set) var renderedTime: Double = 0
     @Published private(set) var duration: Double = 0
     @Published private(set) var rate: Float = 0
     @Published private(set) var failureMessage: String?
+    /// #50: monotonic token guarding a deferred item-failed confirmation.
+    /// Bumped each time a possibly-spurious `.failed` is deferred so a
+    /// later transition (a new failure, item swap) cancels an in-flight
+    /// confirmation.
+    private var failureConfirmToken: Int = 0
     /// True after the AVPlayer item reaches the end of its stream.
     /// Engine flips state to .idle so host end-of-content flows
     /// (auto-dismiss, next-episode countdown if no marker) fire.
@@ -41,6 +56,24 @@ final class NativeAVPlayerHost {
     /// host's `togglePlayPause()` resolves to a no-op (the "swallowed
     /// play/pause press" symptom).
     @Published private(set) var timeControlStatus: AVPlayer.TimeControlStatus = .paused
+
+    // MARK: - Seek landing state
+
+    /// Monotonic seek counter. A scrub that supersedes an in-flight seek
+    /// bumps this so AVPlayer's `finished == false` completion for the
+    /// abandoned seek can be told apart from the latest seek's real
+    /// landing: only the newest generation clears the in-flight state
+    /// and publishes the landed time. See `seek(to:)`.
+    private var seekGeneration: UInt64 = 0
+
+    /// True between a `seek(to:)` call and the AVPlayer completion handler
+    /// firing for the latest seek. While set, the periodic time observer
+    /// suppresses `currentTime` publishing: the loopback HLS-fMP4 source
+    /// lands a seek seconds after the call, so the observer would read the
+    /// stale pre-seek clock and bounce the engine clock back through the
+    /// old position (issue #37). The completion handler publishes the
+    /// landed time once and clears this.
+    private(set) var seekInFlight: Bool = false
 
     // MARK: - Output
 
@@ -371,7 +404,8 @@ final class NativeAVPlayerHost {
                         self.avPlayer.play()
                     }
                 case .failed:
-                    self.failureMessage = item.error?.localizedDescription ?? "AVPlayerItem failed (no description)"
+                    let desc = item.error?.localizedDescription ?? "AVPlayerItem failed (no description)"
+                    self.handleItemFailed(desc, item: item)
                 default:
                     break
                 }
@@ -503,7 +537,20 @@ final class NativeAVPlayerHost {
         ) { [weak self] time in
             let value = time.seconds.isFinite ? time.seconds : 0
             Task { @MainActor in
-                self?.currentTime = value
+                guard let self else { return }
+                // `renderedTime` always tracks AVPlayer's reported position,
+                // even mid-seek: during a not-yet-landed seek that value is
+                // the parked on-screen frame, which is exactly what the
+                // source-PTS `sourceTime` should follow (issue #49).
+                self.renderedTime = value
+                // While a seek is in flight AVPlayer still reports the
+                // pre-seek clock until the seek physically lands on the
+                // loopback HLS-fMP4 source; publishing it to `currentTime`
+                // bounces the engine clock back through the old position
+                // (issue #37). The seek completion handler publishes the
+                // landed time.
+                guard !self.seekInFlight else { return }
+                self.currentTime = value
             }
         }
 
@@ -583,7 +630,12 @@ final class NativeAVPlayerHost {
         // device repro). See LiveReloadPolicy.skipInitialSeek. VOD /
         // initial loopback joins (default) seek to startPosition.
         if !skipInitialSeek {
-            seek(to: startPosition ?? 0)
+            // Load-time positioning, not a user seek: no in-flight signal or
+            // landing await needed (the item is not yet serving a clock the
+            // host observes). Drive AVPlayer directly; the async public
+            // seek(to:) carries the #37/#38 landing semantics for scrubs.
+            avPlayer.seek(to: CMTime(seconds: startPosition ?? 0, preferredTimescale: 600),
+                          toleranceBefore: .zero, toleranceAfter: .zero)
         }
     }
 
@@ -593,6 +645,65 @@ final class NativeAVPlayerHost {
     /// `stopInternal()` after invoking `tearDown()` here).
     func tearDown() {
         unloadCurrentItem()
+    }
+
+    // MARK: - Failure handling
+
+    /// #50: AVPlayer flips `item.status` to `.failed` on transient errors it
+    /// then self-heals - an in-range loopback 404 the host retries, or an
+    /// AVIOReader range-read reconnect ("The network connection was lost.") -
+    /// while the player keeps playing straight through from buffer: the clock
+    /// and subtitle cues keep advancing and the title plays to the end. The
+    /// `item.error` is non-nil, but the failure is not actually terminal.
+    /// Publishing it as a terminal `.error` aborts a session that is
+    /// demonstrably still playing (rrgomes' device capture: `tcs=playing`,
+    /// `rate=1.0` at the `.failed` transition).
+    ///
+    /// A genuine fatal failure leaves the player stopped, so gate on
+    /// `timeControlStatus`: if the player is not playing, surface immediately;
+    /// if it is still playing, defer and confirm after a short settle. If it
+    /// is still playing at confirmation it has recovered (suppress); if it has
+    /// since stopped the failure was real (surface). This is the engine-side
+    /// fix for the spurious-`.failed`-while-playing state-machine inconsistency
+    /// rrgomes flagged, so hosts no longer need to suppress it themselves.
+    @MainActor
+    private func handleItemFailed(_ desc: String, item: AVPlayerItem) {
+        // Ignore a late `.failed` KVO from an item we have already replaced.
+        guard playerItem === item else { return }
+
+        failureConfirmToken &+= 1
+        let token = failureConfirmToken
+
+        if avPlayer.timeControlStatus != .playing {
+            failureMessage = desc
+            return
+        }
+
+        EngineLog.emit(
+            "[NativeAVPlayerHost] #\(sessionID) item.status=.failed while player still .playing; "
+            + "deferring possibly-spurious failure: \(desc)",
+            category: .engine
+        )
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self = self,
+                  self.failureConfirmToken == token,
+                  self.playerItem === item else { return }
+            if self.avPlayer.timeControlStatus == .playing {
+                EngineLog.emit(
+                    "[NativeAVPlayerHost] #\(self.sessionID) deferred failure cleared: "
+                    + "player recovered and is still playing",
+                    category: .engine
+                )
+            } else {
+                EngineLog.emit(
+                    "[NativeAVPlayerHost] #\(self.sessionID) deferred failure confirmed: "
+                    + "player stopped (tcs=\(self.avPlayer.timeControlStatus.rawValue))",
+                    category: .engine
+                )
+                self.failureMessage = desc
+            }
+        }
     }
 
     // MARK: - Playback control
@@ -635,21 +746,61 @@ final class NativeAVPlayerHost {
         avPlayer.pause()
     }
 
-    func seek(to seconds: Double) {
+    /// Seek the underlying AVPlayer and resolve only when the seek
+    /// **physically lands** (AVPlayer's completion handler), not when the
+    /// call returns. The loopback HLS-fMP4 source lands a seek seconds
+    /// after the call; resolving early let the engine flip back to
+    /// `.playing` and let the 100 ms periodic observer overwrite the
+    /// target with the stale pre-seek clock (issue #37). `seekInFlight`
+    /// spans the real landing so the observer is suppressed across it.
+    ///
+    /// A superseding seek (the user scrubs again before this lands) bumps
+    /// `seekGeneration`; AVPlayer reports the abandoned seek's completion
+    /// with `finished == false`. Only the latest generation clears the
+    /// in-flight state and publishes the landed time, so a stale
+    /// completion can't drop the in-flight flag while a newer seek is
+    /// still in flight.
+    func seek(to seconds: Double) async {
         let target = CMTime(seconds: seconds, preferredTimescale: 600)
-        // Frame-accurate seek. Earlier experiment with
-        // `.positiveInfinity` tolerances to skip the IDR-to-target
-        // decode pre-roll caused AVPlayer to land on apparently-
-        // arbitrary sync samples far from the requested time — the
-        // user's TestFlight session showed the image "hanging" on
-        // wrong-position content during forward scrubs. AVPlayer's
-        // "most efficient seek" interpretation of unbounded tolerance
-        // appears to be undefined for HLS-fMP4 served over loopback,
-        // matching the long-standing openradar 44904505 bug report.
-        // Keep tolerances at zero until we have a different lever
-        // (predictive engine prefetch on scrub commit) that doesn't
-        // depend on tolerance semantics.
-        avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        seekGeneration &+= 1
+        let gen = seekGeneration
+        seekInFlight = true
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            // Frame-accurate seek. Earlier experiment with
+            // `.positiveInfinity` tolerances to skip the IDR-to-target
+            // decode pre-roll caused AVPlayer to land on apparently-
+            // arbitrary sync samples far from the requested time — the
+            // user's TestFlight session showed the image "hanging" on
+            // wrong-position content during forward scrubs. AVPlayer's
+            // "most efficient seek" interpretation of unbounded tolerance
+            // appears to be undefined for HLS-fMP4 served over loopback,
+            // matching the long-standing openradar 44904505 bug report.
+            // Keep tolerances at zero until we have a different lever
+            // (predictive engine prefetch on scrub commit) that doesn't
+            // depend on tolerance semantics.
+            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { cont.resume(); return }
+                    // A newer seek already owns the in-flight state; just
+                    // unblock this awaiter and leave its flags intact.
+                    if gen == self.seekGeneration {
+                        self.seekInFlight = false
+                        // Publish the exact landed position so the clock
+                        // settles on the target immediately instead of
+                        // waiting a tick for the periodic observer.
+                        let landed = self.avPlayer.currentTime().seconds
+                        if landed.isFinite {
+                            self.currentTime = landed
+                            // The picture now sits at the landed position too,
+                            // so settle the rendered clock with it rather than
+                            // waiting a tick for the periodic observer (#49).
+                            self.renderedTime = landed
+                        }
+                    }
+                    cont.resume()
+                }
+            }
+        }
     }
 
     func setRate(_ value: Float) {
@@ -738,6 +889,7 @@ final class NativeAVPlayerHost {
         isReady = false
         // (didReachEnd already cleared above, with the terminal flags.)
         currentTime = 0
+        renderedTime = 0
         duration = 0
         rate = 0
     }
