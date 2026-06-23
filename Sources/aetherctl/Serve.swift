@@ -3,10 +3,7 @@ import AetherEngine
 
 // MARK: - serve
 
-func runServe(url: URL, dvModeAvailable: Bool) -> Never {
-    // Mirror what the tvOS app does: route every engine log to stdout
-    // instead of into a host overlay buffer, so the CLI session reads
-    // linearly.
+func runServe(url: URL, dvModeAvailable: Bool, nativeSubsIndex: Int? = nil) -> Never {
     EngineLog.handler = { line in
         let timestamp = ISO8601DateFormatter.string(
             from: Date(),
@@ -16,7 +13,8 @@ func runServe(url: URL, dvModeAvailable: Bool) -> Never {
         print("[\(timestamp)] \(line)")
     }
 
-    let flagSuffix = dvModeAvailable ? "" : " [--no-dv]"
+    var flagSuffix = dvModeAvailable ? "" : " [--no-dv]"
+    if let idx = nativeSubsIndex { flagSuffix += " [--native-subs \(idx)]" }
     print("aetherctl serve: \(url.absoluteString)\(flagSuffix)")
     print("")
 
@@ -24,12 +22,23 @@ func runServe(url: URL, dvModeAvailable: Bool) -> Never {
         url: url,
         dvModeAvailable: dvModeAvailable
     )
+    // Request native mov_text track before start() so the muxer's init moov declares it (#55). Must precede start().
+    if nativeSubsIndex != nil {
+        engine.requestNativeSubtitleTrack()
+    }
     let playbackURL: URL
     do {
         playbackURL = try engine.start()
     } catch {
         print("ERROR: \(error)")
         exit(1)
+    }
+    // Attach cue stores for all declared text tracks after start (#55 all-tracks). Legacy --native-subs N kept for CLI compat; ALL non-bitmap tracks are now declared.
+    if nativeSubsIndex != nil {
+        let languages = engine.attachAllNativeSubtitleStores()
+        print("[native-subs] \(languages.count) mov_text track(s) declared in init moov, cue stores attached")
+        print("[native-subs] languages: \(languages.map { $0 ?? "und" })")
+        print("[native-subs] use a full AetherEngine session to feed cues via the native multi-decode reader")
     }
 
     print("")
@@ -40,9 +49,7 @@ func runServe(url: URL, dvModeAvailable: Bool) -> Never {
     print("Engine is parked. Hit Ctrl-C to tear down.")
     print("")
 
-    // Trap SIGINT to clean up so the next run can rebind the same
-    // (ephemeral) port if needed and so the demuxer's HTTP session
-    // doesn't leak.
+    // Trap SIGINT to release the ephemeral port and avoid demuxer HTTP session leak.
     signal(SIGINT, SIG_IGN)
     let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
     sigintSource.setEventHandler {
@@ -109,9 +116,7 @@ func runValidate(url: URL, dvModeAvailable: Bool) -> Int32 {
         return 1
     }
 
-    // Read the combined output BEFORE waiting for exit: the validator can
-    // emit more than the kernel pipe buffer (~64 KB), and waiting first
-    // deadlocks (child blocked on write, parent blocked in waitUntilExit).
+    // Read output before waitUntilExit: mediastreamvalidator can exceed the ~64 KB pipe buffer, causing deadlock if you wait first.
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
     if let text = String(data: data, encoding: .utf8), !text.isEmpty {

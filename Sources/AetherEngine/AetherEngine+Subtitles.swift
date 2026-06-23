@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import Libavformat
 import Libavcodec
 import Libavutil
@@ -43,31 +44,10 @@ extension AetherEngine {
         }
     }
 
-    /// Activate an embedded subtitle stream from the source. A side
-    /// Demuxer opens the source independently of the main HLS pump,
-    /// seeks to (just before) the current playback position, and
-    /// streams subtitle packets through an `EmbeddedSubtitleDecoder`.
-    /// Cues land in `subtitleCues` typically within 1-2 seconds of
-    /// activation.
-    ///
-    /// Supports text codecs (SubRip / ASS / SSA / WebVTT / mov_text)
-    /// and bitmap codecs (PGS / DVB / DVD / XSUB) with full canvas-
-    /// relative positioning.
-    ///
-    /// Why a side demuxer instead of routing through the main HLS
-    /// pump: when activation happens mid-playback, the main pump has
-    /// already raced ~60-80 s ahead of the playhead and discarded
-    /// every subtitle packet in that window. Re-reading from the
-    /// playhead via a side demuxer is the cheapest way to catch cues
-    /// for content the user is about to see. The side demuxer also
-    /// re-seeks on `engine.seek` so scrubs surface cues at the new
-    /// position immediately.
+    /// Activate an embedded subtitle stream via a side Demuxer. Side demuxer is used because the main HLS pump races ~60-80 s ahead mid-playback and discards the subtitle packets; seeking the side demuxer to the playhead is cheaper than re-reading the main pump. Re-seeks on `engine.seek`. Supports text codecs (SubRip / ASS / SSA / WebVTT / mov_text) and bitmap codecs (PGS / DVB / DVD / XSUB).
     public func selectSubtitleTrack(index: Int) {
         guard let url = loadedURL else { return }
-        // Embedded-subtitle selection runs a side demuxer concurrently with
-        // playback. For custom sources the side demuxer needs an independent
-        // second cursor; if the reader cannot clone, no-op. Mint the clone
-        // after the loadedURL guard so it is never leaked on an early return.
+        // Custom sources: side demuxer needs an independent cursor; no-op if reader cannot clone.
         var customClone: IOReader? = nil
         if isCustomSource {
             guard let clone = customReader?.makeIndependentReader() else { return }
@@ -81,20 +61,12 @@ extension AetherEngine {
         isLoadingSubtitles = true
         activeEmbeddedSubtitleStreamIndex = Int32(index)
 
-        // Side-demuxer seeks in source PTS. sourceTime is the unified
-        // source-PTS playhead (equal to currentTime now that the native
-        // clock folds in playlistShiftSeconds), so it hands the demuxer
-        // the true source position directly. Reading the pre-fold AVPlayer
-        // clock here would land `playlistShiftSeconds` early and the first
-        // emitted cue would read as "subs are 3-5 s late" — repro on Cars
-        // at a restart-driven shift of ~3.92 s.
+        // Native mov_text rendition (#55, all-tracks) is fed by the dedicated multi-decode reader at load; this inline path only drives subtitleCues for the host overlay.
+        // sourceTime is the unified source-PTS playhead; pre-fold AVPlayer clock would land playlistShiftSeconds early ("subs 3-5 s late" repro on Cars with ~3.92 s shift).
         startEmbeddedSubtitleTask(url: url, reader: customClone, formatHint: customFormatHint, streamIndex: Int32(index), startAt: sourceTime)
     }
 
-    /// Activate an embedded subtitle stream as the SECONDARY companion
-    /// track, independent of the primary selection (issue #47). Text-only:
-    /// bitmap codecs are rejected by the reader. A second side demuxer runs
-    /// concurrently with the primary one.
+    /// Activate an embedded subtitle stream as the secondary companion track (issue #47). Text-only; bitmap codecs are rejected. Runs a second side demuxer concurrently.
     public func selectSecondarySubtitleTrack(index: Int) {
         guard let url = loadedURL else { return }
         var customClone: IOReader? = nil
@@ -113,19 +85,12 @@ extension AetherEngine {
         startEmbeddedSubtitleTask(url: url, reader: customClone, formatHint: customFormatHint, streamIndex: Int32(index), startAt: sourceTime, channel: .secondary)
     }
 
-    /// Spin up the side-demuxer Task that streams cues into the
-    /// engine. Captured-on-init: the URL, the stream index, the
-    /// start position, and the source video dimensions. The Task's
-    /// run loop is cancellable; `cancel()` triggers a clean exit.
+    /// Spawn the side-demuxer Task; cancellable at `cancel()`. Captures URL, stream index, start position, source video dims.
     func startEmbeddedSubtitleTask(url: URL, reader: IOReader?, formatHint: String?, streamIndex: Int32, startAt: Double, channel: SubtitleChannel = .primary) {
         let w = sourceVideoWidth > 0 ? sourceVideoWidth : 1920
         let h = sourceVideoHeight > 0 ? sourceVideoHeight : 1080
         let headers = loadedOptions.httpHeaders
-        // The secondary channel is always rendered as plain text by the host
-        // (it never drives libass), so it must never preserve ASS markup,
-        // even when the session enabled it for a styled primary ASS track.
-        // Otherwise the secondary cues arrive as raw ASS event lines
-        // ("0,,Default,0,0,0,...") and leak into the overlay (issue #47).
+        // Secondary never drives libass; raw ASS event lines would leak into the overlay (issue #47).
         let preserveASS = (channel == .primary) ? loadedOptions.preserveASSMarkup : false
         let task = Task.detached(priority: .userInitiated) { [weak self] () -> Void in
             await self?.runEmbeddedSubtitleReader(
@@ -141,14 +106,7 @@ extension AetherEngine {
         }
     }
 
-    /// Side-demuxer read loop. Opens a fresh `Demuxer` against the
-    /// source URL, prewarms the cue table by seeking mid-file (so the
-    /// MKV demuxer's cue index is loaded before the real seek), then
-    /// seeks slightly before the requested start time and streams
-    /// subtitle packets through an `EmbeddedSubtitleDecoder`, emitting
-    /// cues back into the engine on the main actor. The loop paces
-    /// itself against the playhead (`embeddedSubtitleReadAheadSeconds`)
-    /// instead of racing to EOF; see the constant's doc for why.
+    /// Side-demuxer read loop: opens a fresh Demuxer, prewarms MKV cue index by seeking mid-file, seeks to just before the start time, then streams packets through EmbeddedSubtitleDecoder. Paces against the playhead via `embeddedSubtitleReadAheadSeconds` instead of racing to EOF.
     nonisolated private func runEmbeddedSubtitleReader(
         url: URL, reader: IOReader?, formatHint: String?,
         headers: [String: String], streamIndex: Int32, startAt: Double,
@@ -156,19 +114,9 @@ extension AetherEngine {
         channel: SubtitleChannel = .primary
     ) async {
         let demuxer = Demuxer()
-        // Register for abort: Task.cancel() is only observed BETWEEN
-        // readPacket calls, but a side demuxer blocked inside the AVIO
-        // reconnect loop against a stalled source survived stop()/track
-        // switches and kept its connection reconnecting into the next
-        // session, the same orphan class the probe-abort hook fixed for
-        // load(). markClosed (from the cancel sites) makes the blocked
-        // read return promptly.
+        // markClosed makes AVIO-blocked reads return promptly (Task.cancel() only fires between readPacket calls). Without it a stalled side demuxer survives track switches and keeps reconnecting into the next session.
+        // Stale-task guard: if already cancelled (A->B switch where B registered first), overwriting hijacks B's abort handle, leaving B's reader unabortable.
         let registered = await MainActor.run { [weak self] () -> Bool in
-            // Stale-task guard: if this task was already cancelled (track
-            // switch A->B where B's registration landed first), overwriting
-            // would hijack B's abort handle. The cancel sites would then
-            // markClosed the wrong demuxer and A's identity-guarded defer
-            // would nil B's registration, leaving B's reader unabortable.
             guard !Task.isCancelled, let self else { return false }
             self.setSubtitleSideDemuxer(demuxer, for: channel)
             return true
@@ -194,36 +142,29 @@ extension AetherEngine {
             EngineLog.emit("[AetherEngine] embedded subtitle open failed: \(error)", category: .engine)
             reader?.close()
             await MainActor.run { [weak self] in
-                // Stale-task guard: a cancelled reader (track switch in
-                // flight) must not clear the SUCCESSOR's loading spinner.
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else { return }  // Stale-task guard: cancelled track-switch must not clear successor's spinner.
                 self?.setLoadingSubtitles(false, for: channel)
             }
             return
         }
-        // The side demuxer owns the clone reader (the bridge does not close
-        // it); close it after the demuxer is torn down.
+        // Side demuxer owns the clone reader; close after demuxer is torn down.
         defer {
             demuxer.close()
             reader?.close()
         }
 
-        // Prewarm the cue table by seeking mid-file before the actual
-        // playhead seek. MKV cues live at the end of the file; a fresh
-        // demuxer doesn't load them until first seek. Without this
-        // prewarm, the seek-to-playhead lands inaccurately and we
-        // either miss subtitle packets near the playhead or land far
-        // away from where we asked. HLSVideoEngine does the same thing
-        // for the same reason; we mirror it on the side demuxer.
+        // MKV cue index lives at EOF; without this prewarm the playhead seek lands inaccurately (same technique HLSVideoEngine uses).
         let duration = demuxer.duration
         if duration > 0 {
             demuxer.seek(to: duration * 0.5)
         }
 
-        // Now the real seek. Slightly before the playhead so bitmap
-        // subtitle codecs (PGS / DVB / HDMV) catch their state-machine
-        // SETUP segments before the first END / EVENT segment.
-        let seekTo = max(0, startAt - 2.0)
+        // Re-sample the live playhead after the slow open + prewarm: startAt was captured pre-open, and unpaused playback may have advanced several seconds, causing the first cues to arrive behind the playhead (tens-of-seconds delay in issue #52). `max` only seeks forward to catch up, never behind the anchor.
+        let freshPlayhead = await MainActor.run { [weak self] in self?.sourceTime }
+        let effectiveStart = max(startAt, freshPlayhead ?? startAt)
+
+        // -2 s lead-in: PGS/DVB/HDMV need their SETUP segments before the first END/EVENT (#52).
+        let seekTo = max(0, effectiveStart - 2.0)
         demuxer.seek(to: seekTo)
 
         guard let stream = demuxer.stream(at: streamIndex),
@@ -236,21 +177,17 @@ extension AetherEngine {
         else {
             EngineLog.emit("[AetherEngine] embedded subtitle decoder open failed for stream=\(streamIndex)", category: .engine)
             await MainActor.run { [weak self] in
-                // Stale-task guard: a cancelled reader (track switch in
-                // flight) must not clear the SUCCESSOR's loading spinner.
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else { return }  // Stale-task guard.
                 self?.setLoadingSubtitles(false, for: channel)
             }
             return
         }
 
-        // Secondary channel is text-only (issue #47): a bitmap codec
-        // (PGS / DVB / DVD / XSUB) cannot stack as a companion line, so
-        // refuse it here as the safety net behind the host's track filter.
+        // Safety net behind host track filter: bitmap codecs cannot stack as companion lines (issue #47).
         if channel == .secondary, EmbeddedSubtitleDecoder.isBitmapCodec(decoder.codecID) {
             EngineLog.emit("[AetherEngine] secondary subtitle rejected: bitmap codec=\(decoder.codecID.rawValue) not supported as companion track", category: .engine)
             await MainActor.run { [weak self] in
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else { return }  // Stale-task guard.
                 self?.setLoadingSubtitles(false, for: .secondary)
                 self?.isSecondarySubtitleActive = false
             }
@@ -260,19 +197,16 @@ extension AetherEngine {
         let tb = stream.pointee.time_base
         let streamStartTime = stream.pointee.start_time
 
-        // Comprehensive offset diagnostics: log every PTS-reference
-        // value we have access to so we can correlate cue startTime
-        // (source PTS based) with AVPlayer.currentTime (HLS playlist
-        // based). If videoStream.start_time or format.start_time is
-        // non-zero, that's the offset between source-time and
-        // playlist-time.
+        // Offset diagnostics: correlate cue.startTime (source PTS) with AVPlayer.currentTime (HLS playlist). Non-zero videoStream.start_time or format.start_time is the source-time to playlist-time offset.
         let formatStart = demuxer.formatStartTime
         let videoStream = demuxer.videoStreamIndex >= 0 ? demuxer.stream(at: demuxer.videoStreamIndex) : nil
         let videoStreamStart = videoStream?.pointee.start_time ?? 0
         let videoTb = videoStream?.pointee.time_base ?? AVRational(num: 1, den: 1)
         EngineLog.emit(
             "[AetherEngine] embedded subtitle reader started: stream=\(streamIndex) " +
-            "startAt=\(String(format: "%.2f", startAt))s seekTo=\(String(format: "%.2f", seekTo))s " +
+            "startAt=\(String(format: "%.2f", startAt))s " +
+            "effectiveStart=\(String(format: "%.2f", effectiveStart))s " +
+            "seekTo=\(String(format: "%.2f", seekTo))s " +
             "codec=\(decoder.codecID.rawValue) " +
             "subTb=\(tb.num)/\(tb.den) subStart=\(streamStartTime) " +
             "videoTb=\(videoTb.num)/\(videoTb.den) videoStart=\(videoStreamStart) " +
@@ -290,16 +224,24 @@ extension AetherEngine {
         var cuesEmitted = 0
         var firstCueLogged = false
 
-        // Playhead pacing (AetherEngine#31): track demux progress via
-        // every packet's timestamp (video/audio packets included; the
-        // subtitle stream alone is too sparse to gate on) and park the
-        // loop once it runs `embeddedSubtitleReadAheadSeconds` past
-        // the playhead. `playheadSnapshot` is refreshed lazily from
-        // the MainActor only when the threshold trips, which in steady
-        // state is a couple of hops per second at the lead boundary.
-        var playheadSnapshot = startAt
+        // Pacing (AetherEngine#31): park once `embeddedSubtitleReadAheadSeconds` past the playhead. Track ALL streams (subtitle stream alone is too sparse). Seed from effectiveStart (not stale startAt) or the first packet trips the gate immediately and logs a spurious park (#52).
+        var playheadSnapshot = effectiveStart
         var parkLogged = false
         var timeBaseCache: [Int32: AVRational] = [:]
+
+        // Batching (#56): one-per-hop publishing collapses demux throughput on dense ASS tracks (hops serialize against the MainActor ASS renderer). Flush in one hop per `embeddedSubtitleFlushWindowSeconds` of source time or count cap.
+        var pendingEvents: [EmbeddedSubtitleDecoder.SubtitleEvent] = []
+        var batchStartSeconds: Double?
+        func flushPendingSubtitleEvents() async {
+            guard !pendingEvents.isEmpty else { return }
+            let batch = pendingEvents
+            pendingEvents.removeAll(keepingCapacity: true)
+            batchStartSeconds = nil
+            await MainActor.run { [weak self] in
+                guard !Task.isCancelled else { return }
+                for ev in batch { self?.applySubtitleEvent(ev, channel: channel) }
+            }
+        }
 
         readLoop: while !Task.isCancelled {
             guard let pkt = try? demuxer.readPacket() else {
@@ -308,9 +250,7 @@ extension AetherEngine {
             totalPacketsRead += 1
             let streamIdx = pkt.pointee.stream_index
 
-            // Packet position in source-PTS seconds, from the packet's
-            // own stream timebase. NOPTS-valued packets don't advance
-            // the pacing clock.
+            // NOPTS-valued packets don't advance the pacing clock.
             let rawTS = pkt.pointee.pts != Int64.min ? pkt.pointee.pts : pkt.pointee.dts
             var pktSeconds: Double?
             if rawTS != Int64.min {
@@ -347,21 +287,23 @@ extension AetherEngine {
                         )
                         firstCueLogged = true
                     }
-                    await MainActor.run { [weak self] in
-                        guard !Task.isCancelled else { return }
-                        self?.applySubtitleEvent(event, channel: channel)
-                    }
+                    if pendingEvents.isEmpty { batchStartSeconds = pktSeconds }
+                    pendingEvents.append(event)
                 }
             } else {
                 var p: UnsafeMutablePointer<AVPacket>? = pkt
                 trackedPacketFree(&p)
             }
 
-            // Park until the playhead catches up to within the read-
-            // ahead window. Task cancellation (track switch, seek,
-            // stop) is observed by Task.sleep, which throws
-            // immediately on a cancelled task.
+            // Span measured off the demux clock (all streams), so same-region ASS clusters still flush as the reader advances.
+            let batchSpan: Double? = batchStartSeconds.flatMap { start in pktSeconds.map { $0 - start } }
+            if Self.shouldFlushSubtitleBatch(pendingCount: pendingEvents.count, batchSpanSeconds: batchSpan) {
+                await flushPendingSubtitleEvents()
+            }
+
+            // Park until playhead catches up. Flush the batch first so decoded cues don't sit unpublished for the park interval.
             if let pktSeconds, pktSeconds > playheadSnapshot + Self.embeddedSubtitleReadAheadSeconds {
+                await flushPendingSubtitleEvents()
                 while !Task.isCancelled {
                     guard let fresh = await MainActor.run(body: { [weak self] in self?.sourceTime }) else {
                         break readLoop
@@ -389,6 +331,9 @@ extension AetherEngine {
             }
         }
 
+        // Flush trailing batch (EOF or non-cancel break). Cancelled hops self-guard and drop.
+        await flushPendingSubtitleEvents()
+
         EngineLog.emit(
             "[AetherEngine] embedded subtitle reader exited (cancelled=\(Task.isCancelled)) " +
             "packetsRead=\(totalPacketsRead) subtitlePackets=\(subtitlePacketsRead) " +
@@ -397,17 +342,12 @@ extension AetherEngine {
         )
     }
 
-    /// Apply a decoded subtitle event from HLSVideoEngine's embedded
-    /// decoder. Handles PGS clear-event semantics (trim previously
-    /// displayed bitmap cues so they actually disappear at the right
-    /// moment) and inserts new cues sorted by start time so the
-    /// overlay's lookup stays correct after backward scrubs.
+    /// Apply a decoded event: PGS clear-event trim + sorted insert so the overlay lookup stays correct after backward scrubs.
     @MainActor
     private func applySubtitleEvent(_ event: EmbeddedSubtitleDecoder.SubtitleEvent, channel: SubtitleChannel) {
         guard isSubtitleActive(for: channel) else { return }
 
-        // Per-session diagnostic logging stays primary-only to keep the
-        // in-app overlay readable.
+        // Per-session diagnostics: primary-only, capped at 20 to keep the in-app log readable.
         if channel == .primary, subtitleCueDiagnosticCount < 20, let firstCue = event.cues.first {
             subtitleCueDiagnosticCount += 1
             EngineLog.emit(
@@ -421,16 +361,15 @@ extension AetherEngine {
 
         switch channel {
         case .primary:
-            applyEventMutations(event, to: &subtitleCues)
+            applyEventMutations(event, to: &subtitleCues, channel: .primary)
         case .secondary:
-            applyEventMutations(event, to: &secondarySubtitleCues)
+            applyEventMutations(event, to: &secondarySubtitleCues, channel: .secondary)
         }
     }
 
-    /// Shared cue-array mutation: PGS clear-event trim, sorted insert, prune.
-    /// Operates on whichever channel's cue store the caller passes in.
+    /// PGS clear-event trim + sorted insert + prune. Native mov_text stores (#55) are NOT fed here; those are owned by the multi-decode reader.
     @MainActor
-    private func applyEventMutations(_ event: EmbeddedSubtitleDecoder.SubtitleEvent, to cues: inout [SubtitleCue]) {
+    private func applyEventMutations(_ event: EmbeddedSubtitleDecoder.SubtitleEvent, to cues: inout [SubtitleCue], channel: SubtitleChannel = .primary) {
         if let trimAt = event.pgsTrimAt {
             for i in 0..<cues.count {
                 guard case .image = cues[i].body else { continue }
@@ -456,13 +395,7 @@ extension AetherEngine {
         pruneOldSubtitleCues(&cues)
     }
 
-    /// Remove subtitle cues whose `endTime` has fallen further behind
-    /// the current source-PTS position than the retention window.
-    /// Compares against `sourceTime` because cue start / end timestamps
-    /// are in absolute source PTS seconds (see EmbeddedSubtitleDecoder.decode
-    /// docstring). sourceTime now equals currentTime (the clock is unified
-    /// onto source PTS), so either is correct; sourceTime keeps the intent
-    /// explicit.
+    /// Prune cues whose `endTime` is older than the retention window. Uses `sourceTime` because cue.startTime/endTime are absolute source PTS seconds (see EmbeddedSubtitleDecoder.decode).
     @MainActor
     private func pruneOldSubtitleCues(_ cues: inout [SubtitleCue]) {
         guard !cues.isEmpty else { return }
@@ -471,11 +404,7 @@ extension AetherEngine {
         cues.removeAll { $0.endTime < cutoff }
     }
 
-    /// Cancel the embedded-subtitle side reader: cancel the task AND
-    /// abort its demuxer. The markClosed matters because Task.cancel()
-    /// is only observed between reads; a side demuxer parked in a
-    /// network read (or the AVIO reconnect loop) would otherwise
-    /// survive the teardown (see runEmbeddedSubtitleReader).
+    /// Cancel task + markClosed the demuxer. markClosed is required because Task.cancel() is only observed between reads; an AVIO-parked demuxer would otherwise survive teardown.
     func cancelEmbeddedSubtitleReader(channel: SubtitleChannel = .primary) {
         switch channel {
         case .primary:
@@ -491,19 +420,7 @@ extension AetherEngine {
         }
     }
 
-    /// Decode a sidecar subtitle file (`.srt` / `.ass` / `.vtt` /
-    /// `.ssa` served alongside the media). The whole file is fetched
-    /// and decoded up-front via `SubtitleDecoder.decodeFile`, then the
-    /// resulting cues replace `subtitleCues` atomically.
-    /// `isLoadingSubtitles` flips on for the duration so the host can
-    /// show a spinner. Subsequent calls cancel any in-flight sidecar
-    /// decode.
-    ///
-    /// `httpHeaders`: extra headers for the subtitle fetch (WebDAV
-    /// auth and friends, #32). nil forwards the loaded session's
-    /// `LoadOptions.httpHeaders`, so a subtitle served by the same
-    /// authenticated host as the media works without repeating the
-    /// headers; pass an explicit dictionary (or `[:]`) to override.
+    /// Fetch and decode a sidecar subtitle file (.srt / .ass / .vtt / .ssa) via `SubtitleDecoder.decodeFile`, replacing `subtitleCues` atomically. `httpHeaders` nil forwards `LoadOptions.httpHeaders` (same auth as the media, #32).
     public func selectSidecarSubtitle(url: URL, httpHeaders: [String: String]? = nil) {
         cancelSidecarTask()
         // Sidecar replaces any active embedded stream.
@@ -517,11 +434,7 @@ extension AetherEngine {
         isLoadingSubtitles = true
 
         let effectiveHeaders = httpHeaders ?? loadedOptions.httpHeaders
-        // Mirror the embedded primary path (startEmbeddedSubtitleTask):
-        // an ASS/SSA sidecar honours the session's preserveASSMarkup so
-        // the host can drive a styled whole-script renderer. SRT / VTT
-        // carry no ASS payload, so the decoder falls back to plain text
-        // there regardless.
+        // ASS/SSA sidecars honour preserveASSMarkup so hosts can drive a styled renderer. SRT/VTT fall back to plain text regardless.
         let preserveASS = loadedOptions.preserveASSMarkup
         sidecarTask = Task { [weak self] in
             let result: SidecarDecodeResult
@@ -533,37 +446,27 @@ extension AetherEngine {
             } catch {
                 EngineLog.emit("[AetherEngine] sidecar decode failed: \(error)", category: .engine)
                 await MainActor.run {
-                    // Stale-task guard: a superseded sidecar load (A->B
-                    // switch) must not clear the SUCCESSOR's loading
-                    // spinner. isSubtitleActive alone doesn't cover this:
-                    // it is true again for B by the time A's error lands.
+                    // Stale-task guard: A->B switch; isSubtitleActive alone doesn't catch it (true again for B by the time A's error lands).
                     guard !Task.isCancelled, let self = self else { return }
-                    if self.isSubtitleActive {
-                        self.isLoadingSubtitles = false
-                    }
+                    if self.isSubtitleActive { self.isLoadingSubtitles = false }
                 }
                 return
             }
 
             await MainActor.run {
-                // Stale-task guard, mirroring the embedded path: without
-                // it a superseded load A whose decode outlives the A->B
-                // switch overwrites B's cues (isSubtitleActive is true
-                // again for B, so that check alone can't catch it).
+                // Stale-task guard: superseded load A must not overwrite B's cues (isSubtitleActive is true again for B).
                 guard !Task.isCancelled, let self = self else { return }
                 guard self.isSubtitleActive else { return }
-                // Sidecar cues stay in source PTS; host renders
-                // against `engine.sourceTime`, which already adds the
-                // active producer's playlist shift to AVPlayer's clock.
+                // Sidecar cues are in source PTS; host renders against engine.sourceTime (which folds playlistShiftSeconds).
                 self.subtitleCues = result.cues
                 self.sidecarASSHeader = result.assHeader
                 self.isLoadingSubtitles = false
+                // Native mov_text moov is declared at load; runtime sidecars drive only the host overlay (#55).
             }
         }
     }
 
-    /// Decode a sidecar subtitle file as the SECONDARY companion track
-    /// (issue #47), independent of the primary selection.
+    /// Decode a sidecar as the secondary companion track (issue #47), independent of the primary.
     public func selectSecondarySidecarSubtitle(url: URL, httpHeaders: [String: String]? = nil) {
         cancelSidecarTask(channel: .secondary)
         cancelEmbeddedSubtitleReader(channel: .secondary)
@@ -578,9 +481,7 @@ extension AetherEngine {
         secondarySidecarTask = Task { [weak self] in
             let result: SidecarDecodeResult
             do {
-                // Secondary is always rendered as plain text by the host
-                // (it never drives libass), so it never preserves ASS
-                // markup, mirroring the embedded secondary path (#47).
+                // Secondary is plain text only (never drives libass, mirroring embedded secondary #47).
                 result = try await SubtitleDecoder.decodeFile(url: url, httpHeaders: effectiveHeaders)
             } catch {
                 EngineLog.emit("[AetherEngine] secondary sidecar decode failed: \(error)", category: .engine)
@@ -599,8 +500,7 @@ extension AetherEngine {
         }
     }
 
-    /// Turn subtitles off and clear cached cues. Tears down both the
-    /// sidecar SRT decode task and the side-demuxer embedded reader.
+    /// Disable primary subtitles, clear cues, cancel sidecar task + side demuxer, cancel multi-decode reader, clear native mov_text stores (#55, all-tracks). `nativeSubtitleTracks` is NOT cleared: the host needs the list to re-select after an audio/subtitle switch; only `stop()` / `load()` reset it.
     public func clearSubtitle() {
         cancelSidecarTask()
         cancelEmbeddedSubtitleReader()
@@ -610,6 +510,13 @@ extension AetherEngine {
         subtitleCues = []
         sidecarASSHeader = nil
         isLoadingSubtitles = false
+        cancelNativeSubtitleReaders()
+        nativeVideoSession?.nativeSubtitleCueStoresForSession.forEach { $0.clear() }
+        nativeVideoSession?.nativeSubtitleCueStoresForSession = []
+        nativeVideoSession?.nativeSubtitleLanguagesForSession = []
+        nativeVideoSession?.producer?.subtitleCueStores = []
+        nativeVideoSession?.producer?.nativeSubtitleLanguages = []
+        nativeSubtitleRenditionAvailable = false
     }
 
     func cancelSidecarTask(channel: SubtitleChannel = .primary) {
@@ -633,5 +540,225 @@ extension AetherEngine {
         isSecondarySubtitleActive = false
         secondarySubtitleCues = []
         isLoadingSecondarySubtitles = false
+    }
+
+    // MARK: - Native multi-track decode (#55, all-tracks)
+
+    /// Launch the multi-decode reader that fills every text track's store in one side-demuxer pass (#55, all-tracks). Separate from the inline host-overlay path (subtitleCues). Idempotent: cancels any prior reader first. `stores` is ordinal-aligned with `nativeSubtitleTrackTable`.
+    func startNativeSubtitleReaders(url: URL, stores: [NativeSubtitleCueStore]) {
+        cancelNativeSubtitleReaders()
+        var pairs: [(streamIndex: Int32, store: NativeSubtitleCueStore)] = []
+        for (ordinal, entry) in nativeSubtitleTrackTable.enumerated() {
+            guard ordinal < stores.count, let src = entry.sourceStreamIndex else { continue }
+            pairs.append((Int32(src), stores[ordinal]))
+        }
+        guard !pairs.isEmpty else { return }
+
+        var customClone: IOReader? = nil
+        if isCustomSource {
+            guard let clone = customReader?.makeIndependentReader() else { return }
+            customClone = clone
+        }
+        let headers = loadedOptions.httpHeaders
+        let formatHint = customFormatHint
+        let w = sourceVideoWidth > 0 ? sourceVideoWidth : 1920
+        let h = sourceVideoHeight > 0 ? sourceVideoHeight : 1080
+        let startAt = sourceTime
+        let reader = customClone
+        nativeSubtitleReadersTask = Task.detached(priority: .utility) { [weak self] in
+            await self?.runNativeSubtitleReaders(
+                url: url, reader: reader, formatHint: formatHint, headers: headers,
+                pairs: pairs, startAt: startAt, videoWidth: w, videoHeight: h
+            )
+        }
+    }
+
+    /// Cancel the multi-decode reader + markClosed its side demuxer (mirrors `cancelEmbeddedSubtitleReader`).
+    func cancelNativeSubtitleReaders() {
+        nativeSubtitleReadersTask?.cancel()
+        nativeSubtitleReadersTask = nil
+        nativeSubtitleReadersDemuxer?.markClosed()
+        nativeSubtitleReadersDemuxer = nil
+    }
+
+    /// Multi-stream side-demuxer pass: one EmbeddedSubtitleDecoder per text stream, writing to NativeSubtitleCueStores (not subtitleCues). Mirrors `runEmbeddedSubtitleReader` (prewarm, re-sample, -2 s lead-in, park). Always plain text: mov_text muxer carries no ASS markup.
+    nonisolated private func runNativeSubtitleReaders(
+        url: URL, reader: IOReader?, formatHint: String?,
+        headers: [String: String],
+        pairs: [(streamIndex: Int32, store: NativeSubtitleCueStore)],
+        startAt: Double, videoWidth: Int32, videoHeight: Int32
+    ) async {
+        let demuxer = Demuxer()
+        let registered = await MainActor.run { [weak self] () -> Bool in
+            guard !Task.isCancelled, let self else { return false }
+            self.nativeSubtitleReadersDemuxer = demuxer
+            return true
+        }
+        guard registered else {
+            reader?.close()
+            return
+        }
+        defer {
+            Task { @MainActor [weak self, weak demuxer] in
+                if let self, let demuxer, self.nativeSubtitleReadersDemuxer === demuxer {
+                    self.nativeSubtitleReadersDemuxer = nil
+                }
+            }
+        }
+        do {
+            if let reader = reader {
+                try demuxer.open(reader: reader, formatHint: formatHint)
+            } else {
+                try demuxer.open(url: url, extraHeaders: headers)
+            }
+        } catch {
+            EngineLog.emit("[AetherEngine] native subtitle readers open failed: \(error)", category: .engine)
+            reader?.close()
+            return
+        }
+        defer {
+            demuxer.close()
+            reader?.close()
+        }
+
+        // Prewarm MKV cue index (lives at EOF), same as the inline reader.
+        let duration = demuxer.duration
+        if duration > 0 {
+            demuxer.seek(to: duration * 0.5)
+        }
+        let freshPlayhead = await MainActor.run { [weak self] in self?.sourceTime }
+        let effectiveStart = max(startAt, freshPlayhead ?? startAt)
+        let seekTo = max(0, effectiveStart - 2.0)
+        demuxer.seek(to: seekTo)
+
+        // A decoder that fails to open is skipped (track gets no cues).
+        var routes: [Int32: (decoder: EmbeddedSubtitleDecoder, store: NativeSubtitleCueStore, tb: AVRational)] = [:]
+        for pair in pairs {
+            guard let stream = demuxer.stream(at: pair.streamIndex),
+                  let decoder = EmbeddedSubtitleDecoder(
+                      stream: stream,
+                      sourceVideoWidth: videoWidth,
+                      sourceVideoHeight: videoHeight,
+                      preserveASSMarkup: false
+                  )
+            else {
+                EngineLog.emit("[AetherEngine] native subtitle decoder open failed for stream=\(pair.streamIndex)", category: .engine)
+                continue
+            }
+            // Bitmap codecs excluded at load-time, but guard here too: bitmap bodies cannot become mov_text samples.
+            if EmbeddedSubtitleDecoder.isBitmapCodec(decoder.codecID) { continue }
+            routes[pair.streamIndex] = (decoder, pair.store, stream.pointee.time_base)
+        }
+        guard !routes.isEmpty else { return }
+
+        EngineLog.emit(
+            "[AetherEngine] native subtitle readers started: streams=\(routes.keys.sorted()) " +
+            "startAt=\(String(format: "%.2f", startAt))s effectiveStart=\(String(format: "%.2f", effectiveStart))s " +
+            "seekTo=\(String(format: "%.2f", seekTo))s",
+            category: .engine
+        )
+
+        var playheadSnapshot = effectiveStart
+        var parkLogged = false
+        var timeBaseCache: [Int32: AVRational] = [:]
+        var totalCues = 0
+
+        readLoop: while !Task.isCancelled {
+            guard let pkt = try? demuxer.readPacket() else { break }
+            let streamIdx = pkt.pointee.stream_index
+
+            let rawTS = pkt.pointee.pts != Int64.min ? pkt.pointee.pts : pkt.pointee.dts
+            var pktSeconds: Double?
+            if rawTS != Int64.min {
+                let ptb: AVRational
+                if let cached = timeBaseCache[streamIdx] {
+                    ptb = cached
+                } else {
+                    ptb = demuxer.stream(at: streamIdx)?.pointee.time_base ?? AVRational(num: 0, den: 1)
+                    timeBaseCache[streamIdx] = ptb
+                }
+                if ptb.num > 0, ptb.den > 0 {
+                    pktSeconds = Double(rawTS) * Double(ptb.num) / Double(ptb.den)
+                }
+            }
+
+            if let route = routes[streamIdx] {
+                let event = route.decoder.decode(packet: pkt, streamTimeBase: route.tb)
+                var p: UnsafeMutablePointer<AVPacket>? = pkt
+                trackedPacketFree(&p)
+                if let event, !event.cues.isEmpty {
+                    totalCues += event.cues.count
+                    route.store.appendCues(event.cues)
+                    let hasCues = route.store.cueCount > 0  // Snapshot locally; route can't be captured in the MainActor closure (Sendable).
+
+                    if hasCues {
+                        await MainActor.run { [weak self] in
+                            guard !Task.isCancelled, let self else { return }
+                            self.nativeSubtitleRenditionAvailable = true
+                        }
+                    }
+                }
+            } else {
+                var p: UnsafeMutablePointer<AVPacket>? = pkt
+                trackedPacketFree(&p)
+            }
+
+            // Park to keep 90 s read-ahead > 60 s producer buffer, stopping the connection draining at line rate.
+            if let pktSeconds, pktSeconds > playheadSnapshot + Self.embeddedSubtitleReadAheadSeconds {
+                while !Task.isCancelled {
+                    guard let fresh = await MainActor.run(body: { [weak self] in self?.sourceTime }) else {
+                        break readLoop
+                    }
+                    playheadSnapshot = fresh
+                    if pktSeconds <= playheadSnapshot + Self.embeddedSubtitleReadAheadSeconds { break }
+                    if !parkLogged {
+                        parkLogged = true
+                        EngineLog.emit(
+                            "[AetherEngine] native subtitle readers parked: " +
+                            "demuxPos=\(String(format: "%.1f", pktSeconds))s " +
+                            "playhead=\(String(format: "%.1f", playheadSnapshot))s",
+                            category: .engine
+                        )
+                    }
+                    do { try await Task.sleep(nanoseconds: 500_000_000) } catch { break readLoop }
+                }
+            }
+        }
+
+        EngineLog.emit(
+            "[AetherEngine] native subtitle readers exited (cancelled=\(Task.isCancelled)) totalCues=\(totalCues)",
+            category: .engine
+        )
+    }
+
+    /// Select or deselect the native mov_text track by ordinal (#55). nil deselects all. Matches by `extendedLanguageTag` first (language-rank-aware for same-language duplicates), falls back to positional index. No-op when no legible group or ordinal out of range.
+    public func setNativeSubtitleSelected(track ordinal: Int?) {
+        guard let item = currentAVPlayer?.currentItem else { return }
+        // Capture track list; avoid capturing self to keep MainActor re-entrancy to one hop.
+        let tracks = nativeSubtitleTracks
+        Task { @MainActor in
+            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
+            guard !group.options.isEmpty else { return }
+            guard let ordinal else {
+                item.select(nil, in: group)
+                return
+            }
+            // Rank-based selection: a naive .first { hasPrefix(lang) } always returns the first same-language option regardless of requested ordinal. Compute the rank within same-language tracks and pick the matching AVFoundation option.
+            var selected: AVMediaSelectionOption?
+            if ordinal < tracks.count, let lang = tracks[ordinal].language {
+                let rank = NativeSubtitleTrack.sameLanguageRank(of: ordinal, in: tracks)
+                let sameLangOptions = group.options.filter {
+                    $0.extendedLanguageTag?.hasPrefix(lang) == true
+                }
+                if rank < sameLangOptions.count {
+                    selected = sameLangOptions[rank]
+                }
+            }
+            if selected == nil, ordinal < group.options.count {
+                selected = group.options[ordinal]
+            }
+            guard let option = selected else { return }
+            item.select(option, in: group)
+        }
     }
 }
