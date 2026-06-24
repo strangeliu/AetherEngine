@@ -149,7 +149,7 @@ public final class AetherEngine: ObservableObject {
     /// "libavcodec VP9 (SW)"). nil while idle; cleared in stopInternal so sessions never inherit the previous label.
     @Published public internal(set) var activeVideoDecoder: String?
 
-    /// Human-readable audio pipeline label (e.g. "Stream-copy (EAC3+JOC Atmos)", "FLAC bridge <- TrueHD",
+    /// Human-readable audio pipeline label (e.g. "Stream-copy (EAC3+JOC Atmos)", "TrueHD → FLAC bridge",
     /// "libavcodec <codec> -> CoreAudio"). nil when no audio or no session.
     @Published public internal(set) var activeAudioDecoder: String?
 
@@ -1327,14 +1327,31 @@ public final class AetherEngine: ObservableObject {
     /// loads so audio-track-switch and background reopen replays the metadata.
     var pendingExternalMetadata: [AVMetadataItem] = []
 
-    /// Stage Now Playing metadata. Prefer this over writing to MPNowPlayingInfoCenter.nowPlayingInfo: AVKit /
-    /// MPNowPlayingSession reads AVPlayerItem.externalMetadata, and manual writes race its internal serial queue
-    /// on tvOS 26 and trip an assertion. Safe to call before load(); items are replayed at host creation.
+    /// Stage AVKit externalMetadata for the on-screen info pane (video path / AVPlayerViewController). On the video
+    /// path AVKit also republishes it as Now-Playing Info. The bare-AVPlayer audio path has no AVPlayerViewController,
+    /// so for system Now-Playing on that path use `setAudioNowPlayingInfo` instead. Safe to call before load();
+    /// items are replayed at host creation.
     public func setExternalMetadata(_ items: [AVMetadataItem]) {
         pendingExternalMetadata = items
         nativeHost?.setExternalMetadata(items)
         audioAVPlayerHost?.setExternalMetadata(items)
     }
+
+    #if os(iOS) || os(tvOS)
+    /// Staged per-item Now-Playing dictionary for the audio AVPlayer path. Replayed at host creation.
+    var pendingAudioNowPlayingInfo: [String: Any] = [:]
+
+    /// Stage the system Now-Playing dictionary for the audio AVPlayer path (MPMediaItemProperty /
+    /// MPNowPlayingInfoProperty keys, including the host's already-force-decoded MPMediaItemArtwork). The host owns
+    /// the AVPlayer session with auto-publish OFF and publishes this to the session's own center, appending the
+    /// player-derived elapsed/rate/duration. Auto-publish is off deliberately: enabled, the session harvests and
+    /// decodes the asset's OWN embedded cover, crashing on a corrupt one (see AudioAVPlayerHost). Pass an empty dict
+    /// to clear. Safe before load(); replayed at host creation.
+    public func setAudioNowPlayingInfo(_ info: [String: Any]) {
+        pendingAudioNowPlayingInfo = info
+        audioAVPlayerHost?.setNowPlayingInfo(info)
+    }
+    #endif
 
     /// Playback volume (0.0-1.0). Routes to the active host only; writing all hosts changed subsequent music
     /// sessions. Remembered by `desiredVolume` so a pre-session write (e.g. app-init restore) isn't a no-op.
