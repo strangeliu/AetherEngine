@@ -8,7 +8,30 @@ import AetherEngine
 private func seekTestRun(url: URL, seeks: Int, gapMs: Int, settleSeconds: Double) async -> Int32 {
     // Tally log lines distinguishing cascade (pre-#35) vs. RestartCoalescer behavior (post-#35).
     let tally = UncheckedBox<[String: Int]>([:])
-    EngineLog.handler = { line in
+    // #65 discriminator: collect the sequence of published host shifts (one per producer restart) and the raw
+    // producer gate-open shifts. Two distinct values across a burst => cross-epoch shift divergence (Root A).
+    let publishedShifts = UncheckedBox<[Double]>([])
+    let gateOpenShifts = UncheckedBox<[Int]>([])
+    // #65 ledger: largest |drift| (actual source content minus planned source per opened segment). A multi-second
+    // value POSITIVELY confirms a content-vs-clock offset (Root B). Near-zero across a real restart cascade
+    // redirects the 6s symptom to the producer wedge. parkCount = abnormal backpressure parks (VOD wedge signature).
+    let maxLedgerDriftAbs = UncheckedBox<Double>(0)
+    let ledgerCount = UncheckedBox<Int>(0)
+    let parkCount = UncheckedBox<Int>(0)
+    // #65 fix signals: did the VOD wedge breaker fire and recover (Piece A producer re-anchor + Piece B
+    // engine seek-deadline clock reconcile)? A wedge that is BROKEN + re-anchored is the fix engaging.
+    let wedgeBrokenCount = UncheckedBox<Int>(0)
+    let reanchorCount = UncheckedBox<Int>(0)
+    let seekReconcileCount = UncheckedBox<Int>(0)
+    // EngineLog.handler fires from many threads concurrently (demuxer, producer, server, audio). Serialize the
+    // whole body: unsynchronized append to the Swift arrays below corrupts the heap (SIGTRAP) under load.
+    let handlerLock = NSLock()
+    // @Sendable so the closure is NOT inferred @MainActor from this @MainActor function: EngineLog invokes it
+    // synchronously from the HLSSegmentProducer.pump thread, and a MainActor-isolated body traps in Swift 6's
+    // executor check (_dispatch_assert_queue_fail) the moment it makes an isolation-crossing call (prefix(while:)).
+    EngineLog.handler = { @Sendable line in
+        handlerLock.lock()
+        defer { handlerLock.unlock() }
         let t = ISO8601DateFormatter.string(
             from: Date(), timeZone: .current,
             formatOptions: [.withTime, .withFractionalSeconds]
@@ -21,6 +44,33 @@ private func seekTestRun(url: URL, seeks: Int, gapMs: Int, settleSeconds: Double
         bump("coalesced",     "coalesced behind in-flight")
         bump("settleAdvance", "advancing to settled target")
         bump("abandon",       "abandoning it")
+        // "[AetherEngine] #65 VOD shift published: <X>s (prev ...". Parse the published seconds value.
+        if let r = line.range(of: "#65 VOD shift published: ") {
+            let tail = line[r.upperBound...]
+            if let sEnd = tail.range(of: "s "), let v = Double(tail[tail.startIndex..<sEnd.lowerBound]) {
+                publishedShifts.value.append(v)
+            }
+        }
+        // "[HLSSegmentProducer] video gate open: ... shift=<int>". Parse the raw producer shift (source ticks).
+        if let r = line.range(of: "shift="), line.contains("video gate open") {
+            let tail = line[r.upperBound...]
+            let digits = tail.prefix { $0 == "-" || $0.isNumber }
+            if let v = Int(digits) { gateOpenShifts.value.append(v) }
+        }
+        // "[HLSSegmentProducer] #65 ledger seg-... drift=<X>s ...". Track the largest magnitude content drift.
+        if line.contains("#65 ledger ") {
+            ledgerCount.value += 1
+            if let r = line.range(of: "drift=") {
+                let token = line[r.upperBound...].prefix { $0 == "-" || $0 == "." || $0.isNumber }
+                if let v = Double(token) { maxLedgerDriftAbs.value = max(maxLedgerDriftAbs.value, abs(v)) }
+            }
+        }
+        // "[HLSSegmentProducer] #65 backpressure PARK ...". Count abnormal parks (VOD wedge signature).
+        if line.contains("#65 backpressure PARK") { parkCount.value += 1 }
+        // Fix engaging: the wedge breaker exited the pump, the host re-anchored, and/or the seek deadline reconciled.
+        if line.contains("#65 backpressure WEDGE BROKEN") { wedgeBrokenCount.value += 1 }
+        if line.contains("#65 backpressure wedge: re-anchoring") { reanchorCount.value += 1 }
+        if line.contains("#65 seek did not land") { seekReconcileCount.value += 1 }
     }
 
     print("")
@@ -196,6 +246,57 @@ private func seekTestRun(url: URL, seeks: Int, gapMs: Int, settleSeconds: Double
     print("  INTERPRETATION: a high 'full restarts' with ZERO 'coalesced' is the")
     print("  pre-#35 cascade. Post-#35 should show 'coalesced' > 0 and far fewer")
     print("  full restarts for the same burst; 'abandoned' should trend to 0.")
+
+    // #65 discriminator: did the producer shift VARY across the burst's restart epochs?
+    let pubShifts = publishedShifts.value
+    let rawShifts = gateOpenShifts.value
+    let distinctPub = Set(pubShifts.map { ($0 * 1000).rounded() / 1000 })
+    let distinctRaw = Set(rawShifts)
+    print("")
+    print("  --- #65 cross-epoch shift discriminator ---")
+    print("  producer gate-open shifts (raw ticks) = \(rawShifts)  distinct=\(distinctRaw.count)")
+    print(String(format: "  host shifts published (seconds)       = %@  distinct=%d",
+                 "[" + pubShifts.map { String(format: "%.3f", $0) }.joined(separator: ", ") + "]",
+                 distinctPub.count))
+    print("  clockLead settle = \(String(format: "%.2f", settleClockLead))s  (headless ~0 by design; #65 is presented-vs-clock, invisible to ct-src)")
+    print("  ledger segments opened = \(ledgerCount.value)  maxContentDrift = \(String(format: "%.3f", maxLedgerDriftAbs.value))s  (the POSITIVE Root-B signal)")
+    print("  abnormal backpressure parks (VOD wedge signature) = \(parkCount.value)")
+    print("  #65 FIX signals: wedge breaks=\(wedgeBrokenCount.value)  producer re-anchors=\(reanchorCount.value)  seek-deadline reconciles=\(seekReconcileCount.value)")
+    let fixEngaged = wedgeBrokenCount.value > 0 || reanchorCount.value > 0 || seekReconcileCount.value > 0
+    if fixEngaged {
+        print("  >> #65 FIX ENGAGED: the VOD wedge breaker / seek-deadline reconcile fired during the burst. A")
+        print("     non-zero break+re-anchor with playback resuming afterward (clock advancing, no sustained PARK")
+        print("     escalation) is the recovery the fix is meant to produce. Confirm on device that picture resumes.")
+    }
+    if fullRestart == 0 {
+        print("  >> INCONCLUSIVE: 0 producer restarts. The file was fully produced before the burst, so")
+        print("     every seek hit the cache and the cross-epoch cascade never fired. Re-run with a LONGER")
+        print("     file (seek targets must land beyond the producer write head) to exercise #65.")
+    } else if maxLedgerDriftAbs.value >= 0.5 {
+        print("  >> ROOT B CONFIRMED (content-vs-clock): a segment was muxed with source content offset")
+        print("     \(String(format: "%.2f", maxLedgerDriftAbs.value))s from its planned/EXTINF position, so the presented frame leads the")
+        print("     clock by that much. Fix the content-drift source (off-plan seek landing / uniform-plan stride),")
+        print("     NOT a seam port. Grep '#65 ledger' for the exact seg/epoch.")
+    } else if distinctRaw.count > 1 || distinctPub.count > 1 {
+        print("  >> ROOT A (cross-epoch shift divergence): the producer published MORE THAN ONE shift across")
+        print("     the burst. Buffered bytes from a superseded epoch fold with the latest scalar -> picture")
+        print("     leads the clock. The live seam-history port is the fix.")
+    } else if parkCount.value > 0 {
+        if fixEngaged {
+            print("  >> PRODUCER WEDGE DETECTED AND BROKEN: \(parkCount.value) abnormal park(s) but the breaker fired")
+            print("     (\(wedgeBrokenCount.value) break(s), \(reanchorCount.value) re-anchor(s), \(seekReconcileCount.value) seek reconcile(s)).")
+            print("     This is the #65 fix recovering the livelock; verify on device that playback actually resumes.")
+        } else {
+            print("  >> PRODUCER WEDGE (UNRECOVERED): invariant shift AND ~zero ledger drift, but \(parkCount.value) abnormal")
+            print("     backpressure park(s) and the breaker did NOT fire. The 6s symptom is the frozen-clock/stall")
+            print("     artifact. Either the park stayed under the break threshold or the fix is not in this build.")
+        }
+    } else {
+        print("  >> NO ENGINE-LEVEL DIVERGENCE REPRODUCED: invariant shift, ledger drift ~0, no wedge. The headless")
+        print("     harness did not surface #65 in any engine signal. The avBufAhead+zeros from #65's earlier diag")
+        print("     are consistent with healthy playback, so they do NOT confirm Root B on their own. Re-run with a")
+        print("     LONGER high-bitrate file, or rely on the reporter device trace ('#65 ledger' + 'PARK' lines).")
+    }
     print("")
     print("VERDICT: seektest DONE (comparison harness; compare tallies old vs new build)")
     return 0

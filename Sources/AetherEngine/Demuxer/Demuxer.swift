@@ -13,20 +13,47 @@ struct DemuxerOpenProfile: Sendable {
     var maxAnalyzeDuration: Int64
     var avioPrefetch: Bool
     var avioChunkSize: Int
+    /// Per-chunk Range-request budget for the seekable (still-extraction) AVIO path.
+    /// Caps how long a single cold/stalled chunk read can park before it aborts.
+    /// Playback keeps the generous default (its reads go through the persistent
+    /// reader; this only bounds open-time size probes). Still extraction shrinks it
+    /// so a disposable scrub thumbnail never freezes the decode queue (issue #27).
+    var avioRequestTimeout: TimeInterval
+    /// Retry passes for a failed seekable chunk fetch. Still extraction drops this
+    /// to a single attempt: a scrub thumbnail is disposable and must fail fast
+    /// rather than ride a 3-retry-times-2-URL storm (issue #27).
+    var avioMaxRetries: Int
 
     static let playback = DemuxerOpenProfile(
         probesize: 50 * 1024 * 1024,
         maxAnalyzeDuration: 60 * 1_000_000,
         avioPrefetch: true,
-        avioChunkSize: 4 * 1024 * 1024
+        avioChunkSize: 4 * 1024 * 1024,
+        avioRequestTimeout: 35,
+        avioMaxRetries: 3
     )
 
     static let stillExtraction = DemuxerOpenProfile(
         probesize: 2 * 1024 * 1024,
         maxAnalyzeDuration: 2 * 1_000_000,
         avioPrefetch: false,
-        avioChunkSize: 1 * 1024 * 1024
+        avioChunkSize: 1 * 1024 * 1024,
+        avioRequestTimeout: 8,
+        avioMaxRetries: 1
     )
+
+    /// A copy of `self` with only the open-time probe budget overridden (#68).
+    /// A non-nil `probesize` / `maxAnalyzeDuration` replaces the matching field;
+    /// nil keeps the receiver's value. The AVIO tuning (prefetch, chunk size,
+    /// per-chunk read budget, retries) always rides through untouched so a caller
+    /// can shrink find_stream_info on a slow remote source without disturbing the
+    /// streaming reader.
+    func withProbeBudget(probesize: Int64?, maxAnalyzeDuration: Int64?) -> DemuxerOpenProfile {
+        var copy = self
+        if let probesize { copy.probesize = probesize }
+        if let maxAnalyzeDuration { copy.maxAnalyzeDuration = maxAnalyzeDuration }
+        return copy
+    }
 }
 
 /// AVFormatContext wrapper. HTTP(S) uses custom AVIO via URLSession (no built-in
@@ -42,6 +69,10 @@ public final class Demuxer: @unchecked Sendable {
     private var avioProvider: AVIOProvider?
     private var openProfile: DemuxerOpenProfile = .playback
 
+    /// Number of attached-picture (cover-art) streams reclassified to ATTACHMENT before
+    /// stream-info probing on the most recent open. See `reclassifyAttachedPictures`. (#75)
+    private(set) var attachedPictureStreamsReclassified: Int = 0
+
     // Memory probe: compare against RSS growth; 0 for file:// sources.
     var avioBytesFetched: Int64 { avioProvider?.cumulativeBytesFetched ?? 0 }
 
@@ -55,23 +86,43 @@ public final class Demuxer: @unchecked Sendable {
         (avioProvider as? AVIOReader)?.lastUnplannedReconnectAt
     }
 
+    // MARK: - Disc titles / chapters (#67)
+
+    private(set) var discTitles: [DiscTitle] = []
+    private(set) var selectedDiscTitleIndex: Int = 0
+
+    private func adoptDiscInfo(_ info: DiscInfo) {
+        discTitles = info.titles
+        selectedDiscTitleIndex = info.selectedTitleIndex
+    }
+
+    /// The disc's titles mapped to the public model (empty for non-disc sources).
+    func discTitleInfos() -> [TitleInfo] { discTitles.map { $0.titleInfo() } }
+    /// Chapters of the currently selected title (empty until BD/DVD chapters are populated).
+    func discChapterInfos() -> [ChapterInfo] { discTitles.chapterInfos(selectedIndex: selectedDiscTitleIndex) }
+    /// The id of the selected title, or nil for a non-disc source.
+    var selectedDiscTitleID: Int? {
+        discTitles.indices.contains(selectedDiscTitleIndex) ? discTitles[selectedDiscTitleIndex].id : nil
+    }
+
     /// Open a media URL and probe its streams.
     /// - Parameters:
     ///   - extraHeaders: Attached to every HTTP request (ignored for file:// URLs).
     ///   - isLive: Suppresses EOF synthesis and surfaces terminal error on reconnect cap.
-    func open(url: URL, extraHeaders: [String: String] = [:], profile: DemuxerOpenProfile = .playback, isLive: Bool = false) throws {
+    func open(url: URL, extraHeaders: [String: String] = [:], profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil) throws {
         self.openProfile = profile
         let isHTTP = url.scheme == "http" || url.scheme == "https"
 
         if isHTTP {
-            try openHTTP(url: url, extraHeaders: extraHeaders, isLive: isLive)
+            try openHTTP(url: url, extraHeaders: extraHeaders, isLive: isLive, selectTitleID: selectTitleID)
         } else {
             // Route a local DVD ISO through the disc adapter (FileIOReader keeps it
             // out of RAM). Falls back to the normal local open when not a disc.
             if url.isFileURL, let fileReader = FileIOReader(url: url),
-               let (discReader, discHint) = try DiscReader.wrap(fileReader) {
-                let bridge = CustomIOReaderBridge(reader: discReader)
-                let inputFormat = av_find_input_format(discHint)
+               let discInfo = try DiscReader.wrap(fileReader, selectTitleID: selectTitleID) {
+                adoptDiscInfo(discInfo)
+                let bridge = CustomIOReaderBridge(reader: discInfo.reader)
+                let inputFormat = av_find_input_format(discInfo.formatHint)
                 try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
                 return
             }
@@ -105,11 +156,12 @@ public final class Demuxer: @unchecked Sendable {
     /// no filename is available. `isLive` suppresses SEEK_END that latches EOF
     /// on forward-only readers (38ad60b). AetherEngine#36: DiscReader adapts
     /// DVD/BD ISOs to VOB/MPEGTS concat streams.
-    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false) throws {
+    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil) throws {
         self.openProfile = profile
-        if let (discReader, discHint) = try DiscReader.wrap(reader) {
-            let bridge = CustomIOReaderBridge(reader: discReader)
-            let inputFormat = av_find_input_format(discHint)
+        if let discInfo = try DiscReader.wrap(reader, selectTitleID: selectTitleID) {
+            adoptDiscInfo(discInfo)
+            let bridge = CustomIOReaderBridge(reader: discInfo.reader)
+            let inputFormat = av_find_input_format(discInfo.formatHint)
             try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
             return
         }
@@ -118,13 +170,36 @@ public final class Demuxer: @unchecked Sendable {
         try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
     }
 
-    private func openHTTP(url: URL, extraHeaders: [String: String], isLive: Bool = false) throws {
+    /// A remote disc image (ISO 9660 / UDF / BDMV) by URL extension. Gates the HTTP disc-adapter
+    /// path so a normal media URL keeps the optimized streaming AVIOReader open with no probe cost.
+    static func isDiscImageURL(_ url: URL) -> Bool {
+        ["iso", "img", "udf"].contains(url.pathExtension.lowercased())
+    }
+
+    private func openHTTP(url: URL, extraHeaders: [String: String], isLive: Bool = false, selectTitleID: Int? = nil) throws {
+        // A remote disc image goes through the same disc adapter as a local ISO (a raw .iso handed
+        // straight to libavformat fails to probe; it is a filesystem, not a media container, #64).
+        // Gated on the disc-image extension so normal media URLs skip the range-probe entirely; if
+        // the source is not a recognizable disc, fall through to the streaming reader.
+        if !isLive, Self.isDiscImageURL(url),
+           let discReader = HTTPDiscIOReader(url: url, extraHeaders: extraHeaders) {
+            if let discInfo = try DiscReader.wrap(discReader, selectTitleID: selectTitleID) {
+                adoptDiscInfo(discInfo)
+                let bridge = CustomIOReaderBridge(reader: discInfo.reader)
+                let inputFormat = av_find_input_format(discInfo.formatHint)
+                try openWithProvider(bridge, inputFormat: inputFormat, isLive: false)
+                return
+            }
+            discReader.close()
+        }
         let reader = AVIOReader(
             url: url,
             extraHeaders: extraHeaders,
             chunkSize: openProfile.avioChunkSize,
             prefetchEnabled: openProfile.avioPrefetch,
-            isLive: isLive
+            isLive: isLive,
+            chunkRequestTimeout: openProfile.avioRequestTimeout,
+            chunkMaxRetries: openProfile.avioMaxRetries
         )
         try openWithProvider(reader, isLive: isLive)
     }
@@ -189,7 +264,35 @@ public final class Demuxer: @unchecked Sendable {
         }
     }
 
+    /// True for streams carrying a single cover-art still (e.g. mjpeg poster). FFmpeg flags these
+    /// with `AV_DISPOSITION_ATTACHED_PIC` at open, independent of codec type. (#75)
+    static func isAttachedPicture(disposition: Int32) -> Bool {
+        (disposition & AV_DISPOSITION_ATTACHED_PIC) != 0
+    }
+
+    /// Reclassify cover-art streams to `AVMEDIA_TYPE_ATTACHMENT` BEFORE `avformat_find_stream_info`.
+    /// An unresolvable cover (mjpeg with no decodable frame, reported size 0x0) otherwise keeps
+    /// `has_codec_parameters` false, so find_stream_info reads to the full probe budget (tens of MB
+    /// on a remote source) before giving up, dominating open. find_stream_info syncs codecpar into
+    /// its internal avctx unconditionally at setup, and `has_codec_parameters` returns true for an
+    /// ATTACHMENT stream with no width/pixfmt/decoder dependency, so the probe stops once the real
+    /// streams resolve. Cover extraction reads `attached_pic` + the unchanged disposition (queued at
+    /// open), so it is unaffected. Discard is deliberately left untouched: `AVDISCARD_ALL` would make
+    /// `avformat_queue_attached_pictures` skip the cover. (#75)
+    private func reclassifyAttachedPictures(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
+        var count = 0
+        for i in 0..<Int(ctx.pointee.nb_streams) {
+            guard let stream = ctx.pointee.streams[i],
+                  let codecpar = stream.pointee.codecpar,
+                  Self.isAttachedPicture(disposition: stream.pointee.disposition) else { continue }
+            codecpar.pointee.codec_type = AVMEDIA_TYPE_ATTACHMENT
+            count += 1
+        }
+        attachedPictureStreamsReclassified = count
+    }
+
     private func probeStreams(_ ctx: UnsafeMutablePointer<AVFormatContext>) throws {
+        reclassifyAttachedPictures(ctx)
         let findRet = avformat_find_stream_info(ctx, nil)
         guard findRet >= 0 else {
             throw DemuxerError.streamInfoFailed(code: findRet)
@@ -345,7 +448,11 @@ public final class Demuxer: @unchecked Sendable {
             name = "Track \(index) (\(codecName))"
         }
 
-        let isDefault = (stream.pointee.disposition & AV_DISPOSITION_DEFAULT) != 0
+        let disposition = stream.pointee.disposition
+        let isDefault = (disposition & AV_DISPOSITION_DEFAULT) != 0
+        let isForced = (disposition & AV_DISPOSITION_FORCED) != 0
+        let isHearingImpaired = (disposition & AV_DISPOSITION_HEARING_IMPAIRED) != 0
+        let isCommentary = (disposition & AV_DISPOSITION_COMMENT) != 0
         let channels = Int(codecpar.pointee.ch_layout.nb_channels)
 
         // EAC3 profile 30 = JOC (Dolby Atmos on streaming). Lets UI label "Atmos".
@@ -373,6 +480,9 @@ public final class Demuxer: @unchecked Sendable {
             language: language,
             channels: channels,
             isDefault: isDefault,
+            isForced: isForced,
+            isHearingImpaired: isHearingImpaired,
+            isCommentary: isCommentary,
             isAtmos: isAtmos,
             assHeader: assHeader
         )
@@ -520,6 +630,19 @@ public final class Demuxer: @unchecked Sendable {
         // is authoritative, not ret.
         let capped = reader?.readDeadlineFired ?? false
         return ret >= 0 && !capped
+    }
+
+    /// Arm a wall-clock read deadline on the AVIO reader so a stalled HTTP read
+    /// (seek or readPacket) aborts instead of parking. Used by FrameExtractor still
+    /// extraction so a disposable scrub thumbnail bounds its decode and never freezes
+    /// the serial decode queue (issue #27). No-op for file:// / custom sources.
+    func beginReadDeadline(secondsFromNow seconds: TimeInterval) {
+        (avioProvider as? AVIOReader)?.beginReadDeadline(secondsFromNow: seconds)
+    }
+
+    /// Disarm the read deadline armed by `beginReadDeadline`.
+    func endReadDeadline() {
+        (avioProvider as? AVIOReader)?.endReadDeadline()
     }
 
     /// Fast lock-free unblock: AVIO read callback returns -1, av_read_frame returns

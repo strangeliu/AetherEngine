@@ -119,7 +119,8 @@ public final class AetherEngine: ObservableObject {
     // internal(set): syncPublishedAudioStateFromNativeSession replaces the probe-derived list with side-demuxer
     // tracks for demuxed-audio live sources after load completes.
     @Published public internal(set) var audioTracks: [TrackInfo] = []
-    @Published public private(set) var subtitleTracks: [TrackInfo] = []
+    // internal(set): the disc title-switch reload republishes the new title's tracks from AetherEngine+Loading.
+    @Published public internal(set) var subtitleTracks: [TrackInfo] = []
     /// Container metadata (tags + cover). Populated from the probe demuxer before backend dispatch; nil while idle.
     @Published public private(set) var metadata: MediaMetadata?
     /// Active audio stream index (matches TrackInfo.id), or nil when no audio is wired. Updated synchronously
@@ -132,6 +133,26 @@ public final class AetherEngine: ObservableObject {
     /// Use for media-attribute labels (Stats for Nerds); use `videoFormat` for panel-rendering UI.
     /// Late HDR10+ T.35 SEI upgrades flip this independently of `videoFormat`'s panel guard.
     @Published public internal(set) var sourceVideoFormat: VideoFormat = .sdr
+
+    // MARK: - Disc titles / chapters (#67)
+
+    /// Selectable titles on the loaded disc image (Blu-ray playlists / DVD titles), longest first so
+    /// id 0 is the main feature. Empty for non-disc sources. Populated from the probe demuxer at load.
+    @Published public internal(set) var discTitles: [TitleInfo] = []
+    /// The disc title currently playing, or nil for a non-disc source. Updated on `selectTitle` reload.
+    @Published public internal(set) var selectedDiscTitle: TitleInfo?
+    /// Chapters of the selected title. Empty until Blu-ray chapter parsing ships (Phase 2); declared
+    /// now so hosts can bind the picker against a stable API.
+    @Published public internal(set) var discChapters: [ChapterInfo] = []
+    /// The id of the title the disc demuxer should (re)open with. Mirrors `selectedDiscTitle?.id` but
+    /// kept as plain state so it survives the stopInternal inside a reload and threads into audio-switch /
+    /// background-resume reopens (a URL-disc reopen with no id would silently revert to the main title).
+    var activeDiscTitleID: Int?
+
+    /// Source container start PTS (seconds) from the probe (AVFormatContext.start_time). The software-path
+    /// playback clock begins here (the native path's content base is `playlistShiftSeconds`), so a DVD
+    /// chapter seek adds it to the chapter's title-relative (0-based) target. 0 when unknown (#67).
+    var sourceStartSeconds: Double = 0
 
     /// Active playback backend: `.native` (AVPlayer) or `.software` (SoftwarePlaybackHost/dav1d/libavcodec).
     /// Exposed for diagnostic overlays; hosts should not branch on it.
@@ -158,6 +179,10 @@ public final class AetherEngine: ObservableObject {
     @Published public internal(set) var subtitleCues: [SubtitleCue] = []
     @Published public internal(set) var isLoadingSubtitles: Bool = false
     @Published public internal(set) var isSubtitleActive: Bool = false
+    /// Active primary embedded subtitle stream index (matches TrackInfo.id), or nil when subtitles are off or
+    /// a sidecar (not an embedded track) is active. Mirrors `activeAudioTrackIndex` so a host picker reflects
+    /// the track auto-selected by `LoadOptions.preferredSubtitleLanguages` (#73) as well as host `selectSubtitleTrack` calls.
+    @Published public internal(set) var activeSubtitleTrackIndex: Int?
 
     /// ASS script header ([Script Info] + [V4+ Styles] + [Events] Format line) for the primary sidecar, or nil.
     /// Populated when `LoadOptions.preserveASSMarkup` is set and the file is ASS/SSA; `subtitleCues` then carry
@@ -288,6 +313,15 @@ public final class AetherEngine: ObservableObject {
 
     /// Loopback HLS-fMP4 engine. Non-nil between load and stop.
     var nativeVideoSession: HLSVideoEngine?
+
+    /// #65: thread-safe mirror of AVPlayer's rendered (playlist-axis) position, updated on the main actor by
+    /// the $renderedTime sink. Read off-main by the producer when it re-anchors on a backpressure wedge.
+    let renderedPositionMirror = AtomicDouble(0)
+
+    /// #65: how long a native VOD seek may stay pending before the engine checks for a wedge. A normal
+    /// loopback seek lands in ~1-2s and slow-but-buffering seeks refill within it; only a starved seek
+    /// (no forward buffer after the budget) is reconciled.
+    static let nativeSeekReconcileBudgetSeconds: Double = 8.0
 
     /// Native AVPlayer + AVPlayerLayer host. Non-nil between load and stop.
     var nativeHost: NativeAVPlayerHost?
@@ -615,13 +649,15 @@ public final class AetherEngine: ObservableObject {
         url: URL,
         startPosition: Double? = nil,
         options: LoadOptions = .init(),
-        audioSourceStreamIndex: Int32? = nil
+        audioSourceStreamIndex: Int32? = nil,
+        discTitleID: Int? = nil
     ) async throws -> SourceProbe? {
         try await load(
             source: .url(url),
             startPosition: startPosition,
             options: options,
-            audioSourceStreamIndex: audioSourceStreamIndex
+            audioSourceStreamIndex: audioSourceStreamIndex,
+            discTitleID: discTitleID
         )
     }
 
@@ -648,11 +684,16 @@ public final class AetherEngine: ObservableObject {
     /// probe runs there) and when the probe failed but playback
     /// proceeds anyway (URL sources can be reopened internally).
     @discardableResult
+    /// - Parameter discTitleID: For a disc image (Blu-ray / DVD ISO), the title to open (id from
+    ///   `discTitles`). nil opens the main title. Threaded into the probe so the chosen title is honored
+    ///   on the first frame; an out-of-range id clamps to the main title. `selectTitle(id:)` and
+    ///   background-resume route through here to (re)open at the right title (#67).
     public func load(
         source: MediaSource,
         startPosition: Double? = nil,
         options: LoadOptions = .init(),
-        audioSourceStreamIndex: Int32? = nil
+        audioSourceStreamIndex: Int32? = nil,
+        discTitleID: Int? = nil
     ) async throws -> SourceProbe? {
         // Preserve the NativeAVPlayerHost across native->native reloads so AVKit's system Now-Playing
         // registration survives the seam (issue #15). Captured before stopInternal resets playbackBackend;
@@ -696,6 +737,9 @@ public final class AetherEngine: ObservableObject {
         nativeSubtitleTracks = []
         metadata = nil
         fontAttachments = []
+        discTitles = []
+        selectedDiscTitle = nil
+        discChapters = []
         subtitleCueDiagnosticCount = 0
         // Reset format/dimension state so paths that skip the probe (nativeRemoteHLS) or find no video
         // don't keep publishing the predecessor's values (e.g. Live TV after an HDR10 film kept reporting .hdr10).
@@ -744,14 +788,18 @@ public final class AetherEngine: ObservableObject {
             // AetherEngine#10: a @MainActor async body without a suspension point blocks the main thread
             // despite the async signature; Task.detached.value introduces a real background hop.
             try await Task.detached(priority: .userInitiated) { [probe, source, options] in
+                // Caller-bounded find_stream_info budget (#68); nil keeps the .playback default. This probe
+                // demuxer is reused as the session demuxer, so the cap lands on the open that actually pays it.
+                let probeProfile = DemuxerOpenProfile.playback.withProbeBudget(
+                    probesize: options.probesize, maxAnalyzeDuration: options.maxAnalyzeDuration)
                 switch source {
                 case .url(let u):
                     // isLive configures the AVIOReader for endless-feed mode; must be set at open time because
                     // the probe demuxer is reused as the session demuxer (avformat_open_input runs only once).
-                    try probe.open(url: u, extraHeaders: options.httpHeaders, isLive: options.isLive)
+                    try probe.open(url: u, extraHeaders: options.httpHeaders, profile: probeProfile, isLive: options.isLive, selectTitleID: discTitleID)
                 case .custom(let reader, let formatHint):
                     // isLive suppresses SEEK_END duration estimate on forward-only live readers; same open-time requirement.
-                    try probe.open(reader: reader, formatHint: formatHint, isLive: options.isLive)
+                    try probe.open(reader: reader, formatHint: formatHint, profile: probeProfile, isLive: options.isLive, selectTitleID: discTitleID)
                 }
             }.value
             probeOpened = true
@@ -811,20 +859,36 @@ public final class AetherEngine: ObservableObject {
         subtitleTracks = probedSubtitleTracks
         metadata = probeOpened ? probe.mediaMetadata() : nil
         fontAttachments = probeOpened ? probe.fontAttachmentInfos() : []
+        // Disc titles/chapters off the probe demuxer (post-detach, on MainActor) so the host can populate
+        // a title picker. selectedDiscTitleID reflects what DiscReader.wrap actually selected (discTitleID
+        // clamped to an in-range id); non-disc sources report empty/nil (#67).
+        discTitles = probeOpened ? probe.discTitleInfos() : []
+        discChapters = probeOpened ? probe.discChapterInfos() : []
+        activeDiscTitleID = probeOpened ? probe.selectedDiscTitleID : nil
+        selectedDiscTitle = activeDiscTitleID.flatMap { id in discTitles.first { $0.id == id } }
+        // Content start PTS for the software-path chapter-seek base (see sourceStartSeconds). start_time is
+        // AV_NOPTS_VALUE (Int64.min) when unknown; only a positive value is a real offset.
+        let probedStartTime = probeOpened ? probe.formatStartTime : 0
+        sourceStartSeconds = probedStartTime > 0 ? Double(probedStartTime) / Double(AV_TIME_BASE) : 0
         // Assemble SourceProbe now while the demuxer is open; ownership transfers to loadNative/loadSoftware
         // after which streams are gone (AetherEngine#28).
         let sourceProbe: SourceProbe? = probeOpened
             ? Self.makeSourceProbe(demuxer: probe, displayURL: url)
             : nil
-        // Resolve the initial audio track: host override takes precedence; invalid override falls back to auto.
-        // nil when source has no audio (host can hide the picker without recomputing).
-        let resolvedInitialAudio: Int32
-        if let override = audioSourceStreamIndex,
-           probedAudioTracks.contains(where: { $0.id == Int(override) }) {
-            resolvedInitialAudio = override
-        } else {
-            resolvedInitialAudio = probedDefaultAudioIndex
-        }
+        // Resolve the initial audio track: an explicit host override wins, else the ordered language
+        // preference (#72) resolved from this single probe. selectedAudio is nil when neither applies,
+        // so the session keeps its own default pick (empty preferences + no override is a behavioural
+        // no-op). Passing selectedAudio into session start lets the host honor a saved language on the
+        // first frame without a separate pre-probe or a selectAudioTrack reload.
+        // On probe failure (probedAudioTracks empty) the override can't be validated, so honor it
+        // verbatim and let the reopened session re-validate it: an explicit audioSourceStreamIndex
+        // still wins (the contract), matching pre-#72 behavior where the raw override was passed through.
+        let selectedAudio = Self.selectAudioIndex(
+            tracks: probedAudioTracks,
+            override: audioSourceStreamIndex,
+            preferredLanguages: options.preferredAudioLanguages
+        ) ?? (probeOpened ? nil : audioSourceStreamIndex)
+        let resolvedInitialAudio = selectedAudio ?? probedDefaultAudioIndex
         activeAudioTrackIndex = resolvedInitialAudio >= 0 ? Int(resolvedInitialAudio) : nil
         let snappedRate = FrameRateSnap.snap(detectedRate ?? 0)
         EngineLog.emit("[AetherEngine] load url=\(url.absoluteString) source-format=\(detectedFormat) effective-format=\(effectiveFormat) rate=\(snappedRate.map { String(format: "%.3f", $0) } ?? "n/a")", category: .engine)
@@ -998,7 +1062,7 @@ public final class AetherEngine: ObservableObject {
                     url: url,
                     sourceHTTPHeaders: options.httpHeaders,
                     startPosition: startPosition,
-                    audioSourceStreamIndex: audioSourceStreamIndex,
+                    audioSourceStreamIndex: selectedAudio,
                     isLive: options.isLive,
                     dvrWindowSeconds: options.dvrWindowSeconds,
                     preopenedDemuxer: probeOpened ? probe : nil,
@@ -1025,7 +1089,7 @@ public final class AetherEngine: ObservableObject {
                     url: url,
                     sourceHTTPHeaders: options.httpHeaders,
                     startPosition: startPosition,
-                    audioSourceStreamIndex: audioSourceStreamIndex,
+                    audioSourceStreamIndex: selectedAudio,
                     keepDvh1TagWithoutDV: options.keepDvh1TagWithoutDV,
                     matchContentEnabled: options.matchContentEnabled,
                     panelIsInHDRMode: panelHDRAfterHandshake,
@@ -1071,6 +1135,10 @@ public final class AetherEngine: ObservableObject {
             state = .error("Failed to load: \(error.localizedDescription)")
             throw error
         }
+        // Honor a saved subtitle-language preference on the first frame (#73). Runs only on the successful
+        // video path (the audio-only branch returns earlier and renders no subtitles); a no-op when the
+        // preference list is empty, no track matches, or the host already activated one.
+        applyPreferredSubtitleSelection(startAnchor: startPosition, sourceDuration: sourceProbe?.durationSeconds)
         return sourceProbe
     }
 
@@ -1134,6 +1202,9 @@ public final class AetherEngine: ObservableObject {
         }
         guard let url = loadedURL else { return }
         let pos = currentTime
+        // Snapshot the disc title before load()'s stopInternal wipes it, so a background-resumed disc image
+        // keeps the title the user selected instead of reverting to the main title (#67).
+        let titleID = activeDiscTitleID
         // Live: rejoin at the live edge; pre-suspend playhead is stale and may have slid out of the window.
         let resume: Double? = LiveReloadPolicy.resumePosition(
             isLive: loadedOptions.isLive, currentTime: pos)
@@ -1141,7 +1212,7 @@ public final class AetherEngine: ObservableObject {
         // backlog where the fresh-join contract (seg0 == live edge) no longer holds.
         var options = loadedOptions
         options.isLiveRejoin = options.isLive
-        try await load(url: url, startPosition: resume, options: options)
+        try await load(url: url, startPosition: resume, options: options, discTitleID: titleID)
         // Arm the watchdog so a live reopen whose AVPlayer never becomes ready fails visibly instead of freezing.
         if options.isLive, !options.nativeRemoteHLS, playbackBackend == .native {
             armLiveReloadWatchdog(generation: loadGeneration)
@@ -1150,8 +1221,9 @@ public final class AetherEngine: ObservableObject {
 
     public func seek(to seconds: Double) async {
         // Guard: a host scrub racing stop() must not flip an idle/error engine to .seeking -> .playing.
+        // .ended is terminal too: after end-of-media the host reloads to replay, it does not scrub a parked session.
         switch state {
-        case .idle, .error:
+        case .idle, .ended, .error:
             EngineLog.emit("[AetherEngine] seek(to:\(seconds)) ignored: no active session (state=\(state))", category: .engine)
             return
         case .loading:
@@ -1233,8 +1305,43 @@ public final class AetherEngine: ObservableObject {
         } else if let host = softwareHost {
             await host.seek(to: clockTarget)
         } else {
-            // Await real AVPlayer landing so isSeeking spans it (#37/#38).
-            await nativeHost?.seek(to: clockTarget)
+            // Await real AVPlayer landing so isSeeking spans it (#37/#38), but bound the wait (#65): a seek
+            // AVPlayer can never land (producer-wedge starvation) must not leave the optimistic clock latched
+            // forever. A normal/slow-but-buffering seek lands or keeps buffering well within the budget.
+            let landed = await nativeHost?.seek(to: clockTarget,
+                                                deadlineSeconds: Self.nativeSeekReconcileBudgetSeconds) ?? true
+            if !landed {
+                // Deadline expired. Only the surviving (winning) generation reconciles; a superseded seek
+                // returns at the guard below and lets the newer seek own the final state.
+                guard loadGeneration == gen, seekGeneration == seekGen else { return }
+                if let host = nativeHost,
+                   seekIsWedged(renderedTime: host.renderedTime, bufferedEnd: host.bufferedEnd) {
+                    // Genuine wedge: snap the clock back to AVPlayer's REAL rendered position (not the
+                    // unreachable optimistic target) and re-anchor the producer there.
+                    let avpReal = host.renderedTime
+                    nativeClockSeconds = avpReal
+                    clock.currentTime = avpReal + playlistShiftSeconds
+                    clock.sourceTime = avpReal + playlistShiftSeconds
+                    setProgrammaticSeek(inFlight: false, target: nil)
+                    // Hand state to AVPlayer's ACTUAL transport status, not the phantom .playing the normal
+                    // finalize forces nor the stuck .seeking we entered with: the $timeControlStatus sink is
+                    // gated on state already being .playing/.paused, so leaving .seeking would latch it there
+                    // forever even after the producer re-anchor recovers playback.
+                    state = (host.timeControlStatus == .paused) ? .paused : .playing
+                    isBuffering = host.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                    reanchorProducerToPlaylistTime(avpReal)
+                    EngineLog.emit(
+                        "[AetherEngine] #65 seek did not land within \(Self.nativeSeekReconcileBudgetSeconds)s "
+                        + "and AVPlayer is starved (rendered=\(String(format: "%.2f", avpReal))s "
+                        + "buffered=\(String(format: "%.2f", host.bufferedEnd))s); reconciled clock to rendered "
+                        + "position and re-anchored producer",
+                        category: .engine
+                    )
+                    return
+                }
+                // Slow-but-buffering: preserve the #37/#38 await-real-landing contract.
+                await nativeHost?.seek(to: clockTarget)
+            }
         }
         // Guard: stop/load during the await tore the session down; writing clock state would publish a phantom.
         // A superseding seek owns the final state.
@@ -1275,6 +1382,17 @@ public final class AetherEngine: ObservableObject {
         // Seek has physically landed.
         state = .playing
         setProgrammaticSeek(inFlight: false, target: nil)
+    }
+
+    /// #65: re-base the loopback producer onto AVPlayer's real (playlist-axis) position after a seek-deadline
+    /// wedge reconcile, so the segments AVPlayer is starved for get produced. requestRestart does blocking
+    /// teardown (old.stop + waitForFinish up to 5s) and is designed to run off-main, so dispatch it detached.
+    private func reanchorProducerToPlaylistTime(_ seconds: Double) {
+        guard let session = nativeVideoSession else { return }
+        Task.detached {
+            let idx = session.segmentIndexForPlaylistTime(seconds)
+            session.requestRestart(at: idx)
+        }
     }
 
     /// Deprecated alias. The engine clock is now unified onto source PTS; prefer `seek(to:)` in new code.
@@ -1342,11 +1460,11 @@ public final class AetherEngine: ObservableObject {
     var pendingAudioNowPlayingInfo: [String: Any] = [:]
 
     /// Stage the system Now-Playing dictionary for the audio AVPlayer path (MPMediaItemProperty /
-    /// MPNowPlayingInfoProperty keys, including the host's already-force-decoded MPMediaItemArtwork). The host owns
-    /// the AVPlayer session with auto-publish OFF and publishes this to the session's own center, appending the
-    /// player-derived elapsed/rate/duration. Auto-publish is off deliberately: enabled, the session harvests and
-    /// decodes the asset's OWN embedded cover, crashing on a corrupt one (see AudioAVPlayerHost). Pass an empty dict
-    /// to clear. Safe before load(); replayed at host creation.
+    /// MPNowPlayingInfoProperty keys, including the host's already-force-decoded, @Sendable-wrapped MPMediaItemArtwork).
+    /// The host owns the AVPlayer session with auto-publish ON; this is written to the per-item
+    /// AVPlayerItem.nowPlayingInfo (the documented, queue-safe channel) and the session merges in the player-derived
+    /// elapsed/rate/duration. Supplying a valid artwork keeps the system from falling back to the asset's embedded
+    /// cover. Pass an empty dict to clear. Safe before load(); replayed at host creation.
     public func setAudioNowPlayingInfo(_ info: [String: Any]) {
         pendingAudioNowPlayingInfo = info
         audioAVPlayerHost?.setNowPlayingInfo(info)
@@ -1429,6 +1547,92 @@ public final class AetherEngine: ObservableObject {
                 expectedGeneration: gen
             )
         }
+    }
+
+    /// Switch the active disc title (a Blu-ray playlist or DVD-Video title) mid-playback. Rebuilds the
+    /// pipeline from the new title's start; expect a brief black frame like a fresh load. No-op when `id`
+    /// is out of range, already selected, there is no disc, or the source is a forward-only custom reader.
+    /// `id` is a `TitleInfo.id` from `discTitles`. (#67)
+    public func selectTitle(id: Int) {
+        if isCustomSource && !customSourceIsSeekable {
+            EngineLog.emit(
+                "[AetherEngine] selectTitle(\(id)) ignored: forward-only custom source cannot rebuild its pipeline",
+                category: .engine
+            )
+            return
+        }
+        guard let url = loadedURL else { return }
+        guard discTitles.contains(where: { $0.id == id }) else {
+            EngineLog.emit(
+                "[AetherEngine] selectTitle: id=\(id) not in discTitles (\(discTitles.map { $0.id })), ignored",
+                category: .engine
+            )
+            return
+        }
+        if activeDiscTitleID == id { return }
+
+        EngineLog.emit("[AetherEngine] selectTitle: scheduling switch to title \(id)", category: .engine)
+        let gen = loadGeneration
+        let options = loadedOptions
+        let custom = isCustomSource
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            if custom {
+                // Custom readers (e.g. SMB ISO) have no URL to reopen; rebuild on the retained reader with the
+                // title override, restarting at the new title's head.
+                await self.reloadWithAudioOverride(
+                    url: url,
+                    audioStreamIndex: nil,
+                    expectedGeneration: gen,
+                    discTitleIDOverride: id,
+                    resumeOverride: 0
+                )
+            } else {
+                // Liveness guard: a stop()/load() enqueued between selectTitle and this body would otherwise be
+                // resurrected by the load() below (selectAudioTrack gets this for free via reloadWithAudioOverride).
+                guard self.loadGeneration == gen else {
+                    EngineLog.emit("[AetherEngine] selectTitle reload superseded before start; ignored", category: .engine)
+                    return
+                }
+                // URL/local disc: a full reload re-probes the new title and republishes audio/subtitle/title/
+                // duration plus re-runs the display-criteria handshake. Correct because a title switch changes
+                // content entirely (unlike the audio-switch fast path, which keeps the panel mode).
+                do {
+                    try await self.load(url: url, startPosition: 0, options: options, discTitleID: id)
+                } catch is CancellationError {
+                    // Superseded by a newer load/stop; it owns engine state.
+                } catch {
+                    EngineLog.emit("[AetherEngine] selectTitle reload failed: \(error)", category: .engine)
+                }
+            }
+        }
+    }
+
+    /// Seek to a chapter within the active disc title. `id` is a `ChapterInfo.id` from `discChapters`. A thin
+    /// wrapper over `seek(to:)` (no pipeline rebuild, since the chapter lives in the playing title's stream).
+    /// No-op when `id` is unknown. (#67)
+    public func selectChapter(id: Int) {
+        guard let chapter = discChapters.first(where: { $0.id == id }) else {
+            EngineLog.emit(
+                "[AetherEngine] selectChapter: id=\(id) not in discChapters (\(discChapters.map { $0.id })), ignored",
+                category: .engine
+            )
+            return
+        }
+        // discChapters are title-relative (0-based: chapter 1 = 0), matching the disc timeline and the
+        // 0-based title duration. The engine clock and seek(to:) run on the source-PTS axis, which begins at
+        // the title's content start; that base differs by backend (native re-times onto a 0-based playlist
+        // shifted by playlistShiftSeconds; the software path's raw clock begins at the container start,
+        // sourceStartSeconds). Add it so the seek lands on the chapter, not the base seconds early.
+        let base = (playbackBackend == .software) ? sourceStartSeconds : playlistShiftSeconds
+        let target = chapter.startSeconds + base
+        EngineLog.emit(
+            "[AetherEngine] selectChapter: seeking to chapter \(id) @ title-relative "
+            + "\(String(format: "%.2f", chapter.startSeconds))s -> source \(String(format: "%.2f", target))s "
+            + "(base \(String(format: "%.2f", base))s, backend \(playbackBackend))",
+            category: .engine
+        )
+        Task { @MainActor [weak self] in await self?.seek(to: target) }
     }
 
     /// Most recent sidecar subtitle URL; rehydrated by selectAudioTrack after pipeline reload. Cleared on clearSubtitle/stop.
@@ -1532,6 +1736,7 @@ public final class AetherEngine: ObservableObject {
         cancelSidecarTask()
         cancelEmbeddedSubtitleReader()
         activeEmbeddedSubtitleStreamIndex = -1
+        activeSubtitleTrackIndex = nil
         loadedSidecarURL = nil
         isSubtitleActive = false
         subtitleCues = []
@@ -1550,6 +1755,13 @@ public final class AetherEngine: ObservableObject {
         isLoadingSecondarySubtitles = false
         // Clear so a stale index from the previous session can't be re-applied before the next load() repopulates audioTracks.
         activeAudioTrackIndex = nil
+        // Disc title state. activeDiscTitleID is plain state the reload paths snapshot BEFORE this runs, so
+        // clearing it here can't strip a title carried across an audio switch / background-resume reopen (#67).
+        discTitles = []
+        selectedDiscTitle = nil
+        discChapters = []
+        activeDiscTitleID = nil
+        sourceStartSeconds = 0
         isLive = false
         liveWindow = nil
         clock.liveEdgeTime = 0

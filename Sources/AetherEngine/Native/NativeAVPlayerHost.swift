@@ -62,6 +62,14 @@ final class NativeAVPlayerHost {
     private var notificationObservers: [NSObjectProtocol] = []
     private var accessLogCount = 0
 
+    /// When true, AVPlayer's `failedToPlayToEndTime` (it gave up: rate 0, no more data) routes into the
+    /// deferred-failure confirmation instead of being log-only. Set only on the lean remote-HLS live path,
+    /// which has no loopback live-reopen / readiness watchdog to recover or surface a dead upstream. Reported
+    /// live-IPTV death: segments started 404ing after the initial buffer, AVPlayer fired failedToPlayToEnd and
+    /// parked at rate 0, but `item.status` stayed `readyToPlay`, so the `.failed` KVO never fired and the host
+    /// never learned playback died. The loopback/VOD path keeps log-only (it owns its own reopen machinery).
+    private var surfaceEndFailures = false
+
     /// Monotonic counter tags every load() invocation so multi-attempt sessions produce distinguishable log lines.
     private static var nextSessionID: Int = 0
     private var sessionID: Int = 0
@@ -85,9 +93,10 @@ final class NativeAVPlayerHost {
     // MARK: - Lifecycle
 
     /// Load the loopback HLS-fMP4 URL into AVPlayer. DisplayCriteriaController.apply must run first so the HDR pipeline is configured before the first segment fetch.
-    func load(url: URL, startPosition: Double?, perFrameHDR: Bool = true, skipInitialSeek: Bool = false, forwardBufferDuration: Double = 4.0) {
+    func load(url: URL, startPosition: Double?, perFrameHDR: Bool = true, skipInitialSeek: Bool = false, forwardBufferDuration: Double = 4.0, surfaceEndFailures: Bool = false) {
         unloadCurrentItem()
 
+        self.surfaceEndFailures = surfaceEndFailures
         Self.nextSessionID += 1
         sessionID = Self.nextSessionID
         let sid = sessionID
@@ -288,10 +297,25 @@ final class NativeAVPlayerHost {
             forName: AVPlayerItem.failedToPlayToEndTimeNotification,
             object: item,
             queue: .main
-        ) { notification in
+        ) { [weak self] notification in
             let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
             let suffix = err.map { " \($0.domain)/\($0.code) '\($0.localizedDescription)'" } ?? ""
             EngineLog.emit("[NativeAVPlayerHost] #\(sid) failedToPlayToEndTime\(suffix)", category: .engine)
+            // Capture only Sendable values (sid: Int, desc: String) across the actor hop; reach the item via
+            // self.playerItem on the main actor (the notification/item are non-Sendable). The sid==sessionID
+            // guard rejects a stale notification from a since-replaced session.
+            let desc = err?.localizedDescription
+                ?? "The live stream stopped (the source could not continue)."
+            // Delivered on .main (queue: .main above), so assert MainActor to reach @MainActor state.
+            MainActor.assumeIsolated {
+                guard let self = self, self.surfaceEndFailures, self.sessionID == sid,
+                      let current = self.playerItem else { return }
+                // AVPlayer gave up on this item (rate 0, no more segments) and `.failed` may never fire
+                // (item.status can stay readyToPlay). Route into the same deferred confirmation as a .failed
+                // KVO: a transient that resumes within the window self-clears; a dead upstream (live IPTV
+                // token expiry, persistent segment 404) surfaces .error so the host can retune / show it.
+                self.handleItemFailed(desc, item: current)
+            }
         }
         notificationObservers.append(failedToEndObs)
 
@@ -376,6 +400,18 @@ final class NativeAVPlayerHost {
 
     // MARK: - Failure handling
 
+    /// Shared deferred-failure resolution: after the confirm window, surface a terminal failure only if the
+    /// player neither resumed playing nor advanced the clock past `threshold`. Pure so the `.failed` KVO and
+    /// the live `failedToPlayToEndTime` routing share one recovery contract (a self-healing transient that
+    /// resumes within the window must never surface, a frozen player must).
+    nonisolated static func shouldSurfaceDeferredFailure(
+        isPlaying: Bool, clockAtFailure: Double, clockNow: Double, threshold: Double = 0.5
+    ) -> Bool {
+        if isPlaying { return false }
+        if clockNow > clockAtFailure + threshold { return false }
+        return true
+    }
+
     /// #50: AVPlayer fires .failed for self-healing transients (loopback 404, AVIOReader reconnect) while playback advances uninterrupted (rrgomes: tcs=playing at .failed).
     /// Discriminates on hasEverPlayed, not instantaneous timeControlStatus: .failed and timeControlStatus KVOs are unsynchronized (426b45c: still published terminal failure at 27.3s while AVPlayer played smoothly).
     /// Before first .playing: surface promptly (genuine startup failure). After: defer 5s and confirm -- clear if .playing or clock advanced, surface if both stopped.
@@ -406,14 +442,11 @@ final class NativeAVPlayerHost {
                   self.failureConfirmToken == token,
                   self.playerItem === item else { return }
             let advanced = self.renderedTime > clockAtFailure + 0.5
-            if self.avPlayer.timeControlStatus == .playing || advanced {
-                EngineLog.emit(
-                    "[NativeAVPlayerHost] #\(self.sessionID) deferred failure cleared: player recovered "
-                    + "(tcs=\(self.avPlayer.timeControlStatus.rawValue) "
-                    + "clock=\(String(format: "%.2f", self.renderedTime)) advanced=\(advanced))",
-                    category: .engine
-                )
-            } else {
+            if Self.shouldSurfaceDeferredFailure(
+                isPlaying: self.avPlayer.timeControlStatus == .playing,
+                clockAtFailure: clockAtFailure,
+                clockNow: self.renderedTime
+            ) {
                 EngineLog.emit(
                     "[NativeAVPlayerHost] #\(self.sessionID) deferred failure confirmed: player stopped "
                     + "(tcs=\(self.avPlayer.timeControlStatus.rawValue) "
@@ -421,6 +454,13 @@ final class NativeAVPlayerHost {
                     category: .engine
                 )
                 self.failureMessage = desc
+            } else {
+                EngineLog.emit(
+                    "[NativeAVPlayerHost] #\(self.sessionID) deferred failure cleared: player recovered "
+                    + "(tcs=\(self.avPlayer.timeControlStatus.rawValue) "
+                    + "clock=\(String(format: "%.2f", self.renderedTime)) advanced=\(advanced))",
+                    category: .engine
+                )
             }
         }
     }
@@ -469,16 +509,41 @@ final class NativeAVPlayerHost {
     /// Resolve only when the seek physically lands (loopback source lands seeks seconds after the call; issue #37).
     /// seekInFlight suppresses the periodic observer across the wait; only the latest seekGeneration clears it.
     func seek(to seconds: Double) async {
+        _ = await seek(to: seconds, deadlineSeconds: nil)
+    }
+
+    /// Deadline-bounded seek (#65). Returns `true` if AVPlayer physically landed (or no deadline was set),
+    /// `false` if `deadlineSeconds` elapsed with the seek still pending. On a deadline expiry the in-flight
+    /// `avPlayer.seek` is NOT cancelled (it lands later if it ever can), but `seekInFlight` is cleared for the
+    /// latest generation so the periodic observer resumes publishing AVPlayer's real position, letting the
+    /// engine reconcile a clock that would otherwise stay latched at an unreachable optimistic target.
+    @discardableResult
+    func seek(to seconds: Double, deadlineSeconds: Double?) async -> Bool {
         let target = CMTime(seconds: seconds, preferredTimescale: 600)
         seekGeneration &+= 1
         let gen = seekGeneration
         seekInFlight = true
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        let resumeGuard = SeekResumeGuard()
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            if let deadlineSeconds, deadlineSeconds > 0 {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(deadlineSeconds * 1_000_000_000))
+                    guard resumeGuard.claim() else { return } // landing already won the race
+                    // Clear seekInFlight for the latest generation so the periodic observer un-gates and the
+                    // engine can fold AVPlayer's real position back in. Do not cancel the underlying seek.
+                    if let self, gen == self.seekGeneration { self.seekInFlight = false }
+                    cont.resume(returning: false)
+                }
+            }
             // Zero tolerances: unbounded tolerances caused AVPlayer to land on arbitrary sync samples for loopback HLS-fMP4 (openradar 44904505).
             avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self else { cont.resume(); return }
-                    // Superseded seek: just unblock, leave the newer generation's flags intact.
+                    guard let self else {
+                        if resumeGuard.claim() { cont.resume(returning: true) }
+                        return
+                    }
+                    // Settle the clock on a real landing even if the deadline already returned (late landing).
+                    // Superseded seek: leave the newer generation's flags intact.
                     if gen == self.seekGeneration {
                         self.seekInFlight = false
                         let landed = self.avPlayer.currentTime().seconds
@@ -488,7 +553,7 @@ final class NativeAVPlayerHost {
                             self.renderedTime = landed
                         }
                     }
-                    cont.resume()
+                    if resumeGuard.claim() { cont.resume(returning: true) }
                 }
             }
         }

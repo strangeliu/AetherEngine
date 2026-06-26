@@ -301,6 +301,17 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private static let liveAudioGateTimeoutSeconds: TimeInterval = 5
     private var pregateAudioDropCount: Int = 0
 
+    /// #74: head-of-stream audio that arrives before the first video packet, buffered (in read order)
+    /// while the video gate is still waiting, then replayed in DTS order once it opens. Each entry owns
+    /// its AVPacket. Without this the gate dropped the entire leading second of a wide-interleave source
+    /// (audio muxed ahead of video), leaving a constant ~1 s A/V desync. Bounded by a byte cap; above it
+    /// the original drop resumes.
+    private var pregateAudioBuffer: [(UnsafeMutablePointer<AVPacket>, PacketOrigin)] = []
+    private var pregateAudioBufferBytes: Int = 0
+    private var pregateAudioReplaySorted = false
+    private var pregateAudioOverflowLogged = false
+    private static let maxPregateAudioBufferBytes = 8 * 1024 * 1024
+
     /// Wall-clock of last finalized live segment; drives no-cut stall watchdog.
     private var lastLiveSegmentFinalizeAt: Date?
     /// Cutter-wedge timeout: pump reads at full rate but finalizes no segment (hostile SSAI ad pod).
@@ -326,6 +337,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Max segments ahead of AVPlayer's highest fetched segment (cut from 20 to 10; 4K HEVC ~10 MB/seg = 200 MB old buffer).
     private static let bufferAheadSegments = 10
 
+    /// #65 stall diag: only log a park once it exceeds ~2 segment durations of zero playback progress, so normal
+    /// backpressure (releases within one segment) stays silent and a real wedge surfaces its frozen tuple.
+    private static let backpressureWedgeLogThresholdSeconds = 12
+
+    /// #65 watchdog: break a VOD backpressure park once the consumer fetch target has been frozen this long.
+    /// Set above the log threshold so the diag tuple surfaces first. The host then re-anchors the producer on
+    /// AVPlayer's real position; a slow-but-advancing consumer never trips the detector (see BackpressureWedgeDetector).
+    private static let backpressureWedgeBreakThresholdSeconds = 24
+
     private let pumpQueue = DispatchQueue(
         label: "AetherEngine.HLSSegmentProducer.pump",
         qos: .userInitiated
@@ -334,6 +354,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private let stateLock = NSLock()
     private var pumpStarted = false
     private var shouldStop = false
+    /// #65: set when awaitBackpressureRelease breaks a frozen VOD park. runPumpLoop maps the resulting
+    /// muxer-nil exit to .backpressureWedge so the host re-anchors rather than treating it as a failure.
+    private var _backpressureWedgeBroken = false
 
     /// Video packet write counter; excludes bridge packets (different path). Read under packetCounterLock.
     private let packetCounterLock = NSLock()
@@ -390,6 +413,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
         case sourceReplay
         /// Pump read packets but finalized no segment for stall window (hostile SSAI ad pod wedge).
         case segmentStall
+        /// VOD backpressure park frozen past the break threshold (consumer fetch target stuck, AVPlayer
+        /// wedged and issuing no forward request). Host re-anchors the producer on AVPlayer's real
+        /// position (#65). Live keeps its own watchdogs; this only fires on VOD.
+        case backpressureWedge
 
         var description: String {
             switch self {
@@ -400,6 +427,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             case .keyframeStarvation: return "keyframeStarvation"
             case .sourceReplay: return "sourceReplay"
             case .segmentStall: return "segmentStall"
+            case .backpressureWedge: return "backpressureWedge"
             }
         }
     }
@@ -660,13 +688,78 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 H264SPS.annexBExtradata(sps: sps, pps: pps))
     }
 
+    /// Pump-side backpressure wait. Returns true on release, false when stop was requested.
+    /// #65 diag: an abnormally long park (no playback progress for > threshold) surfaces the producer-vs-AVPlayer
+    /// index tuple once, then every 10 s, so a VOD wedge (cacheTarget frozen below target with no watchdog to break
+    /// it) is distinguishable from healthy backpressure (cacheTarget climbing toward target). VOD only; live keeps
+    /// its own watchdogs.
+    private func awaitBackpressureRelease(target: Int, head: Int, context: String) -> Bool {
+        // Already broken on this session (e.g. a teardown-flush ensureMuxer call): stay broken, don't re-park.
+        if isBackpressureWedgeBroken() { return false }
+        var parked = 0
+        var nextLogAt = Self.backpressureWedgeLogThresholdSeconds
+        // #65 Piece A: a genuine VOD wedge is the consumer fetch target frozen past the break threshold.
+        // The detector resets whenever the target advances, so healthy backpressure (slow CDN, cold cache)
+        // keeps the target climbing and never trips. Live keeps its own pump watchdogs.
+        var wedgeDetector = BackpressureWedgeDetector(
+            breakThresholdSeconds: Self.backpressureWedgeBreakThresholdSeconds,
+            initialTarget: cache.targetIndex
+        )
+        while !checkShouldStop() {
+            if cache.awaitFetchHighWater(reaching: target, timeout: 1.0) {
+                if parked >= Self.backpressureWedgeLogThresholdSeconds {
+                    EngineLog.emit(
+                        "[HLSSegmentProducer] #65 backpressure released (\(context)) head=\(head) "
+                        + "target=\(target) after=\(parked)s cacheTarget=\(cache.targetIndex) "
+                        + "highStored=\(cache.highestStoredIndex) cached=\(cache.count)",
+                        category: .session
+                    )
+                }
+                return true
+            }
+            parked += 1
+            let cacheTarget = cache.targetIndex
+            if !isLive, parked >= nextLogAt {
+                nextLogAt += 10
+                EngineLog.emit(
+                    "[HLSSegmentProducer] #65 backpressure PARK (\(context)) head=\(head) "
+                    + "target=\(target) cacheTarget=\(cacheTarget) "
+                    + "highStored=\(cache.highestStoredIndex) cached=\(cache.count) parked=\(parked)s "
+                    + "(no playback progress)",
+                    category: .session
+                )
+            }
+            if !isLive, wedgeDetector.observe(currentTarget: cacheTarget) {
+                markBackpressureWedgeBroken()
+                EngineLog.emit(
+                    "[HLSSegmentProducer] #65 backpressure WEDGE BROKEN (\(context)) head=\(head) "
+                    + "target=\(target) cacheTarget=\(cacheTarget) parked=\(parked)s; "
+                    + "exiting pump for host re-anchor on AVPlayer position",
+                    category: .session
+                )
+                return false
+            }
+        }
+        return false
+    }
+
+    private func markBackpressureWedgeBroken() {
+        stateLock.lock()
+        _backpressureWedgeBroken = true
+        stateLock.unlock()
+    }
+
+    private func isBackpressureWedgeBroken() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _backpressureWedgeBroken
+    }
+
     /// Allocate (or re-allocate at SSAI program switch) the session's mp4 muxer.
     private func allocateMuxer(initialSegmentIndex: Int,
                                adVideoConfig: (width: Int32, height: Int32, extradata: [UInt8])? = nil) -> MP4SegmentMuxer? {
         let backpressureTarget = initialSegmentIndex - Self.bufferAheadSegments
-        while !checkShouldStop() {
-            if cache.awaitFetchHighWater(reaching: backpressureTarget, timeout: 1.0) { break }
-        }
+        if !awaitBackpressureRelease(target: backpressureTarget, head: initialSegmentIndex, context: "alloc") { return nil }
         if checkShouldStop() { return nil }
 
         let isReinit = adVideoConfig != nil
@@ -726,6 +819,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 video: muxerVideo,
                 audio: muxerAudio,
                 subtitles: muxerSubtitles,
+                // Cap the muxer's in-RAM interleaver at ~2 segments so a long/degenerate segment or an
+                // audio stream that decodes to nothing can't buffer the whole span and fill the disk (#64).
+                maxBufferedFragmentSeconds: 2 * targetSegmentDurationSeconds,
                 onInitCaptured: { [weak self] initBytes in
                     guard let self = self else { return }
                     if isReinit {
@@ -842,9 +938,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         }
         currentMuxerSegmentIndex = newIdx
         let backpressureTarget = newIdx - Self.bufferAheadSegments
-        while !checkShouldStop() {
-            if cache.awaitFetchHighWater(reaching: backpressureTarget, timeout: 1.0) { break }
-        }
+        if !awaitBackpressureRelease(target: backpressureTarget, head: newIdx, context: "advance") { return nil }
         if checkShouldStop() { return nil }
 
         return muxer
@@ -995,6 +1089,22 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return packet.pointee.pts
     }
 
+    /// #74: whether a pre-video-gate audio packet should be buffered for in-DTS-order replay (instead of
+    /// dropped). Only at head-of-stream, only while the gate is still waiting, only audio, only under the
+    /// byte cap. Restart/seek producers (not head-of-stream) keep the drop: their post-gate shift-snap
+    /// already anchors the surviving audio to the video tfdt, so there is no leading-second to preserve.
+    static func shouldBufferPregateAudio(
+        isAudioPkt: Bool,
+        audioWaitForVideo: Bool,
+        isHeadOfStream: Bool,
+        bufferedBytes: Int,
+        packetSize: Int,
+        capBytes: Int
+    ) -> Bool {
+        guard isAudioPkt, audioWaitForVideo, isHeadOfStream else { return false }
+        return bufferedBytes + max(packetSize, 0) <= capBytes
+    }
+
     /// Overwrite packed side-audio timestamps with the synthesized program clock.
     /// KNOWN LIMITATION: free-running clock does NOT follow a live video rebase; A/V sync is lost from that boundary on.
     private func stampPackedSideAudio(_ packet: UnsafeMutablePointer<AVPacket>) {
@@ -1033,6 +1143,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         var lastForeignStreamIndexSinceFinalize: Int32 = -1
         var firstVideoPtsSinceFinalize: Int64 = Int64.min
         var lastVideoPtsSinceFinalize: Int64 = Int64.min
+        var vodLedgerLastRoutedSeg = Int.min  // #65 ledger: last VOD segment index logged at the routing site
 
         do {
             readLoop: while true {
@@ -1088,10 +1199,28 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     }
                 }
 
-                guard let (packet, origin) = try readNextSourcePacket() else {
-                    break readLoop
+                let packet: UnsafeMutablePointer<AVPacket>
+                let origin: PacketOrigin
+                if !audioWaitForVideo, !pregateAudioBuffer.isEmpty {
+                    // #74: once the video gate opens, drain the buffered head-of-stream audio in DTS
+                    // order before reading further source packets. These were already counted in
+                    // packetsRead when first read, so do not re-count them here.
+                    if !pregateAudioReplaySorted {
+                        pregateAudioBuffer.sort { Self.mergeOrderingTicks($0.0) < Self.mergeOrderingTicks($1.0) }
+                        pregateAudioReplaySorted = true
+                    }
+                    let entry = pregateAudioBuffer.removeFirst()
+                    packet = entry.0
+                    origin = entry.1
+                    pregateAudioBufferBytes -= Int(packet.pointee.size)
+                } else {
+                    guard let read = try readNextSourcePacket() else {
+                        break readLoop
+                    }
+                    packet = read.packet
+                    origin = read.origin
+                    packetsRead += 1
                 }
-                packetsRead += 1
                 var pktPtr: UnsafeMutablePointer<AVPacket>? = packet
                 defer { trackedPacketFree(&pktPtr) }
 
@@ -1175,6 +1304,36 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             packet.pointee.pts = packet.pointee.dts
                         }
                     }
+                }
+
+                // #74: buffer head-of-stream audio that arrives before the first video packet, for
+                // in-DTS-order replay once the video gate opens (drained at the loop top), instead of
+                // dropping it at the audio gate. On wide-interleave sources the old drop discarded the
+                // entire leading second of real audio, leaving a constant ~1 s A/V desync. Bounded by a
+                // byte cap; over the cap the original gate drop below resumes. Scoped to head-of-stream
+                // (restartTargetVideoDts == min); restart producers keep the drop (post-gate shift-snap
+                // already anchors their surviving audio to the video tfdt).
+                if Self.shouldBufferPregateAudio(
+                    isAudioPkt: isAudioPkt,
+                    audioWaitForVideo: audioWaitForVideo,
+                    isHeadOfStream: restartTargetVideoDts == Int64.min,
+                    bufferedBytes: pregateAudioBufferBytes,
+                    packetSize: Int(packet.pointee.size),
+                    capBytes: Self.maxPregateAudioBufferBytes
+                ) {
+                    pregateAudioBuffer.append((packet, origin))
+                    pregateAudioBufferBytes += Int(packet.pointee.size)
+                    pktPtr = nil  // ownership moves to the buffer; freed on replay or teardown
+                    continue
+                } else if isAudioPkt, audioWaitForVideo, restartTargetVideoDts == Int64.min,
+                          !pregateAudioOverflowLogged {
+                    pregateAudioOverflowLogged = true
+                    EngineLog.emit(
+                        "[HLSSegmentProducer] pre-gate audio buffer hit the "
+                        + "\(Self.maxPregateAudioBufferBytes)-byte cap; dropping further leading audio "
+                        + "(wide interleave beyond cap)",
+                        category: .session
+                    )
                 }
                 // Live timeline rebase: a program boundary resets source dts to a small value.
                 // Per-frame monotonic gate would bump to lastValid+1, exceed reset pts, and DROP every subsequent packet.
@@ -1735,6 +1894,33 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         let prevSeg = isLive
                             ? pendingVideoSegIndex
                             : segmentIndex(forSourcePts: prev.pointee.dts)
+                        // #65 ledger: at each VOD segment open, map the segment's item-axis start (what AVPlayer and
+                        // currentTime see) to the TRUE source content muxed there. drift = actual source - planned
+                        // source for this index; non-zero means the presented frame leads the clock (Root B positively
+                        // confirmed, with the exact idx/epoch). Zero across the whole burst means there is no
+                        // content-vs-clock offset and the reported 6 s is the stall/frozen-clock artifact instead.
+                        if !isLive, prevSeg != vodLedgerLastRoutedSeg, prev.pointee.dts != Int64.min,
+                           sourceVideoTbSeconds > 0 {
+                            vodLedgerLastRoutedSeg = prevSeg
+                            let shiftTicks = videoShiftPts == Int64.min ? 0 : videoShiftPts
+                            let outDts = prev.pointee.dts
+                            let srcDts = outDts &+ shiftTicks
+                            let localI = prevSeg - baseIndex
+                            let planSrc: Int64? = (localI >= 0 && localI < segmentBoundaries.count)
+                                ? segmentBoundaries[localI] : nil
+                            let tb = sourceVideoTbSeconds
+                            EngineLog.emit(
+                                "[HLSSegmentProducer] #65 ledger seg-\(prevSeg) base=\(baseIndex) "
+                                + "itemAxis=\(String(format: "%.3f", Double(outDts) * tb))s "
+                                + "sourceStart=\(String(format: "%.3f", Double(srcDts) * tb))s "
+                                + (planSrc != nil
+                                    ? "planSource=\(String(format: "%.3f", Double(planSrc!) * tb))s "
+                                      + "drift=\(String(format: "%.3f", Double(srcDts &- planSrc!) * tb))s "
+                                    : "planSource=n/a drift=n/a ")
+                                + "shift=\(String(format: "%.3f", Double(shiftTicks) * tb))s",
+                                category: .session
+                            )
+                        }
                         if let muxer = ensureMuxer(forSegmentIndex: prevSeg) {
                             finalizeAndWriteVideo(prev, nextDts: packet.pointee.dts, muxer: muxer)
                             bumpPacketsWritten()
@@ -1843,15 +2029,26 @@ final class HLSSegmentProducer: @unchecked Sendable {
             )
         }
 
-        // muxerFailed during stop() is teardown, not an error.
+        // muxerFailed from a backpressure break is a wedge (host re-anchors) or a stop (teardown), not a real failure.
         if case .muxerFailed = exitReason {
             stateLock.lock()
             let stopped = shouldStop
+            let wedged = _backpressureWedgeBroken
             stateLock.unlock()
             if stopped { exitReason = .stopRequested }
+            else if wedged { exitReason = .backpressureWedge }
         }
 
         freeMergeLookaheads()
+
+        // #74: free any head-of-stream audio still buffered (e.g. the video gate never opened on a
+        // corrupt or aborted source); replayed entries were already drained at the loop top.
+        for entry in pregateAudioBuffer {
+            var pkt: UnsafeMutablePointer<AVPacket>? = entry.0
+            trackedPacketFree(&pkt)
+        }
+        pregateAudioBuffer.removeAll()
+        pregateAudioBufferBytes = 0
 
         // Flush look-behind; fallback duration produces tail-correct trun for the final fragment.
         if let prev = pendingVideoPkt {

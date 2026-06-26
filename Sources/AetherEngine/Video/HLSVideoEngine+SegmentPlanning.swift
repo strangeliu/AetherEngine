@@ -17,10 +17,48 @@ extension HLSVideoEngine {
 
     // MARK: - Segment planning
 
-    /// Uniform-duration fallback plan when the keyframe index is too sparse. The muxer still snaps cuts to real keyframes, so EXTINF drift accumulates per segment; restart machinery renegotiates alignment after scrubs.
-    func buildUniformSegmentPlan(
+    /// True when the indexed keyframe list is dense enough to trust for a keyframe-aligned plan (#64).
+    ///
+    /// MPEG-TS / M2TS have no upfront keyframe table the way MKV Cues / MP4 stss do: the libavformat
+    /// index holds only what `avformat_find_stream_info` plus the mid-file cue-prewarm seek happened to
+    /// scan, so for a TS source it comes back sparse and clustered (e.g. one entry near the start, a
+    /// handful near the seek point). `buildKeyframeSegmentPlan` would then emit a single multi-thousand-
+    /// second first segment, and the `frag_custom` muxer buffers that whole span in libavformat's
+    /// interleaver before its first flush, which on a 110 min Blu-ray climbed to ~13 GB of RAM and
+    /// swapped until the device disk filled. The witness is the largest gap between consecutive
+    /// keyframes: a real index never gaps more than a few GOPs (well under the cap), a clustered TS
+    /// index gaps by thousands of seconds. Such an index is routed to the uniform-stride fallback.
+    static func keyframeIndexIsTrustworthy(
+        keyframes: [Int64],
         videoTimeBase: AVRational,
-        sourceDurationSeconds: Double
+        sourceDurationSeconds: Double,
+        maxTrustedGapSeconds: Double = Swift.max(HLSVideoEngine.targetSegmentDuration * 4, 30)
+    ) -> Bool {
+        guard keyframes.count >= 2,
+              sourceDurationSeconds > 0,
+              videoTimeBase.num > 0, videoTimeBase.den > 0 else { return false }
+        let tb = Double(videoTimeBase.num) / Double(videoTimeBase.den)
+        let sorted = keyframes.sorted()
+        var largestGapSeconds = 0.0
+        for i in 1..<sorted.count {
+            let gapSeconds = Double(sorted[i] - sorted[i - 1]) * tb
+            if gapSeconds > largestGapSeconds { largestGapSeconds = gapSeconds }
+        }
+        return largestGapSeconds <= maxTrustedGapSeconds
+    }
+
+    /// Uniform-duration fallback plan when the keyframe index is too sparse. Source-axis boundaries are
+    /// anchored at `startPts0` (the first keyframe PTS), exactly like the keyframe-aligned plan, so segment 0
+    /// begins at the content start rather than at source PTS 0. A title whose content starts late (e.g. a
+    /// Blu-ray beginning at 11.6s) would otherwise advertise empty leading segments that the producer never
+    /// emits, leaving AVPlayer's seg0 fetch permanently out of range and playback stalled until a seek past
+    /// the content start (#64 follow-up). The playlist axis (`startSeconds`) stays 0-based; the producer's
+    /// shift maps source to playlist. The muxer still snaps cuts to real keyframes, so EXTINF drift
+    /// accumulates per segment; restart machinery renegotiates alignment after scrubs.
+    static func buildUniformSegmentPlan(
+        videoTimeBase: AVRational,
+        sourceDurationSeconds: Double,
+        startPts0: Int64 = 0
     ) -> [Segment] {
         guard sourceDurationSeconds > 0 else { return [] }
         let stride = Self.targetSegmentDuration
@@ -33,8 +71,8 @@ extension HLSVideoEngine {
         for i in 0..<count {
             let startSeconds = Double(i) * stride
             let endSeconds = min(sourceDurationSeconds, Double(i + 1) * stride)
-            let startPts = Int64(startSeconds / tb)
-            let endPts = Int64(endSeconds / tb)
+            let startPts = startPts0 + Int64(startSeconds / tb)
+            let endPts = startPts0 + Int64(endSeconds / tb)
             plan.append(Segment(
                 startPts: startPts,
                 endPts: endPts,
@@ -46,7 +84,7 @@ extension HLSVideoEngine {
     }
 
     /// Keyframe-aligned plan mirroring libavformat's hls muxer cut algorithm: segment N ends at the first keyframe where `(keyframe_pts - start_pts) >= (N+1) * targetDuration`. Absolute thresholds match the muxer; relative per-segment thresholds diverged on irregular GOPs.
-    func buildKeyframeSegmentPlan(
+    static func buildKeyframeSegmentPlan(
         keyframes: [Int64],
         videoTimeBase: AVRational,
         sourceDurationSeconds: Double

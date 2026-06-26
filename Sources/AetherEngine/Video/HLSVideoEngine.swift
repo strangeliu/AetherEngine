@@ -132,8 +132,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// Call after `start()`. Returns per-track languages for logging.
     @discardableResult
     public func attachAllNativeSubtitleStores() -> [String?] {
-        let bitmap: Set<String> = ["hdmv_pgs_subtitle", "dvb_subtitle", "dvd_subtitle", "xsub"]
-        let text = (demuxer?.subtitleTrackInfos() ?? []).filter { !bitmap.contains($0.codec) }
+        // Decoder-name classifier: an exact-match Set of descriptor names here never matched TrackInfo.codec
+        // (the libavcodec decoder name), so bitmap tracks leaked into the native mov_text store set.
+        let text = (demuxer?.subtitleTrackInfos() ?? []).filter { !AetherEngine.isBitmapSubtitleCodec($0.codec) }
         let languages = text.map { $0.language }
         attachNativeSubtitleStores(count: text.count, languages: languages)
         return languages
@@ -184,6 +185,11 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// `playlistShiftSeconds` onto the source-PTS `seekTarget`.
     var onSeekStateChanged: (@Sendable (Bool, Double?) -> Void)?
 
+    /// AVPlayer's rendered (playlist-axis) position, readable off the main actor. Wired by AetherEngine
+    /// to a thread-safe mirror of the host clock. Used to re-anchor the producer on AVPlayer's REAL
+    /// position when a VOD backpressure wedge breaks (#65).
+    var currentPlaybackPositionProvider: (@Sendable () -> Double?)?
+
     /// Deep copy of AVCodecParameters decoupled from the demuxer's lifetime. Raw pointers into
     /// AVStreams become use-after-free on live reopen (avformat_close_input frees them while the
     /// continuation producer still reads via saved configs). Freed after pump unwinds.
@@ -232,6 +238,14 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// Coalesces burst seek restart requests (#35). Mutated only under `restartLock`.
     private var restartCoalescer = RestartCoalescer()
 
+    /// #65 wedge re-anchor storm guard (under `restartLock`). If AVPlayer never resumes requesting even
+    /// after we re-anchor the producer on its real position, the producer re-wedges at the same spot;
+    /// cap consecutive re-anchors to the same position so we stop spinning restarts (the clock is already
+    /// reconciled by the engine-seek deadline path, so the engine no longer lies even if we give up here).
+    var consecutiveWedgeReanchors = 0
+    var lastWedgeReanchorPosition = -Double.greatestFiniteMagnitude
+    static let maxConsecutiveWedgeReanchors = 5
+
     /// Bumped by `stop()` under `restartLock`. Restarts re-validate before installing the new
     /// producer; a mid-restart stop() wins and the restart unwinds.
     private var sessionEpoch: UInt64 = 0
@@ -277,10 +291,16 @@ public final class HLSVideoEngine: @unchecked Sendable {
         liveSourceCadenceHint: Double? = nil,
         preopenedDemuxer: Demuxer? = nil,
         sourceReopenableByURL: Bool = true,
-        companionAudioReader: IOReader? = nil
+        companionAudioReader: IOReader? = nil,
+        probesize: Int64? = nil,
+        maxAnalyzeDuration: Int64? = nil
     ) {
         self.sourceURL = url
         self.sourceHTTPHeaders = sourceHTTPHeaders
+        // Caller-bounded find_stream_info budget (#68); nil keeps the .playback default. Applied only to the
+        // fallback open / live reopen here; the happy path reuses the already-budgeted preopenedDemuxer.
+        self.openProfile = DemuxerOpenProfile.playback.withProbeBudget(
+            probesize: probesize, maxAnalyzeDuration: maxAnalyzeDuration)
         self.dvModeAvailable = dvModeAvailable
         self.displaySupportsHDR = displaySupportsHDR
         self.keepDvh1TagWithoutDV = keepDvh1TagWithoutDV
@@ -336,6 +356,11 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// Consumed in `start()`; unconsumed instances are closed by `stop()`.
     private var preopenedDemuxer: Demuxer?
 
+    /// Open profile carrying the caller-bounded probe budget (#68) for the fallback open and live reopen;
+    /// `.playback` unless the caller set `LoadOptions.probesize` / `maxAnalyzeDuration`. Read in the
+    /// `+LiveReopen` extension, so it cannot be file-private.
+    let openProfile: DemuxerOpenProfile
+
 
     // MARK: - Public API
 
@@ -350,7 +375,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         } else {
             dem = Demuxer()
             do {
-                try dem.open(url: sourceURL, extraHeaders: sourceHTTPHeaders, isLive: isLiveSession)
+                try dem.open(url: sourceURL, extraHeaders: sourceHTTPHeaders, profile: openProfile, isLive: isLiveSession)
             } catch {
                 throw HLSVideoEngineError.openFailed(reason: "\(error)")
             }
@@ -430,8 +455,13 @@ public final class HLSVideoEngine: @unchecked Sendable {
             //    (first IDR at-or-after `(segIdx+1) * hls_time`); falls back to uniform stride
             //    if the index has < 2 entries (restart machinery handles any plan/muxer drift).
             let keyframes = dem.indexedKeyframes(streamIndex: videoIndex)
-            if keyframes.count >= 2 {
-                plan = buildKeyframeSegmentPlan(
+            let indexTrustworthy = Self.keyframeIndexIsTrustworthy(
+                keyframes: keyframes,
+                videoTimeBase: videoTimeBase,
+                sourceDurationSeconds: durationSeconds
+            )
+            if keyframes.count >= 2, indexTrustworthy {
+                plan = Self.buildKeyframeSegmentPlan(
                     keyframes: keyframes,
                     videoTimeBase: videoTimeBase,
                     sourceDurationSeconds: durationSeconds
@@ -450,12 +480,36 @@ public final class HLSVideoEngine: @unchecked Sendable {
                     category: .session
                 )
             } else {
-                plan = buildUniformSegmentPlan(
+                // Anchor the uniform plan at the content start so seg 0 is the first real keyframe, not an
+                // empty source-0 segment the producer never emits (which strands AVPlayer's seg0 fetch; #64
+                // follow-up). Prefer the first indexed keyframe; fall back to the video stream start_time.
+                let sorted = keyframes.sorted()
+                let streamStart = videoStream.pointee.start_time
+                let anchorPts = sorted.first ?? (streamStart != Int64.min ? max(0, streamStart) : 0)
+                plan = Self.buildUniformSegmentPlan(
                     videoTimeBase: videoTimeBase,
-                    sourceDurationSeconds: durationSeconds
+                    sourceDurationSeconds: durationSeconds,
+                    startPts0: anchorPts
                 )
+                self.firstKeyframePts = anchorPts
+                self.firstKeyframeSeconds = Double(anchorPts) * Double(videoTimeBase.num) / Double(videoTimeBase.den)
+                // A sparse/clustered index (MPEG-TS / M2TS: no Cues, only what find_stream_info + the
+                // mid-file seek scanned) would otherwise build a multi-thousand-second first segment that
+                // the frag_custom muxer buffers whole in RAM (#64). Report the witness gap.
+                let tb = (videoTimeBase.num > 0 && videoTimeBase.den > 0)
+                    ? Double(videoTimeBase.num) / Double(videoTimeBase.den) : 0
+                var largestGapSeconds = 0.0
+                if tb > 0, sorted.count >= 2 {
+                    for i in 1..<sorted.count {
+                        let g = Double(sorted[i] - sorted[i - 1]) * tb
+                        if g > largestGapSeconds { largestGapSeconds = g }
+                    }
+                }
+                let reason = keyframes.count < 2
+                    ? "\(keyframes.count) IRAPs in index, need >=2"
+                    : "index too sparse (\(keyframes.count) IRAPs, largestGap=\(String(format: "%.1f", largestGapSeconds))s)"
                 EngineLog.emit(
-                    "[HLSVideoEngine] segment plan: uniform stride fallback (\(keyframes.count) IRAPs in index, need >=2)",
+                    "[HLSVideoEngine] segment plan: uniform stride fallback (\(reason), anchorPts=\(anchorPts))",
                     category: .session
                 )
             }
@@ -1225,6 +1279,22 @@ public final class HLSVideoEngine: @unchecked Sendable {
     private func segmentStartSecondsLocked(_ idx: Int) -> Double? {
         guard idx >= 0, idx < segmentPlan.count else { return nil }
         return segmentPlan[idx].startSeconds
+    }
+
+    /// Segment index whose plan span covers `seconds` on the AVPlayer/playlist axis (the same axis
+    /// `segmentStartSecondsLocked` uses). Last segment whose `startSeconds <= seconds`, clamped. Used to
+    /// re-anchor the producer on AVPlayer's real position after a backpressure wedge (#65). Thread-safe.
+    func segmentIndexForPlaylistTime(_ seconds: Double) -> Int {
+        restartLock.lock()
+        defer { restartLock.unlock() }
+        guard !segmentPlan.isEmpty else { return 0 }
+        var lo = 0
+        var hi = segmentPlan.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if segmentPlan[mid].startSeconds <= seconds { lo = mid + 1 } else { hi = mid }
+        }
+        return min(max(lo - 1, 0), segmentPlan.count - 1)
     }
 
     // Driven exclusively through requestRestart(at:) so bursts coalesce (#35).

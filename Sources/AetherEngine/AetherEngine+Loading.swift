@@ -36,7 +36,7 @@ extension AetherEngine {
             .store(in: &cancellables)
         didReachEnd
             .filter { $0 }
-            .sink { [weak self] _ in self?.state = .idle }
+            .sink { [weak self] _ in self?.state = .ended }
             .store(in: &cancellables)
     }
 
@@ -94,7 +94,9 @@ extension AetherEngine {
             .sink { [weak self] status in
                 guard let self = self else { return }
                 if case .error = self.state { return }
-                if self.state == .idle { return }
+                // .ended is terminal like .idle: a late .waitingToPlayAtSpecifiedRate from AVPlayer parked at
+                // end must not flip it back to .loading (live HLS can reach real end-of-media).
+                if self.state == .idle || self.state == .ended { return }
                 // isBuffering only once playing (not during live startup spin-up).
                 self.isBuffering = self.state == .playing && status == .waitingToPlayAtSpecifiedRate
                 switch status {
@@ -118,7 +120,10 @@ extension AetherEngine {
                   startPosition: nil,
                   perFrameHDR: true,
                   skipInitialSeek: true,
-                  forwardBufferDuration: 0)
+                  forwardBufferDuration: 0,
+                  // This lean path has no live-reopen / readiness watchdog; let AVPlayer's "gave up"
+                  // signal surface a dead upstream (segment 404 / token expiry) so the host can retune.
+                  surfaceEndFailures: true)
 
         // VOD path triggers play() at the tail of load(); this lean path early-returns, so self-start here. AVKit drives match-content; automaticallyWaitsToMinimizeStalling handles play-before-ready. Without this call the item reaches readyToPlay but timeControlStatus stays .paused.
         // State stays .loading; flips to .playing only when timeControlStatus sink sees AVPlayer rendering.
@@ -162,7 +167,10 @@ extension AetherEngine {
             liveSourceCadenceHint: liveSourceCadenceHint,
             preopenedDemuxer: preopenedDemuxer,
             sourceReopenableByURL: !isCustomSource,
-            companionAudioReader: companionAudioReader
+            companionAudioReader: companionAudioReader,
+            // Caller-bounded probe budget (#68) for the fallback open / live reopen; the happy path reuses preopenedDemuxer.
+            probesize: loadedOptions.probesize,
+            maxAnalyzeDuration: loadedOptions.maxAnalyzeDuration
         )
         session.onFirstHDR10PlusDetected = { [weak self] in
             Task { @MainActor in self?.handleHDR10PlusDetected() }
@@ -170,12 +178,27 @@ extension AetherEngine {
         session.onPlaylistShiftChanged = { [weak self] seconds in
             Task { @MainActor in
                 guard let self = self else { return }
+                let prevShift = self.playlistShiftSeconds
+                let delta = seconds - prevShift
                 self.playlistShiftSeconds = seconds
                 // Seed seam history: activateAt=-.infinity covers the full output timeline from the start.
                 self.liveShiftSeams = [(activateAt: -.infinity, shift: seconds)]
                 // Re-fold immediately so currentTime (source PTS) doesn't lag the next periodic tick.
                 self.clock.currentTime = self.nativeClockSeconds + seconds
                 // sourceTime re-folds on next $renderedTime tick; keeping it there tracks the rendered picture, not the optimistic clock (#49).
+                // #65 diag: every VOD producer (re)start collapses the seam history to one entry here. If `delta`
+                // is non-zero while AVPlayer still holds old-epoch buffer (avBufAhead > 0), the buffered bytes
+                // keep folding with the NEW shift, so the picture leads the folded clock by ~delta. A burst that
+                // logs two distinct shift= values confirms the cross-epoch divergence (Root A); an invariant
+                // shift across the burst points at the orthogonal playlist-startSeconds-vs-tfdt root (Root B).
+                EngineLog.emit(
+                    "[AetherEngine] #65 VOD shift published: \(String(format: "%.3f", seconds))s "
+                    + "(prev \(String(format: "%.3f", prevShift))s, delta \(String(format: "%.3f", delta))s, "
+                    + "changed=\(abs(delta) > 0.001 ? "YES" : "no")) seams->1 "
+                    + "rawClock=\(String(format: "%.2f", self.nativeClockSeconds))s "
+                    + "avBufAhead=\(String(format: "%.2f", self.avPlayerBufferAheadSeconds()))s",
+                    category: .session
+                )
             }
         }
         session.onSeekStateChanged = { [weak self] inFlight, playlistTime in
@@ -186,6 +209,8 @@ extension AetherEngine {
                 self.setNativeScrubSeek(inFlight: inFlight, target: target)
             }
         }
+        // #65: let the producer read AVPlayer's real position off-main when it re-anchors on a backpressure wedge.
+        session.currentPlaybackPositionProvider = { [renderedPositionMirror] in renderedPositionMirror.get() }
         session.onPlaylistShiftRebased = { [weak self] seconds, seamOutputSeconds in
             Task { @MainActor in
                 guard let self = self else { return }
@@ -224,12 +249,10 @@ extension AetherEngine {
             }
         }
         // prepareNativeSubtitles + non-bitmap text tracks: flag gates allocateMuxer SubtitleConfig; must be set before start() (#55).
-        // TrackInfo.codec is the lower-case libavcodec name (e.g. "subrip", "ass"). Bitmap codecs excluded:
-        let bitmapCodecNames: Set<String> = [
-            "hdmv_pgs_subtitle", "dvb_subtitle", "dvd_subtitle", "xsub"
-        ]
         // Each text track becomes one mov_text track in the init moov (#55, all-tracks). Sidecar entries append at runtime; this table is embedded-only.
-        let textTracks = subtitleTracks.filter { !bitmapCodecNames.contains($0.codec) }
+        // Bitmap codecs excluded via the shared decoder-name classifier (a prior exact-match Set used descriptor
+        // names that never matched TrackInfo.codec's decoder names, so PGS/DVB/DVD leaked in as mov_text).
+        let textTracks = subtitleTracks.filter { !Self.isBitmapSubtitleCodec($0.codec) }
         nativeSubtitleTrackTable = textTracks.map { track in
             NativeSubtitleTrackEntry(sourceStreamIndex: track.id, language: track.language)
         }
@@ -312,6 +335,8 @@ extension AetherEngine {
         host.$renderedTime
             .sink { [weak self] value in
                 guard let self = self else { return }
+                // #65: mirror AVPlayer's rendered (playlist-axis) position for off-main wedge re-anchoring.
+                self.renderedPositionMirror.set(value)
                 let shift = self.liveShiftSeams.last(where: { value >= $0.activateAt })?.shift
                     ?? self.playlistShiftSeconds
                 self.clock.sourceTime = value + shift
@@ -414,14 +439,17 @@ extension AetherEngine {
         )
 
         // Reuse probe demuxer when present (avoids second avformat_open_input; also required for forward-only custom sources). Detach the open so @MainActor keeps ticking.
+        // Capture the caller's probe budget (#68) before the detach: loadedOptions is @MainActor-isolated and unreachable inside the closure. Only used on the fallback open (probe absent).
+        let probesize = loadedOptions.probesize
+        let maxAnalyzeDuration = loadedOptions.maxAnalyzeDuration
         try await Task.detached(priority: .userInitiated) {
-            [host, preopenedDemuxer, url, sourceHTTPHeaders, isLive, dvrWindowSeconds] in
+            [host, preopenedDemuxer, url, sourceHTTPHeaders, isLive, dvrWindowSeconds, probesize, maxAnalyzeDuration] in
             let dem: Demuxer
             if let pre = preopenedDemuxer {
                 dem = pre
             } else {
                 dem = Demuxer()
-                try dem.open(url: url, extraHeaders: sourceHTTPHeaders, isLive: isLive)
+                try dem.open(url: url, extraHeaders: sourceHTTPHeaders, profile: .playback.withProbeBudget(probesize: probesize, maxAnalyzeDuration: maxAnalyzeDuration), isLive: isLive)
             }
             try await host.load(
                 demuxer: dem,
@@ -473,14 +501,17 @@ extension AetherEngine {
         )
 
         // Reuse probe demuxer (required for custom sources; no URL to reopen). Detach so @MainActor keeps ticking.
+        // Caller's probe budget (#68) captured before the detach; only used on the fallback open (probe absent).
+        let probesize = loadedOptions.probesize
+        let maxAnalyzeDuration = loadedOptions.maxAnalyzeDuration
         try await Task.detached(priority: .userInitiated) {
-            [host, preopenedDemuxer, url, sourceHTTPHeaders] in
+            [host, preopenedDemuxer, url, sourceHTTPHeaders, probesize, maxAnalyzeDuration] in
             let dem: Demuxer
             if let pre = preopenedDemuxer {
                 dem = pre
             } else {
                 dem = Demuxer()
-                try dem.open(url: url, extraHeaders: sourceHTTPHeaders)
+                try dem.open(url: url, extraHeaders: sourceHTTPHeaders, profile: .playback.withProbeBudget(probesize: probesize, maxAnalyzeDuration: maxAnalyzeDuration))
             }
             try await host.load(
                 demuxer: dem,
@@ -567,14 +598,20 @@ extension AetherEngine {
     func reloadWithAudioOverride(
         url: URL,
         audioStreamIndex: Int32?,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        discTitleIDOverride: Int? = nil,
+        resumeOverride: Double? = nil
     ) async {
         // Liveness guard: a stop()/load() between scheduling and here would resurrect a dismissed session or kill the successor. Generation captured at schedule time; both stop() and load() invalidate it.
         guard loadGeneration == expectedGeneration, loadedURL != nil else {
             EngineLog.emit("[AetherEngine] reload superseded before start; ignored", category: .engine)
             return
         }
-        let resumeAt = currentTime
+        // Disc title to reopen with: an explicit override (selectTitle on a custom disc) wins, else the title
+        // already playing so an audio switch / background-resume doesn't silently revert to the main title (#67).
+        let titleToReopen = discTitleIDOverride ?? activeDiscTitleID
+        // resumeOverride 0 restarts a title switch at the new title's head; nil keeps the current playhead.
+        let resumeAt = resumeOverride ?? currentTime
         let embeddedStreamToResume: Int32 = activeEmbeddedSubtitleStreamIndex
         let sidecarToResume: URL? = isSubtitleActive && activeEmbeddedSubtitleStreamIndex < 0
             ? loadedSidecarURL
@@ -605,6 +642,9 @@ extension AetherEngine {
         lastDetectedVideoCodec = preservedVideoCodec
 
         // Custom sources: no URL to reopen; rebuild on the retained reader. Demuxer opens at byte 0; loadSoftware/loadNative seek to startPosition.
+        // Preserve the caller's probe budget (#68) across the reopen so an audio/title switch doesn't re-incur the full find_stream_info cost the caller paid to avoid.
+        let reloadProfile = DemuxerOpenProfile.playback.withProbeBudget(
+            probesize: loadedOptions.probesize, maxAnalyzeDuration: loadedOptions.maxAnalyzeDuration)
         var customPreopened: Demuxer? = nil
         if isCustomSource, let reader = customReader {
             let hint = customFormatHint
@@ -613,7 +653,8 @@ extension AetherEngine {
                 customPreopened = try await Task.detached(priority: .userInitiated) {
                     let d = Demuxer()
                     // isLive preserved: a live custom source must not trigger SEEK_END on reopen.
-                    try d.open(reader: reader, formatHint: hint, isLive: isLiveReload)
+                    // selectTitleID rebuilds the disc concat stream for the chosen title (#67).
+                    try d.open(reader: reader, formatHint: hint, profile: reloadProfile, isLive: isLiveReload, selectTitleID: titleToReopen)
                     return d
                 }.value
             } catch {
@@ -629,6 +670,55 @@ extension AetherEngine {
                 }
                 EngineLog.emit("[AetherEngine] reload superseded after reader reopen; unwinding", category: .engine)
                 return
+            }
+        } else if titleToReopen != nil {
+            // URL/local disc audio switch: the backend would otherwise reopen by URL with no title id and
+            // silently revert to the main title. Preopen the disc demuxer with the title so the selection
+            // survives the reload (#67). Non-disc URL sources keep customPreopened nil and reopen by URL.
+            let headers = loadedOptions.httpHeaders
+            do {
+                customPreopened = try await Task.detached(priority: .userInitiated) {
+                    let d = Demuxer()
+                    try d.open(url: url, extraHeaders: headers, profile: reloadProfile, selectTitleID: titleToReopen)
+                    return d
+                }.value
+            } catch {
+                EngineLog.emit("[AetherEngine] reload: disc URL reopen failed: \(error)", category: .engine)
+                activeAudioTrackIndex = previousAudioIndex
+                state = .error("Reload failed: \(error.localizedDescription)")
+                return
+            }
+            if loadGeneration != gen {
+                customPreopened?.markClosed()
+                if let d = customPreopened {
+                    Task.detached { d.close() }
+                }
+                EngineLog.emit("[AetherEngine] reload superseded after disc URL reopen; unwinding", category: .engine)
+                return
+            }
+        }
+
+        // Capture the reopened title's disc + track metadata before the backend consumes the demuxer
+        // (start() nils preopenedDemuxer). Republished after the reload succeeds so a title switch updates
+        // the picker; an audio switch / non-disc reload re-publishes identical values, a harmless no-op (#67).
+        var reopenedDiscTitles: [TitleInfo] = []
+        var reopenedDiscChapters: [ChapterInfo] = []
+        var reopenedSelectedTitleID: Int? = nil
+        var reopenedAudioTracks: [TrackInfo] = []
+        var reopenedSubtitleTracks: [TrackInfo] = []
+        var reopenedStartSeconds: Double = 0
+        if let pre = customPreopened {
+            reopenedDiscTitles = pre.discTitleInfos()
+            if !reopenedDiscTitles.isEmpty {
+                reopenedDiscChapters = pre.discChapterInfos()
+                reopenedSelectedTitleID = pre.selectedDiscTitleID
+                reopenedAudioTracks = pre.audioTrackInfos()
+                reopenedSubtitleTracks = pre.subtitleTrackInfos()
+                // stopInternal zeroed sourceStartSeconds; recapture the software-path chapter-seek base from
+                // the reopened demuxer so a DVD chapter seek after an audio switch / custom reload still lands
+                // (the native base self-heals via onPlaylistShiftChanged, this one does not). (#67)
+                let st = pre.formatStartTime
+                reopenedStartSeconds = st > 0 ? Double(st) / Double(AV_TIME_BASE) : 0
             }
         }
 
@@ -720,6 +810,26 @@ extension AetherEngine {
             return
         }
 
+        // Reload succeeded (failure paths returned above). Re-establish disc state stopInternal wiped.
+        // Gate the plain id on the same non-empty check as the published picker so the two can never disagree
+        // (a non-disc reload leaves both cleared); selectedDiscTitleID is non-nil whenever titles exist (#67).
+        if !reopenedDiscTitles.isEmpty {
+            activeDiscTitleID = reopenedSelectedTitleID
+            discTitles = reopenedDiscTitles
+            discChapters = reopenedDiscChapters
+            selectedDiscTitle = reopenedSelectedTitleID.flatMap { id in reopenedDiscTitles.first { $0.id == id } }
+            sourceStartSeconds = reopenedStartSeconds
+            // A title switch changes the title's stream set. The native path already republished the session's
+            // real list via syncPublishedAudioStateFromNativeSession above; only the software path, which does
+            // not reconcile tracks post-load, needs the probe-derived lists re-applied here.
+            if wasOnSoftwarePath {
+                audioTracks = reopenedAudioTracks
+                subtitleTracks = reopenedSubtitleTracks
+            }
+        } else {
+            activeDiscTitleID = nil
+        }
+
         // Re-arm subtitle: sidecar branch wins because loadedSidecarURL is set only for sidecar sources.
         if let sidecar = sidecarToResume {
             selectSidecarSubtitle(url: sidecar)
@@ -753,7 +863,7 @@ extension AetherEngine {
                 guard self.playbackBackend == .native,
                       let host = self.nativeHost else { return }
                 if case .error = self.state { return }
-                if self.state == .idle { return }
+                if self.state == .idle || self.state == .ended { return }
                 if host.isReady { return }
                 if servingSince == nil,
                    let session = self.nativeVideoSession,

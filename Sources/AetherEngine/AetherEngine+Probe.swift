@@ -114,8 +114,11 @@ extension AetherEngine {
         let height = stream.pointee.codecpar.pointee.height
 
         let decoder = SoftwareVideoDecoder()
-        // Class for captured-by-reference mutable accumulators; closure fires synchronously inside avcodec_send_packet / receive_frame.
-        final class Accum {
+        // Class for captured-by-reference mutable accumulators; the onFrame closure fires SYNCHRONOUSLY on this same
+        // thread inside avcodec_send_packet / receive_frame (the probe drives decode inline, no demux thread). The
+        // DecodedFrameHandler is @Sendable for the off-actor playback path, so this single-threaded capture is an
+        // honest @unchecked Sendable exception.
+        final class Accum: @unchecked Sendable {
             var framesDecoded = 0
             var firstFramePixelFormat: String?
             var firstFrameWidth: Int = 0
@@ -228,6 +231,111 @@ extension AetherEngine {
             return false
         }
     }
+
+    // MARK: - Audio track selection (#72)
+
+    /// Resolve the audio stream index selected by an explicit host `override` or, failing that, the
+    /// ordered `preferredLanguages` policy. Returns nil when neither applies, so the caller keeps the
+    /// container / session default pick (i.e. an empty preference list with no override is a no-op,
+    /// behaviourally identical to before #72). Pure and nonisolated so a host can avoid a separate
+    /// audio pre-probe or a post-load `selectAudioTrack` reload (#72).
+    nonisolated static func selectAudioIndex(
+        tracks: [TrackInfo],
+        override: Int32?,
+        preferredLanguages: [String]
+    ) -> Int32? {
+        // Explicit host override wins, but only when it names a real audio track (else fall through).
+        if let override, tracks.contains(where: { $0.id == Int(override) }) {
+            return override
+        }
+        // Each preference is scanned across all tracks in order, so an earlier preference on a later
+        // track still beats a later preference on an earlier track.
+        for preferred in preferredLanguages {
+            if let match = tracks.first(where: { languageMatches($0.language, preferred) }) {
+                return Int32(match.id)
+            }
+        }
+        return nil
+    }
+
+    /// Resolve the subtitle track to auto-activate from `LoadOptions.preferredSubtitleLanguages`: within the
+    /// first preference (scanned in order) that has any language match, the best-ranked track by
+    /// `subtitlePickRank`; else nil. Preference order dominates rank, so an earlier preference always beats a
+    /// later one. Unlike audio there is no explicit index override and no default fallback: nil means "keep
+    /// subtitles off" (the default). Pure and nonisolated; the engine calls this at the end of a successful
+    /// load and, on a hit, activates the track via the host-overlay path so a host without container metadata
+    /// of its own need not language-match and rank `subtitleTracks` itself (#73).
+    nonisolated static func selectSubtitleIndex(
+        tracks: [TrackInfo],
+        preferredLanguages: [String]
+    ) -> Int32? {
+        for preferred in preferredLanguages {
+            let matches = tracks.filter { languageMatches($0.language, preferred) }
+            // min(by:) is stable, so equal-rank ties keep container order.
+            if let best = matches.min(by: { subtitlePickRank($0) < subtitlePickRank($1) }) {
+                return Int32(best.id)
+            }
+        }
+        return nil
+    }
+
+    /// Lower rank wins. The descriptor axis (full > SDH > forced > commentary, from container dispositions)
+    /// dominates; text-vs-bitmap is a tiebreaker (text preferred, since host styling only applies to text
+    /// cues). Sourced from `TrackInfo` disposition flags rather than title strings, so it is locale-robust.
+    /// Used by `selectSubtitleIndex` and exposed so a host can rank `subtitleTracks` the same way (#73).
+    nonisolated static func subtitlePickRank(_ track: TrackInfo) -> Int {
+        let descriptorRank: Int
+        if track.isCommentary {
+            descriptorRank = 3
+        } else if track.isForced {
+            descriptorRank = 2
+        } else if track.isHearingImpaired {
+            descriptorRank = 1
+        } else {
+            descriptorRank = 0
+        }
+        return descriptorRank * 2 + (isBitmapSubtitleCodec(track.codec) ? 1 : 0)
+    }
+
+    /// True when the codec is a bitmap (image) subtitle. `TrackInfo.codec` is the libavcodec DECODER name
+    /// (pgssub / dvdsub / dvbsub / xsub), not the descriptor name (hdmv_pgs_subtitle / dvb_subtitle / ...);
+    /// matched case-insensitively by substring so either form is tolerated. Bitmap subs cannot mux into
+    /// mov_text, so the native-subtitle rendition (#55) excludes them and only the host overlay renders them.
+    nonisolated static func isBitmapSubtitleCodec(_ codec: String) -> Bool {
+        let c = codec.lowercased()
+        return ["pgs", "hdmv", "dvb_sub", "dvbsub", "dvd_sub", "dvdsub", "vobsub", "xsub"]
+            .contains(where: { c.contains($0) })
+    }
+
+    /// Case-insensitive language match across ISO 639-1 / 639-2 (B and T) / English name, e.g.
+    /// `"en" == "eng" == "english"`, `"de" == "deu" == "ger"`. Empty / nil track language never matches.
+    /// Shared by audio (#72) and subtitle (#73) language selection. Pure and unit-tested.
+    nonisolated static func languageMatches(_ trackLanguage: String?, _ preferred: String) -> Bool {
+        guard let track = trackLanguage?.lowercased().trimmingCharacters(in: .whitespaces),
+              !track.isEmpty else { return false }
+        let want = preferred.lowercased().trimmingCharacters(in: .whitespaces)
+        guard !want.isEmpty else { return false }
+        if track == want { return true }
+        return languageSynonyms.contains { $0.contains(track) && $0.contains(want) }
+    }
+
+    /// ISO 639-1 / 639-2/T / 639-2/B equivalence classes (plus common English names); anything outside
+    /// falls back to strict equality. Mirrors the host-side table so engine-resolved selection matches
+    /// what hosts computed before #72.
+    nonisolated static let languageSynonyms: [Set<String>] = [
+        ["de", "deu", "ger", "german"], ["en", "eng", "english"], ["fr", "fra", "fre", "french"],
+        ["es", "spa", "spanish"], ["it", "ita", "italian"], ["ja", "jpn", "japanese"],
+        ["ko", "kor", "korean"], ["zh", "zho", "chi", "chinese"], ["pt", "por", "portuguese"],
+        ["ru", "rus", "russian"], ["nl", "nld", "dut", "dutch"], ["sv", "swe", "swedish"],
+        ["da", "dan", "danish"], ["no", "nor", "norwegian"], ["nb", "nob"], ["nn", "nno"],
+        ["fi", "fin", "finnish"], ["pl", "pol", "polish"], ["cs", "ces", "cze", "czech"],
+        ["hu", "hun", "hungarian"], ["tr", "tur", "turkish"], ["el", "ell", "gre", "greek"],
+        ["ar", "ara", "arabic"], ["he", "heb", "hebrew"], ["hi", "hin", "hindi"],
+        ["id", "ind", "indonesian"], ["th", "tha", "thai"], ["vi", "vie", "vietnamese"],
+        ["uk", "ukr", "ukrainian"], ["ro", "ron", "rum", "romanian"], ["sk", "slk", "slo", "slovak"],
+        ["hr", "hrv", "croatian"], ["bg", "bul", "bulgarian"], ["sr", "srp", "serbian"],
+        ["pt-br", "por"], ["pt-pt", "por"],
+    ]
 
     // MARK: - Decoder identity helpers
 
