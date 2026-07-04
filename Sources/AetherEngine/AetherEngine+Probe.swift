@@ -51,6 +51,7 @@ extension AetherEngine {
         var detectedCodecID: AVCodecID = AV_CODEC_ID_NONE
         var width: Int32 = 0
         var height: Int32 = 0
+        var dvProfile: Int32? = nil
         let videoIdx = demuxer.videoStreamIndex
         if videoIdx >= 0, let stream = demuxer.stream(at: videoIdx) {
             detectedFormat = Self.detectVideoFormat(stream: stream)
@@ -58,6 +59,7 @@ extension AetherEngine {
             detectedCodecID = stream.pointee.codecpar.pointee.codec_id
             width = stream.pointee.codecpar.pointee.width
             height = stream.pointee.codecpar.pointee.height
+            dvProfile = Self.dolbyVisionProfile(stream: stream)
         }
         let codecName: String? = {
             guard detectedCodecID != AV_CODEC_ID_NONE,
@@ -81,6 +83,8 @@ extension AetherEngine {
             videoHeight: height,
             videoFrameRate: snappedRate,
             isDolbyVision: detectedFormat == .dolbyVision,
+            dolbyVisionProfile: dvProfile,
+            videoDetail: demuxer.videoDetailInfo(),
             audioTracks: demuxer.audioTrackInfos(),
             subtitleTracks: demuxer.subtitleTrackInfos(),
             metadata: demuxer.mediaMetadata(),
@@ -395,6 +399,26 @@ extension AetherEngine {
         }
         // SMPTE2084 base (P5/P7/P8.1) or unspecified trc (P5 with empty VUI): AVPlayer tonemaps via dvh1 on non-DV panel.
         return caps.supportsHDR10 ? .hdr10 : .sdr
+    }
+
+    /// `dv_profile` from the stream's `AVDOVIDecoderConfigurationRecord` side data. nil when the stream carries no DOVI configuration.
+    private nonisolated static func dolbyVisionProfile(stream: UnsafeMutablePointer<AVStream>) -> Int32? {
+        let nb = Int(stream.pointee.codecpar.pointee.nb_coded_side_data)
+        guard nb > 0, let sideData = stream.pointee.codecpar.pointee.coded_side_data else {
+            return nil
+        }
+        for i in 0..<nb {
+            let item = sideData[i]
+            guard item.type == AV_PKT_DATA_DOVI_CONF else { continue }
+            guard let raw = item.data,
+                  item.size >= MemoryLayout<AVDOVIDecoderConfigurationRecord>.size
+            else { continue }
+            return raw.withMemoryRebound(
+                to: AVDOVIDecoderConfigurationRecord.self,
+                capacity: 1
+            ) { Int32($0.pointee.dv_profile) }
+        }
+        return nil
     }
 
     private nonisolated static func streamHasDV(stream: UnsafeMutablePointer<AVStream>) -> Bool {

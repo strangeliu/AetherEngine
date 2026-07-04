@@ -166,6 +166,59 @@ public enum VideoFormat: Sendable, Equatable {
 
 /// One-shot container + stream metadata from `AetherEngine.probe(url:options:)`. No HLS server, no decoders.
 public struct SourceProbe: Sendable {
+
+    /// Extended video-stream metadata (Emby MediaStream parity). All values come from the
+    /// container / codec parameters without decoding any frame; absent fields are nil / 0.
+    public struct VideoDetail: Sendable, Equatable {
+        /// Codec profile name from libavcodec (e.g. "Main 10", "High"). nil when unknown.
+        public let profile: String?
+        /// Codec level raw value (e.g. 120 for HEVC L4.0, 41 for H.264 4.1). nil when unknown.
+        public let level: Int32?
+        /// Display aspect ratio reduced to smallest terms (e.g. "16:9", "2.35:1" as "1067:454"). nil when unknown.
+        public let aspectRatio: String?
+        public let isInterlaced: Bool
+        /// Video stream bit rate in bits/s; 0 when the container does not advertise it (common for MKV).
+        public let bitRate: Int64
+        /// Whole-file bit rate in bits/s from the format context; 0 when unknown. Display fallback when `bitRate` is 0.
+        public let overallBitRate: Int64
+        /// e.g. "bt2020". nil when unspecified.
+        public let colorPrimaries: String?
+        /// e.g. "bt2020nc". nil when unspecified.
+        public let colorSpace: String?
+        /// e.g. "smpte2084", "arib-std-b67". nil when unspecified.
+        public let colorTransfer: String?
+        /// Bits per component (8 / 10 / 12); 0 when unknown.
+        public let bitDepth: Int32
+        /// e.g. "yuv420p10le". nil when unknown.
+        public let pixelFormat: String?
+
+        public init(
+            profile: String? = nil,
+            level: Int32? = nil,
+            aspectRatio: String? = nil,
+            isInterlaced: Bool = false,
+            bitRate: Int64 = 0,
+            overallBitRate: Int64 = 0,
+            colorPrimaries: String? = nil,
+            colorSpace: String? = nil,
+            colorTransfer: String? = nil,
+            bitDepth: Int32 = 0,
+            pixelFormat: String? = nil
+        ) {
+            self.profile = profile
+            self.level = level
+            self.aspectRatio = aspectRatio
+            self.isInterlaced = isInterlaced
+            self.bitRate = bitRate
+            self.overallBitRate = overallBitRate
+            self.colorPrimaries = colorPrimaries
+            self.colorSpace = colorSpace
+            self.colorTransfer = colorTransfer
+            self.bitDepth = bitDepth
+            self.pixelFormat = pixelFormat
+        }
+    }
+
     public let url: URL
     /// 0 for live streams / pipes.
     public let durationSeconds: Double
@@ -182,6 +235,10 @@ public struct SourceProbe: Sendable {
     /// Snapped to a standard rate (23.976, 24, 25, ...). nil when not advertised.
     public let videoFrameRate: Double?
     public let isDolbyVision: Bool
+    /// `dv_profile` from the stream's `AVDOVIDecoderConfigurationRecord` (e.g. 5, 7, 8). nil when the source carries no DOVI configuration.
+    public let dolbyVisionProfile: Int32?
+    /// nil when no video track.
+    public let videoDetail: VideoDetail?
     public let audioTracks: [TrackInfo]
     /// Includes both text and bitmap (PGS / DVB) variants.
     public let subtitleTracks: [TrackInfo]
@@ -199,6 +256,8 @@ public struct SourceProbe: Sendable {
         videoHeight: Int32,
         videoFrameRate: Double?,
         isDolbyVision: Bool,
+        dolbyVisionProfile: Int32? = nil,
+        videoDetail: VideoDetail? = nil,
         audioTracks: [TrackInfo],
         subtitleTracks: [TrackInfo],
         metadata: MediaMetadata = MediaMetadata(title: nil, artist: nil, album: nil, artworkData: nil),
@@ -213,6 +272,8 @@ public struct SourceProbe: Sendable {
         self.videoHeight = videoHeight
         self.videoFrameRate = videoFrameRate
         self.isDolbyVision = isDolbyVision
+        self.dolbyVisionProfile = dolbyVisionProfile
+        self.videoDetail = videoDetail
         self.audioTracks = audioTracks
         self.subtitleTracks = subtitleTracks
         self.metadata = metadata
@@ -288,10 +349,19 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// EAC3 with JOC profile (Dolby Atmos). Lets the UI surface "Atmos" instead of the bed channel count (typically 5.1).
     public let isAtmos: Bool
 
+    /// Codec profile name from libavcodec (e.g. "DTS-HD MA", "LC", "Dolby Digital Plus + Dolby Atmos"). nil when unknown.
+    public let codecProfile: String?
+    /// Channel layout description (e.g. "5.1(side)", "stereo"). nil for non-audio or unknown layouts.
+    public let channelLayout: String?
+    /// Bits/s advertised by the container; 0 when unknown (common for lossless tracks in MKV).
+    public let bitRate: Int64
+    /// Hz; 0 for non-audio.
+    public let sampleRate: Int32
+
     /// ASS / SSA tracks only: `[Script Info]` + `[V4+ Styles]` + `[Events]` format line from codec extradata. Hosts rendering ASS styling themselves (see `LoadOptions.preserveASSMarkup`) need it to resolve style references. nil for all other track kinds.
     public let assHeader: String?
 
-    public init(id: Int, name: String, codec: String, language: String?, channels: Int = 0, isDefault: Bool, isForced: Bool = false, isHearingImpaired: Bool = false, isCommentary: Bool = false, isAtmos: Bool = false, assHeader: String? = nil) {
+    public init(id: Int, name: String, codec: String, language: String?, channels: Int = 0, isDefault: Bool, isForced: Bool = false, isHearingImpaired: Bool = false, isCommentary: Bool = false, isAtmos: Bool = false, codecProfile: String? = nil, channelLayout: String? = nil, bitRate: Int64 = 0, sampleRate: Int32 = 0, assHeader: String? = nil) {
         self.id = id
         self.name = name
         self.codec = codec
@@ -302,6 +372,10 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
         self.isHearingImpaired = isHearingImpaired
         self.isCommentary = isCommentary
         self.isAtmos = isAtmos
+        self.codecProfile = codecProfile
+        self.channelLayout = channelLayout
+        self.bitRate = bitRate
+        self.sampleRate = sampleRate
         self.assHeader = assHeader
     }
 }

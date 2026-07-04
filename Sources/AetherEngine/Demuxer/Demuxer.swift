@@ -401,6 +401,82 @@ public final class Demuxer: @unchecked Sendable {
         return tracks
     }
 
+    /// Extended metadata for the primary video stream (Emby MediaStream parity in probe results).
+    /// nil when there is no video stream.
+    func videoDetailInfo() -> SourceProbe.VideoDetail? {
+        guard let ctx = formatContext else { return nil }
+        let videoIdx = videoStreamIndex
+        guard videoIdx >= 0, let stream = stream(at: videoIdx),
+              let codecpar = stream.pointee.codecpar else { return nil }
+        let par = codecpar.pointee
+
+        let profile: String? = {
+            guard par.profile != AV_PROFILE_UNKNOWN,
+                  let cstr = avcodec_profile_name(par.codec_id, par.profile)
+            else { return nil }
+            return String(cString: cstr)
+        }()
+
+        let level: Int32? = par.level != AV_LEVEL_UNKNOWN ? par.level : nil
+
+        var aspectRatio: String? = nil
+        if par.width > 0, par.height > 0 {
+            let sar = par.sample_aspect_ratio
+            var num = Int64(par.width)
+            var den = Int64(par.height)
+            if sar.num > 0, sar.den > 0 {
+                num *= Int64(sar.num)
+                den *= Int64(sar.den)
+            }
+            var reducedNum: Int32 = 0
+            var reducedDen: Int32 = 0
+            av_reduce(&reducedNum, &reducedDen, num, den, 1024)
+            if reducedNum > 0, reducedDen > 0 {
+                aspectRatio = "\(reducedNum):\(reducedDen)"
+            }
+        }
+
+        let isInterlaced = par.field_order != AV_FIELD_UNKNOWN
+            && par.field_order != AV_FIELD_PROGRESSIVE
+
+        func colorName(_ cstr: UnsafePointer<CChar>?) -> String? {
+            guard let cstr else { return nil }
+            let name = String(cString: cstr)
+            return (name.isEmpty || name == "unknown" || name == "unspecified") ? nil : name
+        }
+        let colorPrimaries = par.color_primaries != AVCOL_PRI_UNSPECIFIED
+            ? colorName(av_color_primaries_name(par.color_primaries)) : nil
+        let colorSpace = par.color_space != AVCOL_SPC_UNSPECIFIED
+            ? colorName(av_color_space_name(par.color_space)) : nil
+        let colorTransfer = par.color_trc != AVCOL_TRC_UNSPECIFIED
+            ? colorName(av_color_transfer_name(par.color_trc)) : nil
+
+        let pixFmt = AVPixelFormat(rawValue: par.format)
+        let pixelFormat: String? = {
+            guard pixFmt != AV_PIX_FMT_NONE, let cstr = av_get_pix_fmt_name(pixFmt) else { return nil }
+            return String(cString: cstr)
+        }()
+
+        var bitDepth = Int32(par.bits_per_raw_sample)
+        if bitDepth <= 0, pixFmt != AV_PIX_FMT_NONE, let desc = av_pix_fmt_desc_get(pixFmt) {
+            bitDepth = Int32(desc.pointee.comp.0.depth)
+        }
+
+        return SourceProbe.VideoDetail(
+            profile: profile,
+            level: level,
+            aspectRatio: aspectRatio,
+            isInterlaced: isInterlaced,
+            bitRate: max(par.bit_rate, 0),
+            overallBitRate: max(ctx.pointee.bit_rate, 0),
+            colorPrimaries: colorPrimaries,
+            colorSpace: colorSpace,
+            colorTransfer: colorTransfer,
+            bitDepth: max(bitDepth, 0),
+            pixelFormat: pixelFormat
+        )
+    }
+
     func mediaMetadata() -> MediaMetadata {
         guard let ctx = formatContext else {
             return MediaMetadata(title: nil, artist: nil, album: nil, artworkData: nil)
@@ -459,6 +535,25 @@ public final class Demuxer: @unchecked Sendable {
         let isAtmos = (codecpar.pointee.codec_id == AV_CODEC_ID_EAC3)
             && codecpar.pointee.profile == 30
 
+        let codecProfile: String? = {
+            guard codecpar.pointee.profile != AV_PROFILE_UNKNOWN,
+                  let cstr = avcodec_profile_name(codecpar.pointee.codec_id, codecpar.pointee.profile)
+            else { return nil }
+            return String(cString: cstr)
+        }()
+
+        var channelLayout: String? = nil
+        if codecpar.pointee.codec_type == AVMEDIA_TYPE_AUDIO {
+            var layout = codecpar.pointee.ch_layout
+            var buf = [CChar](repeating: 0, count: 128)
+            if av_channel_layout_describe(&layout, &buf, buf.count) > 0 {
+                let described = String(cString: buf)
+                if !described.isEmpty, !described.hasPrefix("unknown") {
+                    channelLayout = described
+                }
+            }
+        }
+
         // ASS/SSA codec extradata = script header ([Script Info] + [V4+ Styles] +
         // [Events] format line). Surfaced for LoadOptions.preserveASSMarkup hosts.
         var assHeader: String? = nil
@@ -484,6 +579,10 @@ public final class Demuxer: @unchecked Sendable {
             isHearingImpaired: isHearingImpaired,
             isCommentary: isCommentary,
             isAtmos: isAtmos,
+            codecProfile: codecProfile,
+            channelLayout: channelLayout,
+            bitRate: max(codecpar.pointee.bit_rate, 0),
+            sampleRate: max(codecpar.pointee.sample_rate, 0),
             assHeader: assHeader
         )
     }
