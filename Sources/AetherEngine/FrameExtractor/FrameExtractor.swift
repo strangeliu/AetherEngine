@@ -10,6 +10,9 @@ public actor FrameExtractor {
     private let context: FrameDecodeContext
     private let cache: FrameCache
     private let decodeQueue: DispatchQueue
+    /// #93 startup: session-coupled extractors yield elective thumbnail decodes while the
+    /// playback pipeline is starved (see `shouldYield`). nil = never yield (standalone use).
+    private let yieldWhile: (@Sendable () -> Bool)?
 
     /// Cancellation flag for the in-flight decode; a new request flips the previous
     /// token so a superseded scrub decode bails promptly.
@@ -32,8 +35,9 @@ public actor FrameExtractor {
     private let idleInterval: Duration = .seconds(10)
     private var idleTask: Task<Void, Never>?
 
-    private init(context: FrameDecodeContext) {
+    private init(context: FrameDecodeContext, yieldWhile: (@Sendable () -> Bool)?) {
         self.context = context
+        self.yieldWhile = yieldWhile
         self.cache = FrameCache(
             thumbnailLimit: 24,
             snapshotLimit: 2,
@@ -45,14 +49,38 @@ public actor FrameExtractor {
         self.decodeQueue = DispatchQueue(label: "com.aetherengine.frameextractor", qos: .utility)
     }
 
-    public init(url: URL, httpHeaders: [String: String] = [:]) {
-        self.init(context: FrameDecodeContext(url: url, httpHeaders: httpHeaders))
+    /// `selectTitleID` picks the disc title for a Blu-ray / DVD ISO URL (nil = main title); it lets a
+    /// still follow the currently-selected title instead of always the default one (AE#105). Inert for
+    /// non-disc URLs.
+    public init(url: URL, httpHeaders: [String: String] = [:],
+                selectTitleID: Int? = nil,
+                yieldWhile: (@Sendable () -> Bool)? = nil) {
+        self.init(context: FrameDecodeContext(url: url, httpHeaders: httpHeaders, selectTitleID: selectTitleID),
+                  yieldWhile: yieldWhile)
     }
 
     /// Construct over a custom `IOReader` source (a clone with its own cursor).
     /// The extractor owns the reader and closes it on teardown.
-    public init(reader: IOReader, formatHint: String? = nil) {
-        self.init(context: FrameDecodeContext(reader: reader, formatHint: formatHint))
+    public init(reader: IOReader, formatHint: String? = nil,
+                yieldWhile: (@Sendable () -> Bool)? = nil) {
+        self.init(context: FrameDecodeContext(reader: reader, formatHint: formatHint),
+                  yieldWhile: yieldWhile)
+    }
+
+    /// Yield decision for elective (thumbnail) extraction. The disposable decode's demuxer pulls
+    /// megabytes over the same link the segment producer needs; during startup and recovery that
+    /// contention tipped the first segment past CoreMedia's ~4 s media timeout and killed the
+    /// AVPlayer loader (-15628, #93 startup). Yield while a producer restart is in flight or the
+    /// consumer's forward buffer has not stayed healthy long enough: a SINGLE 1 Hz tick above
+    /// the floor (post-load seek shapes buffer spikes) let a 3.3 MB warm pull through the exact
+    /// startup window that killed the loader, so the gate opens only after several consecutive
+    /// healthy ticks. Unknown (nil) buffer resets the run, covering the cold startup window.
+    public nonisolated static let yieldMinForwardBufferSeconds: Double = 3.0
+    public nonisolated static let yieldHealthyTicksRequired = 3
+    public nonisolated static func shouldYield(
+        restartInFlight: Bool, consecutiveHealthyTicks: Int
+    ) -> Bool {
+        restartInFlight || consecutiveHealthyTicks < yieldHealthyTicksRequired
     }
 
     // MARK: - Public API
@@ -96,6 +124,13 @@ public actor FrameExtractor {
             scheduleIdleClose()
             return hit
         }
+        // Elective thumbnails yield to a starved playback pipeline (snapshots are deliberate
+        // one-shot user actions and stay ungated). Checked after the cache: hits are free.
+        if mode == .thumbnail, yieldWhile?() == true {
+            EngineLog.emit("[FrameExtractor] thumbnail yielded: playback pipeline starved",
+                           category: .swPlayback, level: .verbose)
+            return nil
+        }
         currentToken?.cancel()
         let token = CancelToken()
         currentToken = token
@@ -103,6 +138,9 @@ public actor FrameExtractor {
         let context = self.context
         let result = await runOnQueue { () -> FrameResult in
             if token.isCancelled { return FrameResult(image: nil) }
+            let start = DispatchTime.now()
+            let wasOpen = context.isOpen
+            let bytesBefore = context.bytesFetched
             do {
                 try context.ensureOpen()
             } catch {
@@ -113,6 +151,17 @@ public actor FrameExtractor {
                 at: seconds, mode: mode,
                 targetWidth: targetWidth, maxSize: maxSize,
                 isCancelled: { token.isCancelled }
+            )
+            // Per-miss cost line: correlates extraction bursts with playback stutter
+            // (#93 post-recovery lag diagnosis). bytes = link bandwidth this miss consumed.
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+            let bytes = context.bytesFetched - bytesBefore
+            EngineLog.emit(
+                "[FrameExtractor] miss mode=\(mode) t=\(String(format: "%.2f", seconds))s "
+                + "took=\(String(format: "%.0f", ms))ms bytes=\(bytes) "
+                + "reopened=\(wasOpen ? "n" : "y") image=\(image == nil ? "nil" : "ok") "
+                + "cancelled=\(token.isCancelled ? "y" : "n")",
+                category: .swPlayback, level: .verbose
             )
             return FrameResult(image: image)
         }

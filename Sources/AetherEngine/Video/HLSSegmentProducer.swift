@@ -140,6 +140,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private let cache: SegmentCache
     /// Segment index offset; 0 for initial-start, non-zero for restart sessions.
     private let baseIndex: Int
+    /// The segment index this producer is anchored at (#93 residual: the provider skips firing
+    /// restarts at indices the active producer demonstrably covers).
+    var anchoredBaseIndex: Int { baseIndex }
 
     /// Source video TB, carried to rescale timestamps (avformat_write_header rewrites the muxer's TB).
     private let sourceVideoTimeBase: AVRational
@@ -190,8 +193,29 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Set when SSAI program switch moves videoStreamIndex to a new video PID; triggers a fresh muxer (versioned-init EXT-X-MAP).
     private var pendingVideoProgramSwitch: Bool = false
 
+    /// #133 follow-up: whether the pending versioned-init rotation is an SSAI ad creative (new PID, carries its
+    /// own DV/color signaling so the program's overrides are dropped) or a same-PID in-band parameter-set change
+    /// (encoder restart / regional splice on the same program, whose overrides must be kept). Read by rotateMuxer.
+    private var pendingReinitIsAdCreative: Bool = false
+
     /// Ad creative's video config from in-band SPS/PPS (mid-stream demuxer codecpar has width/height == 0).
     private var pendingAdVideoConfig: (width: Int32, height: Int32, extradata: [UInt8])?
+
+    /// #133 follow-up: Annex-B SPS+PPS backing the CURRENT muxer's avcC box. The fMP4 avcC is frozen at
+    /// avformat_write_header, so an in-band parameter-set change on the SAME video PID (encoder restart / regional
+    /// opt-out splice, common on UK DVB via Xtream) leaves the panel decoding new slices against a stale avcC ->
+    /// green frames + libav "non-existing PPS/SPS" bursts, recurring mid-stream long after the join. Comparing each
+    /// keyframe's in-band sets against this triggers a versioned-init muxer rotation (the same EXT-X-MAP path SSAI
+    /// uses), independent of whether the demuxer emits AV_PKT_DATA_NEW_EXTRADATA. Set at gate-open and each rotation.
+    private var activeMuxerVideoExtradata: [UInt8]?
+
+    /// #133 follow-up diag: count of same-PID in-band parameter-set changes rotated in place, surfaced in the log.
+    private var samePIDReinitCount = 0
+
+    /// #133: initial live-join video config reconstructed from the gating IDR's in-band SPS/PPS. Set when a
+    /// mid-stream MPEG-TS join left the probed codecpar at 0x0 (probe joined before any SPS); consumed by the
+    /// FIRST allocateMuxer so avformat_write_header gets real dimensions instead of failing -22 (dead channel).
+    private var pendingJoinVideoConfig: (width: Int32, height: Int32, extradata: [UInt8])?
 
     /// Cross-stream rebase pairing. Video rebase is master; audio derives its shift from its OWN boundary
     /// srcDts and the shared seam OUTPUT position (not the video shift) so differing audio source bases
@@ -245,8 +269,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var pendingVideoSegIndex: Int = 0
     private var pendingAudioSegIndex: Int = 0
 
+    /// VOD keyframe-gated cutter: opens each segment at the IRAP that reaches its plan boundary (#92).
+    private var vodCutter: VODSegmentCutter
+
     private var loggedFirstVideoPktInfo = false
+    /// #133 follow-up diag: one-shot confirmation that the demuxer surfaces avcC changes as AV_PKT_DATA_NEW_EXTRADATA.
+    private var loggedFirstVideoNewExtradata = false
     private var loggedP7ConversionFailure = false
+    private var loggedEnhancementLayerType = false
     /// Latched false at SSAI program switch (ad creatives are H.264; mirrors muxer's isReinit ? false : videoConfig.convertP7ToProfile81).
     private var convertP7Active: Bool = false
     private var loggedFirstDtsBump = false
@@ -255,7 +285,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Gate uses AV_PKT_FLAG_KEY (not libavformat's keyframe index) because MKV SimpleBlock keyframe bit can be off.
     /// Audio gate waits for video: without this, a non-IDR-keyframe miss puts video 10+ s past audio ("asynchron").
-    private let restartTargetVideoDts: Int64
+    private let restartTargetVideoPts: Int64
     private var restartTargetAudioDts: Int64
     private var audioWaitForVideo: Bool
     private var firstActualVideoDts: Int64 = Int64.min
@@ -290,6 +320,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// PTS of first kept video packet (AV_PKT_FLAG_KEY); used to drop HEVC RASL leading B-frames (open-GOP CRA).
     private var firstActualVideoPts: Int64 = Int64.min
     private var loggedFirstLeadingDrop: Bool = false
+    /// Head-of-stream audio frames preceding the video anchor, dropped because the output
+    /// timeline starts at 0 and the muxer no longer absorbs negative timestamps.
+    private var droppedLeadingAudioCount: Int = 0
 
     /// Pre-gate drop counters; surface the "lädt unendlich" failure mode when the gate never opens.
     private var pregateVideoDropCount: Int = 0
@@ -322,6 +355,41 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Read rate (pkt/s) threshold classifying a no-cut stall as cutter-wedge vs. source-starvation.
     /// Healthy 1080p25: ~60 pkt/s. Rate-based to avoid misreading a trickle that accumulated a high count (Alex Berlin: 137 pkts/13 s = 10.5 pkt/s).
     private static let liveWedgeProgressRateThreshold: Double = 40
+    /// #177: minimum video PTS advance (seconds) within a no-cut window for the stall to be
+    /// reclassified as slow-but-healthy delivery (hold + re-arm) instead of a cutter wedge (retune).
+    private static let liveSlowDeliveryPtsAdvanceSeconds: Double = 2
+    /// #177: consecutive holds before a slow-delivery stall escalates to the host retune anyway.
+    static let liveSlowDeliveryMaxHolds = 6
+
+    /// #177 outcome of one no-cut watchdog evaluation.
+    enum NoCutStallAction: Equatable {
+        case keepReading
+        case holdForSlowDelivery
+        case exitForRetune
+    }
+
+    /// #177 pure decision: a wedge-classified no-cut stall whose video PTS is still advancing is a
+    /// source delivering just below real-time (a 6 s segment simply has not fully arrived inside the
+    /// 10 s timeout), not a stuck cutter. Retuning it re-joins behind the live edge, drains the buffer,
+    /// and loops. Hold and re-arm instead, bounded by `liveSlowDeliveryMaxHolds`. A genuine SSAI wedge
+    /// reads at full rate with frozen video PTS and still exits immediately; the source-starvation
+    /// classification is untouched (its 35 s window with barely-advancing PTS is a dead source).
+    static func noCutStallAction(
+        stalledFor: TimeInterval,
+        readRate: Double,
+        videoPtsAdvanceSeconds: Double,
+        consecutiveHolds: Int
+    ) -> NoCutStallAction {
+        let isWedge = readRate >= liveWedgeProgressRateThreshold
+        let timeout = isWedge ? liveSegmentStallTimeoutSeconds : liveSourceStarvationTimeoutSeconds
+        guard stalledFor > timeout else { return .keepReading }
+        if isWedge,
+           videoPtsAdvanceSeconds >= liveSlowDeliveryPtsAdvanceSeconds,
+           consecutiveHolds < liveSlowDeliveryMaxHolds {
+            return .holdForSlowDelivery
+        }
+        return .exitForRetune
+    }
     private var lastPregateVideoLog: Int = 0
     private var lastPregateAudioLog: Int = 0
     private static let pregateLogInterval = 200
@@ -334,8 +402,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var videoShiftPts: Int64 = Int64.min
     private var audioShiftPts: Int64 = Int64.min
 
-    /// Max segments ahead of AVPlayer's highest fetched segment (cut from 20 to 10; 4K HEVC ~10 MB/seg = 200 MB old buffer).
-    private static let bufferAheadSegments = 10
+    /// Max segments ahead of AVPlayer's highest fetched segment. Historically a constant (cut from 20 to
+    /// 10; 4K HEVC ~10 MB/seg = 200 MB old buffer); now per session from `LoadOptions.forwardBufferSegments`
+    /// via `HLSVideoEngine.forwardWindowSegments`. MUST equal the SegmentCache's forwardWindow so the muxer
+    /// never writes past the cache's forward edge (a drift is exactly what stalls AVPlayer).
+    private let bufferAheadSegments: Int
 
     /// #65 stall diag: only log a park once it exceeds ~2 segment durations of zero playback progress, so normal
     /// backpressure (releases within one segment) stays silent and a real wedge surfaces its frozen tuple.
@@ -345,6 +416,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Set above the log threshold so the diag tuple surfaces first. The host then re-anchors the producer on
     /// AVPlayer's real position; a slow-but-advancing consumer never trips the detector (see BackpressureWedgeDetector).
     private static let backpressureWedgeBreakThresholdSeconds = 24
+
+    /// #93 retest fast path: break the park once the consumer fetch target AND the rendered clock have
+    /// both been frozen this long while the consumer wants to play (rrgomes: the clock is provably flat
+    /// within ~3 s of the park; the 24 s counter alone put recovery latency at 30-70 s). Only effective
+    /// when `playbackPositionProvider` is wired; the dual-freeze guard is what keeps the short window
+    /// safe (see BackpressureWedgeDetector.fastBreakThresholdSeconds).
+    private static let backpressureWedgeFastBreakThresholdSeconds = 5
 
     private let pumpQueue = DispatchQueue(
         label: "AetherEngine.HLSSegmentProducer.pump",
@@ -370,6 +448,45 @@ final class HLSSegmentProducer: @unchecked Sendable {
         packetCounterLock.lock()
         _packetsWrittenCount &+= 1
         packetCounterLock.unlock()
+    }
+
+    /// AE#169 round 3: pregate observability for the engine's starved-EOF re-anchor arm. A pump
+    /// whose scan-forward gate never opened wrote nothing; the last keyframe it dropped BELOW the
+    /// target is the true final random-access point the engine can re-anchor production on.
+    private var _videoGateOpened = false
+    private var _lastPregateDroppedKeyframePts: Int64 = Int64.min
+    var videoGateOpened: Bool {
+        packetCounterLock.lock()
+        defer { packetCounterLock.unlock() }
+        return _videoGateOpened
+    }
+    var lastPregateDroppedKeyframePts: Int64 {
+        packetCounterLock.lock()
+        defer { packetCounterLock.unlock() }
+        return _lastPregateDroppedKeyframePts
+    }
+    var hasRestartTarget: Bool { restartTargetVideoPts != Int64.min }
+    private func markVideoGateOpened() {
+        packetCounterLock.lock()
+        _videoGateOpened = true
+        packetCounterLock.unlock()
+    }
+    private func notePregateDroppedKeyframe(pts: Int64) {
+        packetCounterLock.lock()
+        if pts > _lastPregateDroppedKeyframePts { _lastPregateDroppedKeyframePts = pts }
+        packetCounterLock.unlock()
+    }
+
+    /// AE#169 round 3 pure decision: whether a video packet opens the restart scan-forward gate.
+    /// The gate target is a plan-boundary PTS (`segmentPlan[baseIndex].startPts`), so the packet
+    /// is judged by presentation time. Comparing DTS dropped the exact IRAP the restart seeked
+    /// for (a keyframe's DTS sits a reorder delay below its own PTS; same defect class as the #92
+    /// cutter fix): mid-file the next IRAP rescued the miss one GOP late, but at the file tail no
+    /// later IRAP exists, so the unbounded VOD gate starved to EOF with zero packets written.
+    static func videoGateTargetSatisfied(pts: Int64, dts: Int64, targetPts: Int64) -> Bool {
+        if targetPts == Int64.min { return true }
+        let ts = pts != Int64.min ? pts : dts
+        return ts != Int64.min && ts >= targetPts
     }
 
     var muxerLifetimeFragmentBytes: Int {
@@ -432,38 +549,76 @@ final class HLSSegmentProducer: @unchecked Sendable {
         }
     }
 
+    /// Whether the pump-exit in-flight segment may be adopted into the cache. A teardown mid-VOD
+    /// (restart, wedge break, read error) leaves it PARTIAL: shorter content than the playlist's
+    /// EXTINF under a full segment's index, with video and audio ending at different interleave
+    /// drain points. Byte-budgeted retention keeps such a segment replayable (device: seeking back
+    /// to 0 played a teardown-partial with ~2 s of A/V split), so VOD adopts only the natural EOF
+    /// tail (a legitimately short final segment). Live always adopts: its playlist advertises the
+    /// ACTUAL duration via reportLiveSegmentFinalized, so a short live tail is not a lie.
+    static func shouldAdoptTeardownSegment(exitReason: PumpExitReason, isLive: Bool) -> Bool {
+        if isLive { return true }
+        if case .eof = exitReason { return true }
+        return false
+    }
+
     var onPumpFinished: (@Sendable (PumpExitReason) -> Void)?
 
-    /// Ordinal-indexed cue stores for native mov_text subtitle tracks (#55). Empty = disabled.
-    var subtitleCueStores: [NativeSubtitleCueStore] = []
+    /// #65: reads whether AVPlayer currently wants to play (`timeControlStatus != .paused`), off the main
+    /// actor. nil = assume wanting to play (preserves prior behaviour for tests + the live path). A paused
+    /// consumer issues no forward fetch, so the VOD backpressure wedge detector must suspend while this is
+    /// false instead of misreading the frozen fetch target as a wedge (issue #65 pause false-positive).
+    var wantsToPlayProvider: (@Sendable () -> Bool)?
 
-    /// BCP-47 language tags parallel to subtitleCueStores; nil entry = no language box.
-    var nativeSubtitleLanguages: [String?] = []
+    /// #93 retest: reads AVPlayer's rendered (playlist-axis) position off the main actor. Feeds the
+    /// backpressure wedge detector's fast path (park + flat clock + frozen fetch target -> single-digit
+    /// detection instead of the 24 s counter). nil (tests, live) keeps the fast path inert.
+    var playbackPositionProvider: (@Sendable () -> Double?)?
 
-    /// Must be set before first allocateMuxer call. Enables mov_text track declaration in init moov (#55).
-    var enableNativeSubtitleTrack: Bool = false
+    /// #35/#93 startup guard: reads whether AVPlayer has ever presented a frame this item (its
+    /// `timeControlStatus` reached `.playing` at least once), off the main actor. nil = assume started
+    /// (preserves prior behaviour for tests + live). While false, the VOD backpressure wedge detector
+    /// suspends: a flat rendered clock during cold pre-roll is not a wedge, and re-anchoring there flushes
+    /// AVPlayer's forward buffer and livelocks a slow high-bitrate DV-master start ("loads forever").
+    var hasStartedRenderingProvider: (@Sendable () -> Bool)?
 
-    /// Build a contiguous mov_text sample plan (gaps filled with empty samples) for the given window.
-    static func movTextSamples(
-        forWindow window: (start: Double, end: Double),
-        cues: [(start: Double, end: Double, text: String)]
-    ) -> [(payload: Data, pts: Double, duration: Double)] {
-        var out: [(payload: Data, pts: Double, duration: Double)] = []
-        var cursor = window.start
-        for c in cues {
-            let cs = max(c.start, window.start)
-            let ce = min(c.end, window.end)
-            if cs > cursor {
-                out.append((MovTextSampleBuilder.emptySample(), cursor, cs - cursor))
-            }
-            out.append((MovTextSampleBuilder.sample(text: c.text), cs, max(0, ce - cs)))
-            cursor = ce
-        }
-        if cursor < window.end {
-            out.append((MovTextSampleBuilder.emptySample(), cursor, window.end - cursor))
-        }
-        return out
-    }
+    /// #77: in-band CC tap. When `closedCaptionStreamIndex >= 0` that source stream is kept (not
+    /// discarded) and each of its packets is handed to `closedCaptionObserver` (read-only) then dropped,
+    /// never muxed (output byte-identical). Set via init so it's in the keep-set; observer attached after.
+    var closedCaptionStreamIndex: Int32 = -1
+    var closedCaptionObserver: (@Sendable (UnsafePointer<AVPacket>, AVRational) -> Void)?
+
+    /// #131: A53/SEI caption extraction. When set (the session has no demuxable CC stream) and the
+    /// video codec is H.264/HEVC, every muxed video packet is scanned (GA94 prefilter, see
+    /// `A53SEIParser`) and extracted cc_data triplets are handed over with the packet's
+    /// source-timebase pts/dts, in decode order. Same lifecycle as `closedCaptionObserver`:
+    /// attached after init, re-threaded onto every restart producer.
+    var a53CaptionObserver: (@Sendable ([CCDataParser.CCTriplet], Int64, Int64, AVRational) -> Void)?
+    private let a53CodecKind: A53SEIParser.CodecKind?
+    private let a53NALFraming: A53SEIParser.NALFraming
+
+    /// #133: latched at init. When true, the video gate withholds until a decodable IDR access unit
+    /// (in-band SPS+PPS+IDR) arrives, rather than opening on any AV_PKT_FLAG_KEY packet.
+    private let liveH264AnnexBJoin: Bool
+
+    /// Sodalite#32: text-subtitle tap, generalizing the #77 CC tap. Streams in this set are kept by the
+    /// pump (not discarded) and each of their packets is handed to `subtitleTapObserver` (with the
+    /// stream's time_base), then dropped below as a foreign packet, never muxed. The pump already reads
+    /// the source's full interleave, so harvesting subtitle packets here costs no extra bandwidth: the
+    /// session's cue stores fill for exactly the region the producer has produced, across restarts.
+    /// Set at init (BEFORE the discard block: a post-init assignment came too late, the demuxer had
+    /// already discarded the subtitle streams and only open-time queued packets ever reached the tap;
+    /// device repro: readMax frozen at 5.2s on a resumed remote MKV).
+    var subtitleTapStreamIndices: Set<Int32>
+    var subtitleTapObserver: (@Sendable (Int32, UnsafeMutablePointer<AVPacket>, AVRational) -> Void)?
+    private var subtitleTapTimeBases: [Int32: AVRational] = [:]
+
+    /// #112 rework: ALL embedded subtitle streams stay in the keep-set; their packets feed the
+    /// session's SubtitlePacketStore via this sink. Same tapped-then-dropped contract as
+    /// `subtitleTapObserver`, set at init BEFORE the discard block for the same reason.
+    var subtitlePacketStreamIndices: Set<Int32>
+    var subtitlePacketSink: (@Sendable (Int32, UnsafeMutablePointer<AVPacket>, AVRational) -> Void)?
+    private var closedCaptionStreamTimeBase = AVRational(num: 1, den: 1)
 
     /// Set by engine live-reopen path so the fresh producer marks its first segment with #EXT-X-DISCONTINUITY.
     var firstSegmentDiscontinuous = false
@@ -505,14 +660,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
         targetSegmentDurationSeconds: Double = 6.0,
         videoFallbackDurationPts: Int64,
         audioFallbackDurationPts: Int64 = 0,
-        restartTargetVideoDts: Int64 = Int64.min,
+        restartTargetVideoPts: Int64 = Int64.min,
+        closedCaptionStreamIndex: Int32 = -1,
+        subtitleTapStreamIndices: Set<Int32> = [],
+        subtitlePacketStreamIndices: Set<Int32> = [],
         desiredFirstVideoTfdtPts: Int64,
         desiredFirstAudioTfdtPts: Int64 = 0,
         segmentBoundaries: [Int64],
         isLive: Bool = false,
         packedSideAudioStartPts: Int64? = nil,
-        packedSideAudioFallbackDurationPts: Int64 = 0
+        packedSideAudioFallbackDurationPts: Int64 = 0,
+        bufferAheadSegments: Int = 10
     ) throws {
+        self.bufferAheadSegments = bufferAheadSegments
         self.demuxer = demuxer
         self.sideAudioDemuxer = sideAudioDemuxer
         // Packed side audio: synthesize timestamps from ID3 PRIV anchor; TS-side sessions use real timestamps.
@@ -523,7 +683,23 @@ final class HLSSegmentProducer: @unchecked Sendable {
             )
         }
         self.videoStreamIndex = videoStreamIndex
+        self.closedCaptionStreamIndex = closedCaptionStreamIndex   // #77: before the discard block below
+        self.subtitleTapStreamIndices = subtitleTapStreamIndices   // Sodalite#32: same reason
+        self.subtitlePacketStreamIndices = subtitlePacketStreamIndices   // #112 rework: same reason
         self.videoConfig = video
+        switch video.codecpar.pointee.codec_id {
+        case AV_CODEC_ID_H264: a53CodecKind = .h264
+        case AV_CODEC_ID_HEVC: a53CodecKind = .hevc
+        default: a53CodecKind = nil
+        }
+        a53NALFraming = A53SEIParser.nalFraming(
+            codec: a53CodecKind ?? .h264,
+            extradata: video.codecpar.pointee.extradata.map { UnsafePointer($0) },
+            size: Int(video.codecpar.pointee.extradata_size))
+        self.liveH264AnnexBJoin = Self.liveH264JoinRequiresParameterSets(
+            isLive: isLive,
+            codecIsH264: a53CodecKind == .h264,
+            framingIsAnnexB: a53NALFraming == .annexB)
         self.convertP7Active = video.convertP7ToProfile81
         self.audioConfig = audio
         self.cache = cache
@@ -531,11 +707,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
         self.sourceVideoTimeBase = video.timeBase
         self.targetSegmentDurationSeconds = targetSegmentDurationSeconds
         self.segmentBoundaries = segmentBoundaries
+        self.vodCutter = VODSegmentCutter(boundaries: segmentBoundaries, baseIndex: baseIndex)
         self.isLive = isLive
         self.liveCurrentSegmentIndex = baseIndex
         self.videoFallbackDurationPts = videoFallbackDurationPts
         self.audioFallbackDurationPts = audioFallbackDurationPts
-        self.restartTargetVideoDts = restartTargetVideoDts
+        self.restartTargetVideoPts = restartTargetVideoPts
         // Audio target set dynamically once video gate opens (rescaled to audio TB).
         self.restartTargetAudioDts = Int64.min
         // Audio always waits for video: some MKV remuxes (Bluey BD) have a non-IDR first packet;
@@ -547,7 +724,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // Discard streams we don't read (matroska queues PGS bitmaps, secondary audio -- heap churn).
         // Dual-demuxer: side audio index can alias a main-demuxer stream, so keep sets are split.
         if let side = sideAudioDemuxer {
-            demuxer.discardAllStreamsExcept([videoStreamIndex])
+            var keep: Set<Int32> = [videoStreamIndex]
+            if closedCaptionStreamIndex >= 0 { keep.insert(closedCaptionStreamIndex) }   // #77
+            keep.formUnion(subtitleTapStreamIndices)   // Sodalite#32
+            keep.formUnion(subtitlePacketStreamIndices)   // #112 rework
+            demuxer.discardAllStreamsExcept(keep)
             if let audio = audio {
                 side.discardAllStreamsExcept([audio.sourceStreamIndex])
             }
@@ -556,7 +737,20 @@ final class HLSSegmentProducer: @unchecked Sendable {
             if let audio = audio {
                 keep.insert(audio.sourceStreamIndex)
             }
+            if closedCaptionStreamIndex >= 0 { keep.insert(closedCaptionStreamIndex) }   // #77
+            keep.formUnion(subtitleTapStreamIndices)   // Sodalite#32
+            keep.formUnion(subtitlePacketStreamIndices)   // #112 rework
             demuxer.discardAllStreamsExcept(keep)
+        }
+        // #77: cache the CC stream's time_base for the observer's PTS conversion.
+        if closedCaptionStreamIndex >= 0 {
+            closedCaptionStreamTimeBase = demuxer.stream(at: closedCaptionStreamIndex)?.pointee.time_base
+                ?? AVRational(num: 1, den: 1)
+        }
+        // Sodalite#32 + #112 rework: same for the tapped subtitle streams.
+        for idx in subtitleTapStreamIndices.union(subtitlePacketStreamIndices) {
+            subtitleTapTimeBases[idx] = demuxer.stream(at: idx)?.pointee.time_base
+                ?? AVRational(num: 1, den: 1000)
         }
 
         let audioDesc = audio.map { a -> String in
@@ -647,7 +841,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
         }
 
         if currentMuxer == nil {
-            return allocateMuxer(initialSegmentIndex: effectiveIdx)
+            // #133: pendingJoinVideoConfig is non-nil only when a live H.264 join reconstructed dimensions
+            // from in-band SPS/PPS because the probe left codecpar at 0x0. Consumed once, here.
+            let joinConfig = pendingJoinVideoConfig
+            pendingJoinVideoConfig = nil
+            return allocateMuxer(initialSegmentIndex: effectiveIdx, reconstructedVideoConfig: joinConfig)
         }
         // SSAI program switch: new video codec params need a fresh muxer (versioned EXT-X-MAP).
         if pendingVideoProgramSwitch, effectiveIdx > currentMuxerSegmentIndex {
@@ -660,6 +858,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
         let finishedIdx = currentMuxerSegmentIndex
         finalizeSessionMuxerAndAdopt() // adopts finishedIdx, nils currentMuxer
         pendingVideoProgramSwitch = false
+        let isAdCreative = pendingReinitIsAdCreative
+        pendingReinitIsAdCreative = false
         guard let adConfig = pendingAdVideoConfig else {
             EngineLog.emit(
                 "[HLSSegmentProducer] program switch: no parsed ad video config; "
@@ -669,13 +869,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
             return nil
         }
         pendingAdVideoConfig = nil
+        // #133 follow-up: same trigger and versioned-init path, two origins. SSAI = new video PID (ad creative,
+        // its own signaling). Same-PID = in-band SPS/PPS change on the running program (encoder restart / splice),
+        // whose DV/color overrides must be kept, so only versionedInit is set, not isAdCreative.
         EngineLog.emit(
-            "[HLSSegmentProducer] muxer rotation at SSAI program switch: "
-            + "seg-\(finishedIdx) finalized on old init, fresh init for seg-\(newIdx) "
+            "[HLSSegmentProducer] muxer rotation (\(isAdCreative ? "SSAI program switch" : "same-PID parameter-set change")): "
+            + "seg-\(finishedIdx) finalized on old init, fresh versioned init for seg-\(newIdx) "
             + "(\(adConfig.width)x\(adConfig.height))",
             category: .session
         )
-        return allocateMuxer(initialSegmentIndex: newIdx, adVideoConfig: adConfig)
+        return allocateMuxer(initialSegmentIndex: newIdx,
+                             reconstructedVideoConfig: adConfig,
+                             versionedInit: true,
+                             isAdCreative: isAdCreative)
     }
 
     /// Extract H.264 ad video config from in-band Annex-B SPS/PPS. nil on mid-GOP join (no parameter sets).
@@ -683,6 +889,36 @@ final class HLSSegmentProducer: @unchecked Sendable {
         guard let data = packet.pointee.data, packet.pointee.size > 0 else { return nil }
         let buf = UnsafeBufferPointer(start: data, count: Int(packet.pointee.size))
         guard let (sps, pps) = H264SPS.extractSPSandPPS(fromAnnexB: buf),
+              let dim = H264SPS.dimensions(fromNAL: sps) else { return nil }
+        return (Int32(dim.width), Int32(dim.height),
+                H264SPS.annexBExtradata(sps: sps, pps: pps))
+    }
+
+    /// #133: whether the stricter live-join gate engages (withhold the video gate until a decodable IDR
+    /// access unit arrives). Only for live H.264 with Annex-B framing, i.e. MPEG-TS ingest joining
+    /// mid-broadcast: fMP4 live carries valid out-of-band avcC so its keyframes are already decodable, and
+    /// VOD probes the full file up front. HEVC keeps the existing AV_PKT_FLAG_KEY gate.
+    static func liveH264JoinRequiresParameterSets(isLive: Bool, codecIsH264: Bool, framingIsAnnexB: Bool) -> Bool {
+        isLive && codecIsH264 && framingIsAnnexB
+    }
+
+    /// #133 follow-up pure decision: a mid-stream keyframe's in-band SPS/PPS diverge from the sets backing the
+    /// current muxer's avcC, so the frozen avcC no longer describes the incoming slices (stale-avcC green frames).
+    /// Returns false when there is no active baseline yet (`active == nil`, first keyframe of the epoch establishes
+    /// it) or the sets are byte-identical (the routine SPS/PPS repetition MPEG-TS carries before every IDR).
+    static func parameterSetsDiverged(active: [UInt8]?, incoming: [UInt8]) -> Bool {
+        guard let active else { return false }
+        return active != incoming
+    }
+
+    /// #133 join gate: a decodable H.264 access unit at a mid-stream join needs in-band SPS + PPS and a true
+    /// IDR slice (not an open-GOP recovery point). Returns the reconstructed (width, height, Annex-B extradata)
+    /// so a zero-dimension probe codecpar can be backfilled into the first muxer. nil until such an AU arrives.
+    private func extractJoinVideoConfig(_ packet: UnsafeMutablePointer<AVPacket>) -> (width: Int32, height: Int32, extradata: [UInt8])? {
+        guard let data = packet.pointee.data, packet.pointee.size > 0 else { return nil }
+        let buf = UnsafeBufferPointer(start: data, count: Int(packet.pointee.size))
+        guard let (sps, pps) = H264SPS.extractSPSandPPS(fromAnnexB: buf),
+              H264SPS.containsIDR(fromAnnexB: buf),
               let dim = H264SPS.dimensions(fromNAL: sps) else { return nil }
         return (Int32(dim.width), Int32(dim.height),
                 H264SPS.annexBExtradata(sps: sps, pps: pps))
@@ -701,9 +937,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // #65 Piece A: a genuine VOD wedge is the consumer fetch target frozen past the break threshold.
         // The detector resets whenever the target advances, so healthy backpressure (slow CDN, cold cache)
         // keeps the target climbing and never trips. Live keeps its own pump watchdogs.
+        // #93 retest: the fast path additionally watches the rendered clock; target AND clock both frozen
+        // for the short window while the consumer wants to play breaks in single-digit seconds.
         var wedgeDetector = BackpressureWedgeDetector(
             breakThresholdSeconds: Self.backpressureWedgeBreakThresholdSeconds,
-            initialTarget: cache.targetIndex
+            fastBreakThresholdSeconds: Self.backpressureWedgeFastBreakThresholdSeconds,
+            initialTarget: cache.targetIndex,
+            initialRenderedPosition: playbackPositionProvider?()
         )
         while !checkShouldStop() {
             if cache.awaitFetchHighWater(reaching: target, timeout: 1.0) {
@@ -719,22 +959,34 @@ final class HLSSegmentProducer: @unchecked Sendable {
             }
             parked += 1
             let cacheTarget = cache.targetIndex
+            // #65 pause false-positive: a paused/backgrounded VOD consumer issues no forward fetch, so its
+            // frozen fetch target is not a wedge. Gate the detector on play intent (nil provider = assume
+            // playing, unchanged for live + tests); the legit starved-but-wants-to-play wedge keeps tripping.
+            let wantsToPlay = wantsToPlayProvider?() ?? true
+            // #35/#93 cold-startup: before the first frame lands a flat clock is pre-roll, not a wedge.
+            let hasStarted = hasStartedRenderingProvider?() ?? true
             if !isLive, parked >= nextLogAt {
                 nextLogAt += 10
+                let suspendReason = !wantsToPlay ? "(consumer paused; wedge detection suspended)"
+                    : !hasStarted ? "(pre-first-frame; wedge detection suspended)"
+                    : "(no playback progress)"
                 EngineLog.emit(
                     "[HLSSegmentProducer] #65 backpressure PARK (\(context)) head=\(head) "
                     + "target=\(target) cacheTarget=\(cacheTarget) "
                     + "highStored=\(cache.highestStoredIndex) cached=\(cache.count) parked=\(parked)s "
-                    + "(no playback progress)",
+                    + suspendReason,
                     category: .session
                 )
             }
-            if !isLive, wedgeDetector.observe(currentTarget: cacheTarget) {
+            if !isLive, wedgeDetector.observe(currentTarget: cacheTarget, wantsToPlay: wantsToPlay,
+                                              renderedPosition: playbackPositionProvider?(),
+                                              hasStartedRendering: hasStarted) {
                 markBackpressureWedgeBroken()
                 EngineLog.emit(
                     "[HLSSegmentProducer] #65 backpressure WEDGE BROKEN (\(context)) head=\(head) "
-                    + "target=\(target) cacheTarget=\(cacheTarget) parked=\(parked)s; "
-                    + "exiting pump for host re-anchor on AVPlayer position",
+                    + "target=\(target) cacheTarget=\(cacheTarget) parked=\(parked)s"
+                    + (wedgeDetector.lastTripFast ? " (fast path: fetch target + rendered clock both frozen)" : "")
+                    + "; exiting pump for host re-anchor on AVPlayer position",
                     category: .session
                 )
                 return false
@@ -755,24 +1007,42 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return _backpressureWedgeBroken
     }
 
-    /// Allocate (or re-allocate at SSAI program switch) the session's mp4 muxer.
+    /// Allocate the session's mp4 muxer. `reconstructedVideoConfig` overrides the probed codecpar with
+    /// dimensions+extradata parsed from in-band SPS/PPS. Two orthogonal flags (#133 follow-up split the old
+    /// single `isProgramSwitchReinit`):
+    /// - `versionedInit`: capture the init segment as a versioned EXT-X-MAP (a mid-session avcC change: SSAI ad
+    ///   creative OR a same-PID in-band SPS/PPS change). false = the primary init (session start or a #133 live
+    ///   join whose probe left codecpar at 0x0).
+    /// - `isAdCreative`: drop the program's DV/color overrides because the new content carries its own signaling.
+    ///   True only for an SSAI ad creative on a new PID; a same-PID parameter-set change stays in the same program
+    ///   and KEEPS the overrides (an HDR-live encoder restart must not lose its color signaling).
     private func allocateMuxer(initialSegmentIndex: Int,
-                               adVideoConfig: (width: Int32, height: Int32, extradata: [UInt8])? = nil) -> MP4SegmentMuxer? {
-        let backpressureTarget = initialSegmentIndex - Self.bufferAheadSegments
-        if !awaitBackpressureRelease(target: backpressureTarget, head: initialSegmentIndex, context: "alloc") { return nil }
+                               reconstructedVideoConfig: (width: Int32, height: Int32, extradata: [UInt8])? = nil,
+                               versionedInit: Bool = false,
+                               isAdCreative: Bool = false) -> MP4SegmentMuxer? {
+        // #93 residual: the FIRST alloc of a producer (its base segment) must not gate on the
+        // consumer's fetch high water. An anchored initial producer (resume start) runs before ANY
+        // segment fetch exists, because AVPlayer is still waiting on init.mp4, which is captured by
+        // exactly this alloc; the park starved the map request into a fatal -12889. Producing the
+        // base segment is never overproduction: the consumer requested it (fetch-triggered restart)
+        // or is about to (anchored start). seg0 sessions are unaffected (their target is negative
+        // and releases immediately).
+        if initialSegmentIndex != baseIndex {
+            let backpressureTarget = initialSegmentIndex - bufferAheadSegments
+            if !awaitBackpressureRelease(target: backpressureTarget, head: initialSegmentIndex, context: "alloc") { return nil }
+        }
         if checkShouldStop() { return nil }
 
-        let isReinit = adVideoConfig != nil
         var adPar: UnsafeMutablePointer<AVCodecParameters>?
         defer { if adPar != nil { avcodec_parameters_free(&adPar) } }
         let videoCodecpar: UnsafePointer<AVCodecParameters>
-        if let adVideoConfig {
+        if let reconstructedVideoConfig {
             guard let par = avcodec_parameters_alloc() else { return nil }
             par.pointee.codec_type = AVMEDIA_TYPE_VIDEO
             par.pointee.codec_id = AV_CODEC_ID_H264
-            par.pointee.width = adVideoConfig.width
-            par.pointee.height = adVideoConfig.height
-            let ed = adVideoConfig.extradata
+            par.pointee.width = reconstructedVideoConfig.width
+            par.pointee.height = reconstructedVideoConfig.height
+            let ed = reconstructedVideoConfig.extradata
             let pad = Int(AV_INPUT_BUFFER_PADDING_SIZE)
             if let raw = av_malloc(ed.count + pad) {
                 let bytes = raw.assumingMemoryBound(to: UInt8.self)
@@ -791,44 +1061,38 @@ final class HLSSegmentProducer: @unchecked Sendable {
             codecpar: videoCodecpar,
             timeBase: videoConfig.timeBase,
             codecTagOverride: videoConfig.codecTagOverride,
-            // Re-init: ad carries its own signaling; don't force program's overrides onto it.
-            stripDolbyVisionMetadata: isReinit ? false : videoConfig.stripDolbyVisionMetadata,
-            rewriteDoviConfigTo81: isReinit ? false : videoConfig.rewriteDoviConfigTo81,
-            colorOverride: isReinit ? nil : videoConfig.colorOverride,
-            extradataOverride: isReinit ? nil : videoConfig.extradataOverride
+            // Ad creative carries its own signaling; don't force the program's overrides onto it. A same-PID
+            // parameter-set change is still the same program, so it keeps them (isAdCreative false).
+            stripDolbyVisionMetadata: isAdCreative ? false : videoConfig.stripDolbyVisionMetadata,
+            rewriteDoviConfigTo81: isAdCreative ? false : videoConfig.rewriteDoviConfigTo81,
+            colorOverride: isAdCreative ? nil : videoConfig.colorOverride,
+            extradataOverride: isAdCreative ? nil : videoConfig.extradataOverride
         )
         let muxerAudio: MP4SegmentMuxer.AudioConfig? = audioConfig.map { a in
             MP4SegmentMuxer.AudioConfig(codecpar: a.codecpar, timeBase: a.inputTimeBase)
         }
 
         do {
-            // Native subtitle tracks (#55): only first (non-reinit) muxer declares them.
-            let muxerSubtitles: [MP4SegmentMuxer.SubtitleConfig] = {
-                guard !isReinit && enableNativeSubtitleTrack && !subtitleCueStores.isEmpty else {
-                    return []
-                }
-                return subtitleCueStores.indices.map { i in
-                    MP4SegmentMuxer.SubtitleConfig(
-                        language: i < nativeSubtitleLanguages.count ? nativeSubtitleLanguages[i] : nil
-                    )
-                }
-            }()
+            // #15: subtitles ship as a separate WebVTT rendition (HLSLocalServer), NOT muxed into the A/V
+            // fMP4. In-band timed text is non-conformant for HLS and fails the AVPlayer open (RFC 8216 §3.1,
+            // empirically -11829/-12848). The muxer carries no subtitle streams; the cue stores feed the WebVTT.
             let muxer = try MP4SegmentMuxer(
                 initialSegmentIndex: initialSegmentIndex,
                 sessionDir: cache.sessionDir,
                 video: muxerVideo,
                 audio: muxerAudio,
-                subtitles: muxerSubtitles,
                 // Cap the muxer's in-RAM interleaver at ~2 segments so a long/degenerate segment or an
                 // audio stream that decodes to nothing can't buffer the whole span and fill the disk (#64).
-                maxBufferedFragmentSeconds: 2 * targetSegmentDurationSeconds,
+                // Floored at 8s (the historical 2 x 4s value): a sub-second fastZap cut target (AE#195)
+                // must not shrink the cap below typical TS A/V interleave skew.
+                maxBufferedFragmentSeconds: max(8.0, 2 * targetSegmentDurationSeconds),
                 onInitCaptured: { [weak self] initBytes in
                     guard let self = self else { return }
-                    if isReinit {
+                    if versionedInit {
                         self.cache.addInitVersion(initBytes, fromSegment: initialSegmentIndex)
                         EngineLog.emit(
                             "[HLSSegmentProducer] versioned init captured for seg-\(initialSegmentIndex) "
-                            + "(\(initBytes.count) B, SSAI program switch)",
+                            + "(\(initBytes.count) B, \(isAdCreative ? "SSAI program switch" : "same-PID parameter-set change"))",
                             category: .session
                         )
                     } else if !self.initCaptured {
@@ -880,32 +1144,6 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private func advanceMuxer(to newIdx: Int) -> MP4SegmentMuxer? {
         guard let muxer = currentMuxer else { return nil }
 
-        // Native mov_text subtitle injection (#55): drain cues for the finalizing segment; no-op for A/V-only sessions.
-        if !subtitleCueStores.isEmpty {
-            let segWindow = segmentWindowAVPlayerSeconds(
-                segIdx: currentMuxerSegmentIndex, nextSegIdx: newIdx)
-            if let (t0, t1) = segWindow, t1 > t0 {
-                var totalSamples = 0
-                for (ordinal, store) in subtitleCueStores.enumerated() {
-                    let cues = store.cuesInWindow(start: t0, end: t1)
-                    let plan = Self.movTextSamples(forWindow: (t0, t1), cues: cues)
-                    for s in plan {
-                        muxer.writeSubtitleSample(s.payload,
-                                                  trackOrdinal: ordinal,
-                                                  ptsSeconds: s.pts,
-                                                  durationSeconds: s.duration)
-                    }
-                    totalSamples += plan.count
-                }
-                EngineLog.emit(
-                    "[HLSSegmentProducer] subtitle inject seg-\(currentMuxerSegmentIndex) "
-                    + "window=[\(String(format: "%.3f", t0)), \(String(format: "%.3f", t1)))s "
-                    + "tracks=\(subtitleCueStores.count) totalSamples=\(totalSamples)",
-                    category: .engine, level: .verbose
-                )
-            }
-        }
-
         if let result = muxer.cutFragmentForNextSegment(newIdx) {
             EngineLog.emit(
                 "[HLSSegmentProducer] seg-\(currentMuxerSegmentIndex).m4s captured (\(result.bytesWritten) B)",
@@ -937,7 +1175,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             return nil
         }
         currentMuxerSegmentIndex = newIdx
-        let backpressureTarget = newIdx - Self.bufferAheadSegments
+        let backpressureTarget = newIdx - bufferAheadSegments
         if !awaitBackpressureRelease(target: backpressureTarget, head: newIdx, context: "advance") { return nil }
         if checkShouldStop() { return nil }
 
@@ -997,9 +1235,33 @@ final class HLSSegmentProducer: @unchecked Sendable {
         currentMuxerSegmentIndex = .min
     }
 
+    /// Finalize the muxer to release its context and staging file, but throw the partial segment
+    /// away instead of adopting it into the cache (see `shouldAdoptTeardownSegment`).
+    private func discardSessionMuxer() {
+        guard let muxer = currentMuxer else { return }
+        let idx = currentMuxerSegmentIndex
+        if let result = muxer.finalize() {
+            try? FileManager.default.removeItem(at: result.path)
+            EngineLog.emit(
+                "[HLSSegmentProducer] seg-\(idx).m4s partial at teardown (\(result.bytesWritten) B) discarded, not adopted",
+                category: .session
+            )
+        }
+        stateLock.lock()
+        currentMuxer = nil
+        stateLock.unlock()
+        currentMuxerSegmentIndex = .min
+    }
+
     deinit {
+        // Backstop for a pump that never exited normally; without an exit reason, a VOD in-flight
+        // segment is partial by definition, so only live may adopt here.
         if currentMuxer != nil {
-            finalizeSessionMuxerAndAdopt()
+            if isLive {
+                finalizeSessionMuxerAndAdopt()
+            } else {
+                discardSessionMuxer()
+            }
         }
     }
 
@@ -1045,8 +1307,28 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     private enum PacketOrigin { case main, side }
 
+    /// Pump-thread-only: has the first source read of this producer been timed yet (#93 latency)?
+    private var pumpFirstReadLogged = false
+
     /// Returns next packet in global decode order. Single-demuxer fast path; dual-demuxer yields lower-DTS first.
+    /// #93 restart latency: the FIRST read of a producer is timed (one line; info when it exceeded
+    /// 1 s), because rrgomes' trace shows exactly that read waiting 19-46 s client-side while a
+    /// fresh side reader overtakes it in 300 ms.
     private func readNextSourcePacket() throws -> (packet: UnsafeMutablePointer<AVPacket>, origin: PacketOrigin)? {
+        guard !pumpFirstReadLogged else { return try readNextSourcePacketMerged() }
+        pumpFirstReadLogged = true
+        let t0 = DispatchTime.now()
+        defer {
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000
+            EngineLog.emit(
+                "[HLSSegmentProducer] first source read after start took \(Int(ms))ms",
+                category: .session, level: ms > 1000 ? .info : .verbose
+            )
+        }
+        return try readNextSourcePacketMerged()
+    }
+
+    private func readNextSourcePacketMerged() throws -> (packet: UnsafeMutablePointer<AVPacket>, origin: PacketOrigin)? {
         guard let side = sideAudioDemuxer else {
             guard let packet = try demuxer.readPacket() else { return nil }
             return (packet, .main)
@@ -1090,18 +1372,24 @@ final class HLSSegmentProducer: @unchecked Sendable {
     }
 
     /// #74: whether a pre-video-gate audio packet should be buffered for in-DTS-order replay (instead of
-    /// dropped). Only at head-of-stream, only while the gate is still waiting, only audio, only under the
-    /// byte cap. Restart/seek producers (not head-of-stream) keep the drop: their post-gate shift-snap
-    /// already anchors the surviving audio to the video tfdt, so there is no leading-second to preserve.
+    /// dropped). Buffered while the gate is still waiting, only audio, only under the byte cap, for:
+    ///   - head-of-stream (any), and
+    ///   - VOD restart/seek.
+    /// The wide-interleave failure is the same at both: the matching audio is muxed ahead of the video in
+    /// file order, so on a seek it is read during the keyframe scan-forward (gate still closed) and was
+    /// dropped, leaving the post-gate restart-target filter to snap the next (~1 s-later) audio onto the
+    /// keyframe. Buffering it lets that same filter pick the matching packet from the [target, …] window.
+    /// Live restart still drops: its program-boundary re-anchor handles audio separately.
     static func shouldBufferPregateAudio(
         isAudioPkt: Bool,
         audioWaitForVideo: Bool,
         isHeadOfStream: Bool,
+        isLive: Bool,
         bufferedBytes: Int,
         packetSize: Int,
         capBytes: Int
     ) -> Bool {
-        guard isAudioPkt, audioWaitForVideo, isHeadOfStream else { return false }
+        guard isAudioPkt, audioWaitForVideo, isHeadOfStream || !isLive else { return false }
         return bufferedBytes + max(packetSize, 0) <= capBytes
     }
 
@@ -1127,7 +1415,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
     // MARK: - Pump
 
     private func runPumpLoop() {
-        if restartTargetVideoDts > Int64.min {
+        if restartTargetVideoPts > Int64.min {
             bumpRestartCount()
         }
         let pumpStart = DispatchTime.now()
@@ -1143,6 +1431,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
         var lastForeignStreamIndexSinceFinalize: Int32 = -1
         var firstVideoPtsSinceFinalize: Int64 = Int64.min
         var lastVideoPtsSinceFinalize: Int64 = Int64.min
+        // #177 slow-delivery holds: a hold re-arms the watchdog window without a finalize.
+        var noCutHoldRearmedAt: Date? = nil
+        var consecutiveNoCutHolds = 0
         var vodLedgerLastRoutedSeg = Int.min  // #65 ledger: last VOD segment index logged at the routing site
 
         do {
@@ -1165,20 +1456,47 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     lastForeignStreamIndexSinceFinalize = -1
                     firstVideoPtsSinceFinalize = Int64.min
                     lastVideoPtsSinceFinalize = Int64.min
+                    noCutHoldRearmedAt = nil
+                    consecutiveNoCutHolds = 0
                 }
                 if isLive, let lastFinalize = lastLiveSegmentFinalizeAt {
-                    let stalledFor = Date().timeIntervalSince(lastFinalize)
+                    // #177: a hold re-arms the window; the watchdog measures from the later anchor.
+                    let stalledFor = Date().timeIntervalSince(noCutHoldRearmedAt ?? lastFinalize)
                     let progress = packetsRead - packetsReadAtLastFinalize
                     let readRate = stalledFor > 0 ? Double(progress) / stalledFor : 0
-                    let isWedge = readRate >= Self.liveWedgeProgressRateThreshold
-                    let timeout = isWedge
-                        ? Self.liveSegmentStallTimeoutSeconds
-                        : Self.liveSourceStarvationTimeoutSeconds
-                    if stalledFor > timeout {
-                        let ptsAdvance = (lastVideoPtsSinceFinalize != Int64.min
-                            && firstVideoPtsSinceFinalize != Int64.min && sourceVideoTbSeconds > 0)
-                            ? Double(lastVideoPtsSinceFinalize - firstVideoPtsSinceFinalize) * sourceVideoTbSeconds
-                            : -1
+                    let ptsAdvance = (lastVideoPtsSinceFinalize != Int64.min
+                        && firstVideoPtsSinceFinalize != Int64.min && sourceVideoTbSeconds > 0)
+                        ? Double(lastVideoPtsSinceFinalize - firstVideoPtsSinceFinalize) * sourceVideoTbSeconds
+                        : -1
+                    switch Self.noCutStallAction(
+                        stalledFor: stalledFor,
+                        readRate: readRate,
+                        videoPtsAdvanceSeconds: ptsAdvance,
+                        consecutiveHolds: consecutiveNoCutHolds
+                    ) {
+                    case .keepReading:
+                        break
+                    case .holdForSlowDelivery:
+                        consecutiveNoCutHolds += 1
+                        EngineLog.emit(
+                            "[HLSSegmentProducer] slow live delivery hold "
+                            + "\(consecutiveNoCutHolds)/\(Self.liveSlowDeliveryMaxHolds): video PTS "
+                            + "+\(String(format: "%.1f", ptsAdvance))s in \(Int(stalledFor))s "
+                            + "(rate=\(String(format: "%.1f", readRate))pkt/s); not a wedge, "
+                            + "re-arming watchdog instead of retuning",
+                            category: .session
+                        )
+                        noCutHoldRearmedAt = Date()
+                        packetsReadAtLastFinalize = packetsRead
+                        videoPktsSinceFinalize = 0
+                        audioPktsSinceFinalize = 0
+                        videoKeyframesSinceFinalize = 0
+                        foreignPktsSinceFinalize = 0
+                        lastForeignStreamIndexSinceFinalize = -1
+                        firstVideoPtsSinceFinalize = Int64.min
+                        lastVideoPtsSinceFinalize = Int64.min
+                    case .exitForRetune:
+                        let isWedge = readRate >= Self.liveWedgeProgressRateThreshold
                         EngineLog.emit(
                             "[HLSSegmentProducer] no-cut stall: no segment finalized for "
                             + "\(Int(stalledFor))s (packetsRead=\(packetsRead), "
@@ -1191,6 +1509,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 ? " lastForeignIdx=\(lastForeignStreamIndexSinceFinalize)" : "")
                             + (ptsAdvance >= 0
                                 ? " videoPtsAdvance=\(String(format: "%.1f", ptsAdvance))s" : "")
+                            + (consecutiveNoCutHolds > 0
+                                ? " holdsExhausted=\(consecutiveNoCutHolds)" : "")
                             + "; exiting for host retune",
                             category: .session
                         )
@@ -1230,17 +1550,30 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     var sdSize: Int = 0
                     if let sd = av_packet_get_side_data(packet, AV_PKT_DATA_NEW_EXTRADATA, &sdSize),
                        sdSize > 0 {
+                        // #133 follow-up diag: confirm ONCE whether the demuxer surfaces avcC changes as side data at
+                        // all. On MPEG-TS it often does not (the sets are only in-band), which is why the actual
+                        // rotation trigger is the keyframe SPS/PPS compare below, not this path.
+                        if !loggedFirstVideoNewExtradata {
+                            loggedFirstVideoNewExtradata = true
+                            EngineLog.emit(
+                                "[HLSSegmentProducer] diag: demuxer emitted AV_PKT_DATA_NEW_EXTRADATA (\(sdSize) B) "
+                                + "on video PID stream=\(videoStreamIndex)",
+                                category: .session
+                            )
+                        }
                         let newExtra = Data(bytes: sd, count: sdSize)
                         if newExtra != lastSeenVideoExtradata {
                             lastSeenVideoExtradata = newExtra
                             codecParamChangeCount += 1
+                            // Force an early discontinuity cut; the versioned-init muxer rotation is driven by the
+                            // keyframe SPS/PPS compare below (which also covers the common case where no side data is
+                            // emitted at all). This side-data hit just brings the cut forward by up to one keyframe.
                             pendingDiscontinuityFlag = true
                             pendingForceCutFlag = true
                             EngineLog.emit(
-                                "[HLSSegmentProducer] WARNING: in-band video extradata change #\(codecParamChangeCount) "
-                                + "(\(sdSize) bytes) at a live boundary. The init segment is from session "
-                                + "start; if this is a real SPS/resolution change, expect decode artifacts "
-                                + "until the versioned-init (EXT-X-MAP) path exists. Forcing a discontinuity cut.",
+                                "[HLSSegmentProducer] in-band video extradata change #\(codecParamChangeCount) "
+                                + "(\(sdSize) B) signaled via side data; forcing a discontinuity cut "
+                                + "(rotation handled by the keyframe parameter-set compare)",
                                 category: .session
                             )
                         }
@@ -1267,7 +1600,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     // Do NOT nil lastVideoSourceDts: timeline rebase (below) needs it to fire on the big backward jump.
                     lastSeenVideoExtradata = nil
                     pendingVideoProgramSwitch = true
+                    pendingReinitIsAdCreative = true  // new PID carries its own DV/color signaling; drop program overrides
                     pendingAdVideoConfig = adConfig
+                    activeMuxerVideoExtradata = adConfig.extradata  // #133 follow-up: rebaseline for same-PID PS-change detection
                     convertP7Active = false  // ad creatives are H.264
                     if lastLiveSegmentFinalizeAt != nil { lastLiveSegmentFinalizeAt = Date() }
                     // pendingDiscontinuityFlag / pendingForceCutFlag set by the rebase below.
@@ -1285,6 +1620,26 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 } else {
                     isAudioPkt = (audioConfig.map { pktStreamIdx == $0.sourceStreamIndex }) ?? false
                 }
+                // #77: hand the in-band caption-track packet to the observer (read-only). It's a foreign
+                // packet (the eia_608/c608 caption stream) and is dropped below, never muxed.
+                if pktStreamIdx == closedCaptionStreamIndex, let observe = closedCaptionObserver {
+                    observe(packet, closedCaptionStreamTimeBase)
+                }
+                // Sodalite#32: hand tapped subtitle packets to the session's decode tap, then drop them
+                // below as foreign packets. Main demuxer only; side-demuxer indices alias a different space.
+                if origin == .main, subtitleTapStreamIndices.contains(pktStreamIdx),
+                   let observe = subtitleTapObserver {
+                    observe(pktStreamIdx, packet,
+                            subtitleTapTimeBases[pktStreamIdx] ?? AVRational(num: 1, den: 1000))
+                }
+                // #112 rework: hand every embedded subtitle packet to the session's packet store sink,
+                // then drop it below as a foreign packet. Main demuxer only, same as the decode tap.
+                if origin == .main, subtitlePacketStreamIndices.contains(pktStreamIdx),
+                   let sink = subtitlePacketSink {
+                    sink(pktStreamIdx, packet,
+                         subtitleTapTimeBases[pktStreamIdx] ?? AVRational(num: 1, den: 1000))
+                }
+
                 if packet.pointee.dts == Int64.min {
                     let anchor: Int64 = isVideoPkt ? lastVideoSourceDts
                                       : isAudioPkt ? lastAudioSourceDts
@@ -1306,17 +1661,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     }
                 }
 
-                // #74: buffer head-of-stream audio that arrives before the first video packet, for
-                // in-DTS-order replay once the video gate opens (drained at the loop top), instead of
-                // dropping it at the audio gate. On wide-interleave sources the old drop discarded the
-                // entire leading second of real audio, leaving a constant ~1 s A/V desync. Bounded by a
-                // byte cap; over the cap the original gate drop below resumes. Scoped to head-of-stream
-                // (restartTargetVideoDts == min); restart producers keep the drop (post-gate shift-snap
-                // already anchors their surviving audio to the video tfdt).
+                // #74: buffer pre-video-gate audio for in-DTS-order replay once the video gate opens
+                // (drained at the loop top), instead of dropping it at the audio gate. On wide-interleave
+                // sources (audio muxed ahead of video in file order) the old drop discarded the matching
+                // audio, leaving a constant ~1 s A/V desync. Bounded by a byte cap; over the cap the
+                // original gate drop below resumes. Applies to head-of-stream (any) and VOD restart/seek:
+                // on a seek the matching audio is read during the keyframe scan-forward (gate still
+                // closed), and buffering it lets the post-gate restart-target filter pick it from the
+                // [target, …] window. Live restart keeps the drop (program-boundary re-anchor handles it).
                 if Self.shouldBufferPregateAudio(
                     isAudioPkt: isAudioPkt,
                     audioWaitForVideo: audioWaitForVideo,
-                    isHeadOfStream: restartTargetVideoDts == Int64.min,
+                    isHeadOfStream: restartTargetVideoPts == Int64.min,
+                    isLive: isLive,
                     bufferedBytes: pregateAudioBufferBytes,
                     packetSize: Int(packet.pointee.size),
                     capBytes: Self.maxPregateAudioBufferBytes
@@ -1325,7 +1682,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     pregateAudioBufferBytes += Int(packet.pointee.size)
                     pktPtr = nil  // ownership moves to the buffer; freed on replay or teardown
                     continue
-                } else if isAudioPkt, audioWaitForVideo, restartTargetVideoDts == Int64.min,
+                } else if isAudioPkt, audioWaitForVideo,
+                          restartTargetVideoPts == Int64.min || !isLive,
                           !pregateAudioOverflowLogged {
                     pregateAudioOverflowLogged = true
                     EngineLog.emit(
@@ -1639,24 +1997,45 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 // Scan-forward gate: wait for AV_PKT_FLAG_KEY (matroska seek can land 100+ ms early and
                 // SimpleBlock keyframe bit can be off for an IDR in the Cues index). Initial-start also
                 // waits: first packet is not always a sync sample (Bluey MKV: dts=0 pts=33, no key flag,
-                // seg-0 rejected by AVPlayer with -12860 indefinite stall).
+                // seg-0 rejected by AVPlayer with -12860 indefinite stall). The target is a plan-boundary
+                // PTS, so the packet is judged by presentation time (AE#169 round 3): comparing DTS
+                // dropped the anchor IRAP itself under B-frame reorder, and at the file tail no later
+                // IRAP exists to rescue the miss, starving the unbounded VOD gate to EOF.
                 if isVideoPkt {
                     if firstActualVideoDts == Int64.min {
                         let isKey = (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
-                        let targetSatisfied = restartTargetVideoDts == Int64.min
-                            || (packet.pointee.dts != Int64.min && packet.pointee.dts >= restartTargetVideoDts)
-                        guard isKey, targetSatisfied else {
+                        let targetSatisfied = Self.videoGateTargetSatisfied(
+                            pts: packet.pointee.pts, dts: packet.pointee.dts,
+                            targetPts: restartTargetVideoPts)
+                        // #133: on a live H.264 Annex-B mid-stream join, opening on a bare keyframe flag is not
+                        // enough. A join packet must carry a decodable IDR access unit (in-band SPS+PPS+IDR);
+                        // otherwise the decoder renders references it never received (green frames) or, when the
+                        // probe joined before any SPS and left codecpar at 0x0, the first muxer alloc gets 0x0
+                        // dimensions and avformat_write_header fails -22, dead-ending the channel. The bounded
+                        // live timeout below covers the miss (keyframeStarvation -> reopen), unlike muxerFailed.
+                        let joinConfig = (liveH264AnnexBJoin && isKey && targetSatisfied)
+                            ? extractJoinVideoConfig(packet) : nil
+                        let joinGateSatisfied = !liveH264AnnexBJoin || joinConfig != nil
+                        guard isKey, targetSatisfied, joinGateSatisfied else {
+                            if isKey {
+                                let ts = packet.pointee.pts != Int64.min
+                                    ? packet.pointee.pts : packet.pointee.dts
+                                if ts != Int64.min { notePregateDroppedKeyframe(pts: ts) }
+                            }
                             pregateVideoDropCount += 1
                             if pregateVideoDropCount == 1 {
                                 pregateWaitStart = Date()
                             }
                             if pregateVideoDropCount - lastPregateVideoLog >= Self.pregateLogInterval {
                                 lastPregateVideoLog = pregateVideoDropCount
+                                let awaiting = (isKey && targetSatisfied && liveH264AnnexBJoin)
+                                    ? "SPS/PPS/IDR access unit" : "video keyframe"
                                 EngineLog.emit(
-                                    "[HLSSegmentProducer] still waiting for video keyframe: "
+                                    "[HLSSegmentProducer] still waiting for \(awaiting): "
                                     + "dropped=\(pregateVideoDropCount) "
-                                    + "lastDts=\(packet.pointee.dts) isKey=\(isKey) "
-                                    + "target=\(restartTargetVideoDts) "
+                                    + "lastDts=\(packet.pointee.dts) lastPts=\(packet.pointee.pts) "
+                                    + "isKey=\(isKey) "
+                                    + "target=\(restartTargetVideoPts) "
                                     + "baseIndex=\(baseIndex)",
                                     category: .session
                                 )
@@ -1675,7 +2054,21 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             }
                             continue
                         }
+                        // #133: probe joined before any SPS (codecpar 0x0). Backfill the first muxer's video
+                        // config from the gating IDR's in-band SPS/PPS so avformat_write_header gets real
+                        // dimensions instead of failing -22.
+                        if let joinConfig,
+                           videoConfig.codecpar.pointee.width == 0 || videoConfig.codecpar.pointee.height == 0 {
+                            pendingJoinVideoConfig = joinConfig
+                            EngineLog.emit(
+                                "[HLSSegmentProducer] live join: reconstructed video config "
+                                + "\(joinConfig.width)x\(joinConfig.height) from in-band SPS/PPS "
+                                + "(probe codecpar was 0x0)",
+                                category: .session
+                            )
+                        }
                         firstActualVideoDts = packet.pointee.dts
+                        markVideoGateOpened()
                         firstActualVideoPts = packet.pointee.pts != Int64.min
                             ? packet.pointee.pts
                             : packet.pointee.dts
@@ -1697,12 +2090,22 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             "[HLSSegmentProducer] video gate open: "
                             + "actual=\(firstActualVideoDts) "
                             + "anchorPts=\(firstActualVideoPts) "
-                            + "target=\(restartTargetVideoDts) "
+                            + "target=\(restartTargetVideoPts) "
                             + "desired=\(desiredFirstVideoTfdtPts) "
-                            + "shift=\(videoShiftPts)",
+                            + "shift=\(videoShiftPts) "
+                            // #133 follow-up diag: PID + reconstruct state per epoch, so retest logs separate a
+                            // same-PID mid-stream parameter-set change from a reopen storm (each reopen is a fresh
+                            // gate-open here; a same-PID change is NOT, it stays in one epoch and rotates in place).
+                            + "videoPID=\(videoStreamIndex) reconstructed=\(pendingJoinVideoConfig != nil)",
                             category: .session
                         )
                         onVideoShiftKnown?(videoShiftPts)
+                        // #133 follow-up: the gating IDR's in-band SPS/PPS back this epoch's muxer avcC. Establish
+                        // the baseline so a later same-PID parameter-set change (encoder restart / regional splice)
+                        // is detected against it. joinConfig is non-nil only in the liveH264AnnexBJoin scope.
+                        if let joinConfig {
+                            activeMuxerVideoExtradata = joinConfig.extradata
+                        }
                     } else {
                         // Drop HEVC RASL leading B-frames: open-GOP CRA emits B-frames with pts before CRA.pts
                         // that reference pre-CRA frames not in our stream (AVPlayer stalls in waitingToPlay forever).
@@ -1721,6 +2124,32 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 )
                             }
                             continue
+                        }
+                        // #133 follow-up: gate is open; watch mid-stream keyframes for an in-band SPS/PPS change on
+                        // the SAME video PID. The fMP4 avcC froze at write_header, so without a versioned re-init the
+                        // new slices decode against a stale avcC (recurring green frames + "non-existing PPS" bursts,
+                        // exactly the UK-DVB-via-Xtream report). Route it through the same EXT-X-MAP rotation SSAI uses,
+                        // parsing the sets ourselves so it fires whether or not the demuxer emits NEW_EXTRADATA.
+                        if liveH264AnnexBJoin,
+                           (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0,
+                           !pendingVideoProgramSwitch,
+                           let incoming = extractAdVideoConfig(packet),
+                           Self.parameterSetsDiverged(active: activeMuxerVideoExtradata, incoming: incoming.extradata) {
+                            samePIDReinitCount += 1
+                            EngineLog.emit(
+                                "[HLSSegmentProducer] same-PID in-band parameter-set change #\(samePIDReinitCount) "
+                                + "on video PID stream=\(videoStreamIndex) "
+                                + "(\(incoming.width)x\(incoming.height), "
+                                + "\(activeMuxerVideoExtradata?.count ?? 0)->\(incoming.extradata.count) B SPS/PPS); "
+                                + "forcing a discontinuity cut + versioned init so the new avcC matches the slices",
+                                category: .session
+                            )
+                            pendingDiscontinuityFlag = true
+                            pendingForceCutFlag = true
+                            pendingVideoProgramSwitch = true
+                            pendingReinitIsAdCreative = false
+                            pendingAdVideoConfig = incoming
+                            activeMuxerVideoExtradata = incoming.extradata
                         }
                     }
                 }
@@ -1776,7 +2205,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     if firstActualAudioDts == Int64.min {
                         firstActualAudioDts = packet.pointee.dts
                         let audioTb = audioConfig?.sourceTimeBase ?? AVRational(num: 1, den: 1000)
-                        if restartTargetVideoDts == Int64.min {
+                        if restartTargetVideoPts == Int64.min {
                             // Head-of-stream: inherit video's shift so the audio-minus-video offset survives (Cars: EAC3 +256 ms).
                             // Snapping to desired=0 would pull the entire audio track ahead of picture.
                             audioShiftPts = av_rescale_q(
@@ -1786,11 +2215,21 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             )
                             pendingAudioInheritSeamOut = nil
                         } else {
-                            // Restart: snap to video keyframe tfdt (residual is sub-frame; part of HEVC-resume alignment stack).
-                            audioShiftPts = firstActualAudioDts - desiredFirstAudioTfdtPts
+                            // Restart: inherit the session mapping exactly like head-of-stream. The old snap onto
+                            // the video seam (firstActualAudioDts - desiredFirstAudioTfdtPts) compensated for the
+                            // fresh muxer zero-basing each restart epoch; with tfdt continuity (frag_discont) the
+                            // snap itself became the divergence: it moved audio off the source frame grid by up to
+                            // one frame per epoch and skewed the shift fold-back in segmentIndex(forSourcePts:) by
+                            // the same amount, so a restarted segment carried a different audio timeline (and a
+                            // different boundary frame) than continuous production.
+                            audioShiftPts = av_rescale_q(
+                                videoShiftPts,
+                                sourceVideoTimeBase,
+                                audioTb
+                            )
                         }
                         let gapInAudioTb: Int64
-                        if restartTargetVideoDts == Int64.min {
+                        if restartTargetVideoPts == Int64.min {
                             gapInAudioTb = 0
                         } else {
                             gapInAudioTb = restartTargetAudioDts == Int64.min
@@ -1860,6 +2299,24 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     }
                 }
 
+                // Defense in depth: the audio gate anchors head-of-stream audio at the video anchor,
+                // so audio reaching here is non-negative in practice; rescale rounding between the
+                // gate target and the inherited shift (or an exotic source) can still yield a
+                // marginally negative out-dts. The muxer no longer absorbs negatives
+                // (avoid_negative_ts=disabled so restarts can continue the timeline; tfdt is
+                // unsigned), so drop such frames outright.
+                if !isVideoPkt, packet.pointee.dts != Int64.min, packet.pointee.dts < 0 {
+                    droppedLeadingAudioCount += 1
+                    if droppedLeadingAudioCount == 1 {
+                        EngineLog.emit(
+                            "[HLSSegmentProducer] dropping leading audio before the video anchor "
+                            + "(out dts=\(packet.pointee.dts)); the output timeline starts at 0",
+                            category: .session
+                        )
+                    }
+                    continue
+                }
+
                 if isVideoPkt {
                     if !loggedFirstVideoPktInfo {
                         loggedFirstVideoPktInfo = true
@@ -1872,28 +2329,42 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         )
                     }
                     if convertP7Active {
+                        // Probe the enhancement-layer type once (latching on the first RPU seen, before
+                        // conversion strips it); a FEL source loses refinement in the P8.1 conversion.
+                        if !loggedEnhancementLayerType,
+                           let elType = DoviRpuConverter.enhancementLayerType(packet) {
+                            loggedEnhancementLayerType = true
+                            if elType == "FEL" {
+                                EngineLog.emit(
+                                    "[HLSSegmentProducer] DV P7 source carries a Full Enhancement Layer (FEL); "
+                                    + "it is discarded in the P8.1 conversion, so some highlight/detail refinement "
+                                    + "is lost versus a native P7 player",
+                                    category: .session
+                                )
+                            }
+                        }
                         if !DoviRpuConverter.convertPacketToProfile81(packet) {
                             if !loggedP7ConversionFailure {
                                 loggedP7ConversionFailure = true
                                 EngineLog.emit(
-                                    "[HLSSegmentProducer] DV P7->8.1 conversion failed for a packet; muxing unconverted",
+                                    "[HLSSegmentProducer] DV P7->8.1 conversion failed for a packet; dropped the RPU, "
+                                    + "degrading affected frames to the HDR10 base",
                                     category: .session
                                 )
                             }
                         }
                     }
                     // Live: keyframe cutter uses shifted pts. VOD: unused; routing uses prev.dts at look-behind site.
+                    let isVideoKeyframe = (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
+                    // VOD now cuts keyframe-gated like live (and like FFmpeg's hls muxer): a segment opens
+                    // at the IRAP that reaches its plan boundary, so the IRAP is the segment's first sample
+                    // and its open-GOP RASL leading pictures stay with it (#92). Routing by DTS against PTS
+                    // boundaries used to drop the IRAP (dts < pts) into the previous segment.
                     let thisVideoSeg = isLive
-                        ? liveVideoSegmentIndex(
-                            pts: packet.pointee.pts,
-                            isKeyframe: (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
-                          )
-                        : 0
+                        ? liveVideoSegmentIndex(pts: packet.pointee.pts, isKeyframe: isVideoKeyframe)
+                        : vodCutter.index(pts: packet.pointee.pts, isKeyframe: isVideoKeyframe)
                     if let prev = pendingVideoPkt {
-                        // VOD: use DTS (not PTS) because HEVC open-GOP CRA leading B-frames have PTS in the previous segment.
-                        let prevSeg = isLive
-                            ? pendingVideoSegIndex
-                            : segmentIndex(forSourcePts: prev.pointee.dts)
+                        let prevSeg = pendingVideoSegIndex
                         // #65 ledger: at each VOD segment open, map the segment's item-axis start (what AVPlayer and
                         // currentTime see) to the TRUE source content muxed there. drift = actual source - planned
                         // source for this index; non-zero means the presented frame leads the clock (Root B positively
@@ -1933,7 +2404,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         }
                     }
                     pendingVideoPkt = packet
-                    if isLive { pendingVideoSegIndex = thisVideoSeg }
+                    pendingVideoSegIndex = thisVideoSeg   // live: liveVideoSegmentIndex; VOD: keyframe-gated cutter
                     pktPtr = nil  // ownership transferred to pendingVideoPkt
                     continue
                 }
@@ -2052,9 +2523,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
         // Flush look-behind; fallback duration produces tail-correct trun for the final fragment.
         if let prev = pendingVideoPkt {
-            let prevSeg = isLive
-                ? pendingVideoSegIndex
-                : segmentIndex(forSourcePts: prev.pointee.dts)
+            let prevSeg = pendingVideoSegIndex   // unified: live + VOD both carry the routed index
             if let muxer = ensureMuxer(forSegmentIndex: prevSeg) {
                 finalizeAndWriteVideo(prev, nextDts: nil, muxer: muxer)
                 bumpPacketsWritten()
@@ -2109,7 +2578,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
             }
         }
 
-        finalizeSessionMuxerAndAdopt()
+        if Self.shouldAdoptTeardownSegment(exitReason: exitReason, isLive: isLive) {
+            finalizeSessionMuxerAndAdopt()
+        } else {
+            discardSessionMuxer()
+        }
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - pumpStart.uptimeNanoseconds) / 1_000_000
         EngineLog.emit(
             "[HLSSegmentProducer] pump finished: reason=\(exitReason) "
@@ -2129,19 +2602,39 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     // MARK: - Look-behind finalize helpers
 
+    /// Sample duration (source video TB) written for a look-behind video packet. Always telescope to
+    /// the true decode-order DTS delta when a forward `nextDts` is available, so movenc's per-track
+    /// `track_duration` equals the elapsed DTS and its fragment-boundary reference (`start_dts +
+    /// track_duration`) can never overshoot the next real DTS. matroska hands a CONSTANT DefaultDuration
+    /// for every block while the ms-quantized block timecodes make the real DTS deltas jitter; trusting
+    /// the constant drifts track_duration ~one frame ahead per segment and trips `check_pkt`
+    /// (`Packet duration: -N ... out of range` -> DTS clamp + `pts has no value` -> wrong trun timing,
+    /// the #92 transient blocky glitch). Falls back to the source packet's own positive duration, then
+    /// `fallback`, only when no usable forward delta exists (EOF tail, NOPTS, or a non-increasing next).
+    static func resolveVideoSampleDuration(
+        existingDuration: Int64,
+        dts: Int64,
+        nextDts: Int64?,
+        fallback: Int64
+    ) -> Int64 {
+        if let next = nextDts, dts != Int64.min, next != Int64.min {
+            let inferred = next - dts
+            if inferred > 0 { return inferred }
+        }
+        return existingDuration > 0 ? existingDuration : fallback
+    }
+
     private func finalizeAndWriteVideo(
         _ packet: UnsafeMutablePointer<AVPacket>,
         nextDts: Int64?,
         muxer: MP4SegmentMuxer
     ) {
-        if packet.pointee.duration <= 0 {
-            if let next = nextDts {
-                let inferred = next - packet.pointee.dts
-                packet.pointee.duration = inferred > 0 ? inferred : videoFallbackDurationPts
-            } else {
-                packet.pointee.duration = videoFallbackDurationPts
-            }
-        }
+        packet.pointee.duration = Self.resolveVideoSampleDuration(
+            existingDuration: packet.pointee.duration,
+            dts: packet.pointee.dts,
+            nextDts: nextDts,
+            fallback: videoFallbackDurationPts
+        )
 
         packet.pointee.stream_index = muxer.videoOutputStreamIndex
 
@@ -2155,6 +2648,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 if found {
                     hdr10PlusDetected = true
                     onFirstHDR10PlusDetected?()
+                }
+            }
+        }
+
+        // #131: A53 caption extraction rides the same per-packet spot as the HDR10+ scan: decode
+        // order, repaired DTS, timestamps still in the source time base (the rescale below).
+        if let kind = a53CodecKind, let observe = a53CaptionObserver,
+           let data = packet.pointee.data, packet.pointee.pts != Int64.min {
+            let size = Int(packet.pointee.size)
+            if A53SEIParser.mayContainA53(data, size) {
+                let extracted = A53SEIParser.triplets(in: data, size: size, codec: kind, framing: a53NALFraming)
+                if !extracted.isEmpty {
+                    observe(extracted, packet.pointee.pts, packet.pointee.dts, sourceVideoTimeBase)
                 }
             }
         }

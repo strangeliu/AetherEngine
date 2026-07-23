@@ -77,23 +77,6 @@ final class MP4SegmentMuxer {
         let timeBase: AVRational
     }
 
-    /// Config for a single mov_text (tx3g) subtitle output stream; muxer synthesises it entirely.
-    struct SubtitleConfig {
-        /// 1/1000 default = millisecond precision, sufficient for SRT/WebVTT cues.
-        let timeBase: AVRational
-        /// BCP-47 tag converted to ISO 639-2/T via iso639_2(fromBCP47:) for the QuickTime
-        /// language metadata key. Nil = no language box.
-        let language: String?
-
-        init(
-            timeBase: AVRational = AVRational(num: 1, den: 1000),
-            language: String? = nil
-        ) {
-            self.timeBase = timeBase
-            self.language = language
-        }
-    }
-
     enum MuxerError: Error, CustomStringConvertible {
         case allocFailed(code: Int32)
         case streamCreationFailed
@@ -130,13 +113,23 @@ final class MP4SegmentMuxer {
     /// +delay_moov: first cut may need a second av_write_frame(nil) because FFmpeg can split
     /// ftyp+moov and moof+mdat across calls; gate ensures it only fires once.
     private var moovFlushed: Bool = false
+    /// EAC3/AC-3 moov-wedge guard (#92 follow-up): latched once the first audio packet is written so
+    /// the first moov flush can never fire before FFmpeg has parsed an audio packet, mov_write_moov
+    /// builds the E-AC-3 `dec3` / AC-3 `dac3` (and TrueHD `dmlp`) sample-entry box from a parsed packet,
+    /// and flushing moov video-only errors -22 "Cannot write moov atom before EAC3 packets parsed" and
+    /// wedges the muxer.
+    private var audioPacketWritten: Bool = false
+    /// True only when the audio codec's mp4 sample entry requires a PARSED packet before moov can be
+    /// written (AC-3 `dac3`, E-AC-3 `dec3`, TrueHD `dmlp`). AAC and other codecs build their sample entry
+    /// from codecpar alone, so they never wedge, and gating the #64 RAM-cap flush on them would needlessly
+    /// weaken that memory bound. Latched at init from the audio codec_id.
+    private let audioNeedsParsedPacketForMoov: Bool
     /// Latched when the next staging file open fails; producer must stop the pump.
     private(set) var isWedged: Bool = false
     /// Latched after avformat_write_header; mp4 muxer rewrites time_base to its own pick
     /// (typically 1/16000 for 24 fps video, 1/<sample rate> for audio).
     private(set) var muxerVideoTimeBase: AVRational = AVRational(num: 1, den: 1)
     private(set) var muxerAudioTimeBase: AVRational = AVRational(num: 1, den: 1)
-    private(set) var muxerSubtitleTimeBase: AVRational = AVRational(num: 1, den: 1000)
     private let haveAudio: Bool
 
     /// Mid-segment fragment-flush bound (#64). With movflags +frag_custom a moof+mdat is emitted only at
@@ -155,10 +148,6 @@ final class MP4SegmentMuxer {
     let videoOutputStreamIndex: Int32 = 0
     let audioOutputStreamIndex: Int32 = 1
 
-    /// Ordinal -> libavformat stream index map for declared mov_text tracks.
-    /// Dynamic: 1 without audio, 2 with audio, then +1 per additional subtitle track.
-    private(set) var subtitleOutputStreamIndices: [Int32] = []
-
     private let splitter: FragmentSplitter
 
     // MARK: - Init
@@ -171,13 +160,22 @@ final class MP4SegmentMuxer {
         sessionDir: URL,
         video: VideoConfig,
         audio: AudioConfig?,
-        subtitles: [SubtitleConfig] = [],
         maxBufferedFragmentSeconds: Double = 8.0,
         onInitCaptured: @escaping (Data) -> Void
     ) throws {
         self.currentSegmentIndex = initialSegmentIndex
         self.sessionDir = sessionDir
         self.haveAudio = audio != nil
+        // Only AC-3 / E-AC-3 / TrueHD build their mp4 sample entry from a parsed packet (dac3/dec3/dmlp),
+        // so only they can hit the "moov before audio parsed" wedge and need the #64-flush guard.
+        if let audioCodecID = audio?.codecpar.pointee.codec_id {
+            self.audioNeedsParsedPacketForMoov =
+                audioCodecID == AV_CODEC_ID_AC3 ||
+                audioCodecID == AV_CODEC_ID_EAC3 ||
+                audioCodecID == AV_CODEC_ID_TRUEHD
+        } else {
+            self.audioNeedsParsedPacketForMoov = false
+        }
 
         let firstPath = Self.stagingPath(forSegmentIndex: initialSegmentIndex,
                                          in: sessionDir)
@@ -190,17 +188,15 @@ final class MP4SegmentMuxer {
         counter.fd = firstFd
         self.byteCounter = counter
 
-        // movenc 62.x forces enabled=1 on the first subtitle tkhd regardless of disposition=0;
-        // post-process the init segment to clear the bit before handing it to the caller.
-        let subtitleCount = subtitles.count
         self.splitter = FragmentSplitter(
             onHeaderComplete: { initBytes in
-                if subtitleCount > 0 {
-                    let patched = Self.clearSubtitleTkhdEnabled(initBytes)
-                    onInitCaptured(patched)
-                } else {
-                    onInitCaptured(initBytes)
-                }
+                // AE#187 defense-in-depth: strip a zero-sample video `sdtp` from the fragmented init before
+                // forwarding it. The pinned FFmpegBuild (n8.1.2) never writes it, so this is a no-op there;
+                // it neutralizes the box only for a consumer that links an older FFmpeg (a -force_load'ed
+                // 7.1.5 shadowing the vendored build), whose init Apple TV would otherwise reject.
+                let clean = HLSVideoEngine.stripEmptyVideoSampleDependencyBox(fromInit: [UInt8](initBytes))
+                    .map { Data($0) } ?? initBytes
+                onInitCaptured(clean)
             },
             onFragmentBytes: { ptr, count in
                 guard !counter.writeFailed, counter.fd >= 0 else { return }
@@ -244,14 +240,11 @@ final class MP4SegmentMuxer {
         self.pb = pb
         ctx.pointee.pb = pb
 
-        var capturedSubtitleIndices: [Int32] = []
         do {
             try Self.configureStreamsAndWriteHeader(
                 ctx: ctx,
                 video: video,
-                audio: audio,
-                subtitles: subtitles,
-                capturedSubtitleIndices: &capturedSubtitleIndices
+                audio: audio
             )
         } catch {
             cleanup()
@@ -270,10 +263,6 @@ final class MP4SegmentMuxer {
             seconds: maxBufferedFragmentSeconds,
             timeBase: muxerVideoTimeBase
         )
-        if let firstSubIdx = capturedSubtitleIndices.first {
-            muxerSubtitleTimeBase = ctx.pointee.streams.advanced(by: Int(firstSubIdx)).pointee!.pointee.time_base
-        }
-        subtitleOutputStreamIndices = capturedSubtitleIndices
     }
 
     private let byteCounter: ByteCounter
@@ -310,8 +299,7 @@ final class MP4SegmentMuxer {
     /// never falls back to FLAC bridge. Bytes go to a discarded in-memory AVIO sink.
     static func probeWriteHeader(
         video: VideoConfig,
-        audio: AudioConfig?,
-        subtitles: [SubtitleConfig] = []
+        audio: AudioConfig?
     ) -> Int32 {
         var ctxOut: UnsafeMutablePointer<AVFormatContext>?
         let allocRet = avformat_alloc_output_context2(&ctxOut, nil, "mp4", "probe.m4s")
@@ -334,14 +322,11 @@ final class MP4SegmentMuxer {
             }
         }
 
-        var unused: [Int32] = []
         do {
             try Self.configureStreamsAndWriteHeader(
                 ctx: ctx,
                 video: video,
-                audio: audio,
-                subtitles: subtitles,
-                capturedSubtitleIndices: &unused
+                audio: audio
             )
             return 0
         } catch MuxerError.copyParametersFailed(let code) {
@@ -358,9 +343,7 @@ final class MP4SegmentMuxer {
     private static func configureStreamsAndWriteHeader(
         ctx: UnsafeMutablePointer<AVFormatContext>,
         video: VideoConfig,
-        audio: AudioConfig?,
-        subtitles: [SubtitleConfig],
-        capturedSubtitleIndices: inout [Int32]
+        audio: AudioConfig?
     ) throws {
         // strict=-2 lets the mp4 muxer write Dolby Vision atoms (dvcC,
         // dvvC) and other non-strict-ISOBMFF extensions when the source
@@ -406,37 +389,23 @@ final class MP4SegmentMuxer {
             audioStream.pointee.time_base = audio.timeBase
         }
 
-        // Subtitle streams declared after audio; indices dynamic (1 without audio, 2 with audio, +1 per track).
-        // disposition=0 keeps tkhd enabled CLEAR so AVFoundation derives defaultOption=nil and does not
-        // auto-display; movenc 62.x still forces enabled=1 on the first track, handled by clearSubtitleTkhdEnabled.
-        for cfg in subtitles {
-            guard let subStream = avformat_new_stream(ctx, nil) else {
-                throw MuxerError.streamCreationFailed
-            }
-            subStream.pointee.codecpar.pointee.codec_type = AVMEDIA_TYPE_SUBTITLE
-            subStream.pointee.codecpar.pointee.codec_id = AV_CODEC_ID_MOV_TEXT
-            subStream.pointee.time_base = cfg.timeBase
-            subStream.pointee.disposition = 0
-            if let iso = iso639_2(fromBCP47: cfg.language) {
-                iso.withCString { cStr in
-                    _ = av_dict_set(&subStream.pointee.metadata, "language", cStr, 0)
-                }
-            }
-            capturedSubtitleIndices.append(subStream.pointee.index)
-        }
-
         var opts: OpaquePointer? = nil
         defer { av_dict_free(&opts) }
-        av_dict_set(&opts, "movflags", "+empty_moov+default_base_moof+frag_custom+delay_moov", 0)
+        // +frag_discont with avoid_negative_ts=disabled makes tfdt carry the ABSOLUTE input dts:
+        // a muxer built at a producer restart continues the session timeline instead of zero-basing
+        // it. Without them, movenc forces the first sample's dts to 0 (movenc.c, the use_editlist=0 +
+        // make_zero branch runs before frag_discont can), so every restart-produced segment carried
+        // tfdt=0 while the VOD playlist placed it at its plan offset: an implicit timeline
+        // discontinuity per restart that AVPlayer papers over for plain playback but that detaches
+        // AVKit's legible renderer (Sodalite#32) and decouples playhead from loaded ranges (#93).
+        // The producer guarantees non-negative output timestamps (leading head-of-stream audio is
+        // dropped), so disabling the negative-ts rewrite is safe.
+        av_dict_set(&opts, "movflags", "+empty_moov+default_base_moof+frag_custom+delay_moov+frag_discont", 0)
         // use_editlist=0: +delay_moov derives an elst from the first packet timestamp (restart anchor);
         // AVPlayer fetches EXT-X-MAP once so post-restart fragments play against a stale elst causing
         // lipsync drift. Position belongs in each fragment's tfdt; moov stays restart-invariant.
         av_dict_set(&opts, "use_editlist", "0", 0)
-        // infer_no_subs: skip default-track inference for subtitle traks only; movenc 62.x still
-        // forces enabled=1 on the first subtitle tkhd regardless, handled by clearSubtitleTkhdEnabled.
-        if !subtitles.isEmpty {
-            av_dict_set(&opts, "default_mode", "infer_no_subs", 0)
-        }
+        av_dict_set(&opts, "avoid_negative_ts", "disabled", 0)
 
         let ret = avformat_write_header(ctx, &opts)
         guard ret >= 0 else {
@@ -445,63 +414,6 @@ final class MP4SegmentMuxer {
     }
 
     // MARK: - Pump-side API
-
-    static func subtitleTicks(forSeconds s: Double, timescale: Int32) -> Int64 {
-        Int64((s * Double(timescale)).rounded())
-    }
-
-    private static let bcp47ToISO639_2: [String: String] = [
-        "en": "eng", "de": "deu", "ja": "jpn", "fr": "fra",
-        "es": "spa", "it": "ita", "pt": "por", "ru": "rus",
-        "zh": "zho", "ko": "kor", "nl": "nld", "pl": "pol",
-        "sv": "swe", "da": "dan", "no": "nor", "fi": "fin",
-        "tr": "tur", "ar": "ara", "cs": "ces", "el": "ell",
-        "he": "heb", "hi": "hin", "th": "tha", "uk": "ukr",
-    ]
-
-    /// BCP-47 -> ISO 639-2/T for QuickTime language key. Strips region subtag (en-US -> en);
-    /// passes through already-3-letter codes; returns nil for unknown tags.
-    static func iso639_2(fromBCP47 tag: String?) -> String? {
-        guard let tag else { return nil }
-        let base = tag.split(separator: "-", maxSplits: 1).first.map(String.init) ?? tag
-        let lower = base.lowercased()
-        if lower.count == 3 && lower.allSatisfy(\.isLetter) {
-            return lower
-        }
-        return bcp47ToISO639_2[lower]
-    }
-
-    /// Write one mov_text sample. `payload` is the [uint16 BE len][UTF-8] body from MovTextSampleBuilder.
-    /// av_interleaved_write_frame takes ownership of the packet buffer (calls av_packet_unref internally);
-    /// trackedPacketFree in the defer frees the now-empty struct.
-    func writeSubtitleSample(
-        _ payload: Data,
-        trackOrdinal: Int,
-        ptsSeconds: Double,
-        durationSeconds: Double
-    ) {
-        guard trackOrdinal < subtitleOutputStreamIndices.count else { return }
-        let idx = subtitleOutputStreamIndices[trackOrdinal]
-        let timescale = muxerSubtitleTimeBase.den
-        let ptsTicks = Self.subtitleTicks(forSeconds: ptsSeconds, timescale: timescale)
-        let durTicks = Self.subtitleTicks(forSeconds: durationSeconds, timescale: timescale)
-
-        guard let p = trackedPacketAlloc() else { return }
-        var pkt: UnsafeMutablePointer<AVPacket>? = p
-        defer { trackedPacketFree(&pkt) }
-
-        guard av_new_packet(p, Int32(payload.count)) >= 0 else { return }
-        payload.withUnsafeBytes { raw in
-            if let src = raw.baseAddress, let dst = p.pointee.data {
-                memcpy(dst, src, payload.count)
-            }
-        }
-        p.pointee.pts = ptsTicks
-        p.pointee.dts = ptsTicks
-        p.pointee.duration = durTicks
-        p.pointee.stream_index = idx
-        _ = writePacket(p)
-    }
 
     /// Write one packet via av_interleaved_write_frame (caller must rescale pts/dts to muxerVideoTimeBase / muxerAudioTimeBase).
     @discardableResult
@@ -515,12 +427,14 @@ final class MP4SegmentMuxer {
         packet.pointee.pts = clean.pts
         packet.pointee.dts = clean.dts
 
+        let streamIndex = packet.pointee.stream_index
+
         // #64 mid-segment flush bound: cap libavformat's interleaver RAM on a very long segment
         // (degenerate sparse-keyframe plan, or an audio stream that decodes to nothing) by emitting a
         // moof+mdat into the current staging file before the buffered span grows without bound. Tracked
         // on the video output stream only; audio/subtitle packets ride along and are force-drained by the
         // flush. Flush BEFORE writing the triggering packet so it opens a fresh window.
-        if packet.pointee.stream_index == videoOutputStreamIndex, packet.pointee.dts != Int64.min {
+        if streamIndex == videoOutputStreamIndex, packet.pointee.dts != Int64.min {
             let dts = packet.pointee.dts
             if fragmentWindowFirstVideoDts == Int64.min {
                 fragmentWindowFirstVideoDts = dts
@@ -537,7 +451,33 @@ final class MP4SegmentMuxer {
         // av_write_frame was tried as a leak hypothesis; no impact on 8 MB/s mallocMB growth
         // (leak was Data(d) dispatch_data aliasing in AVIOReader). Reverted to interleaved for
         // cross-stream DTS monotonicity and audio+video re-ordering via libavformat.
-        return av_interleaved_write_frame(ctx, packet)
+        let rc = av_interleaved_write_frame(ctx, packet)
+
+        // EAC3/AC-3/TrueHD moov-wedge guard (#92 follow-up). Under +delay_moov the first fragment flush
+        // writes moov lazily, and FFmpeg's mp4 muxer can only build the AC-3/E-AC-3/TrueHD dac3/dec3/dmlp
+        // sample-entry box once it has PARSED an audio packet. On a mid-file backward seek the producer
+        // tears down and rebuilds a FRESH muxer at the restart segment; if that muxer's first moov flush
+        // (a #64 RAM-cap flush, or the first segment cut) fires before any audio packet is written,
+        // mov_write_moov errors -22 "Cannot write moov atom before EAC3 packets parsed", the cut fails, and
+        // the segment is retried forever (AVPlayer 503 -> forever-loading). AAC never hits this (its sample
+        // entry needs no parsed packet). Fix has two parts: (1) latch that an audio packet has been written;
+        // (2) in the video-leads-audio case, the first audio packet arrives after a video packet is already
+        // in the fragment window, proactively flush so moov is emitted WITH a parsed audio packet present
+        // rather than waiting for the first cut. In the common backward-seek path the #74 pregate buffer
+        // replays captured audio BEFORE the first video look-behind packet, so fragmentWindowFirstVideoDts
+        // is still unset here and this proactive arm is skipped, moov is instead primed correctly at the
+        // first cut, which already holds the audio in the interleaver. Idempotent once moovFlushed. Audio
+        // routing/placement is untouched, so no audio dropouts. The proactive flush is scoped to
+        // AC-3/E-AC-3/TrueHD (audioNeedsParsedPacketForMoov): AAC (and every other codec) never wedges and
+        // must keep the exact stock code path, no extra early fragment flush, so nothing perturbs its audio.
+        if streamIndex == audioOutputStreamIndex {
+            audioPacketWritten = true
+            if audioNeedsParsedPacketForMoov, !moovFlushed, fragmentWindowFirstVideoDts != Int64.min {
+                flushPendingFragment()
+            }
+        }
+
+        return rc
     }
 
     /// Emit a moof+mdat for everything buffered into the CURRENT staging file, without rotating the fd or
@@ -546,6 +486,14 @@ final class MP4SegmentMuxer {
     /// ftyp+moov under +delay_moov, populating init.mp4 early instead of only at the (far-off) first cut.
     private func flushPendingFragment() {
         guard let ctx = formatContext, headerWritten, fd >= 0 else { return }
+        // EAC3/AC-3/TrueHD moov-wedge guard (#92 follow-up): never let a video-only flush emit moov while
+        // an audio stream whose sample entry needs a parsed packet is declared but no audio packet has been
+        // written yet, mov_write_moov needs a parsed AC-3/E-AC-3/TrueHD packet for its dac3/dec3/dmlp box
+        // (see writePacket). Scoped to those codecs so AAC (which never wedges) keeps the full #64 RAM-cap
+        // bound. Skipping an interim #64 RAM-cap flush is harmless (the interleaver window just grows a
+        // little longer); the first audio packet primes moov here or at the first cut (which already holds
+        // the audio in the interleaver).
+        if audioNeedsParsedPacketForMoov, !audioPacketWritten, !moovFlushed { return }
         _ = av_interleaved_write_frame(ctx, nil)
         _ = av_write_frame(ctx, nil)
         if !moovFlushed {
@@ -728,116 +676,6 @@ final class MP4SegmentMuxer {
     }
 
     // MARK: - Helpers
-
-    /// Walk moov to find subtitle trak entries (handler sbtl or text) and clear tkhd enabled bit (bit 0 of 3-byte flags).
-    /// movenc 62.x forces enabled=1 regardless of disposition=0; AVFoundation treats enabled=1 as defaultOption
-    /// on AVMediaSelectionGroup and auto-displays the track. No-op when moov cannot be located.
-    static func clearSubtitleTkhdEnabled(_ initData: Data) -> Data {
-        var bytes = initData
-        let count = bytes.count
-
-        // Inline big-endian UInt32 reader. Uses byte-by-byte assembly to
-        // avoid alignment faults on Data buffers that are not 4-byte aligned.
-        func readU32(_ offset: Int) -> UInt32? {
-            guard offset + 4 <= count else { return nil }
-            return bytes.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) -> UInt32 in
-                let b0 = UInt32(ptr[offset])
-                let b1 = UInt32(ptr[offset + 1])
-                let b2 = UInt32(ptr[offset + 2])
-                let b3 = UInt32(ptr[offset + 3])
-                return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-            }
-        }
-
-        var pos = 0
-        var moovStart = -1
-        var moovEnd = -1
-        while pos + 8 <= count {
-            guard let size32 = readU32(pos) else { break }
-            let boxSize: Int
-            if size32 == 1 {
-                // Extended 64-bit size.
-                guard pos + 16 <= count,
-                      let hi = readU32(pos + 8), let lo = readU32(pos + 12)
-                else { break }
-                boxSize = Int((UInt64(hi) << 32) | UInt64(lo))
-            } else if size32 == 0 {
-                boxSize = count - pos  // box extends to EOF
-            } else {
-                boxSize = Int(size32)
-            }
-            guard boxSize >= 8, pos + boxSize <= count else { break }
-            let name = bytes[pos + 4 ..< pos + 8]
-            if name == Data([0x6d, 0x6f, 0x6f, 0x76]) { // "moov"
-                moovStart = pos + 8  // skip size+name
-                moovEnd   = pos + boxSize
-                break
-            }
-            pos += boxSize
-        }
-        guard moovStart >= 0 else { return bytes }  // no moov found
-
-        pos = moovStart
-        while pos + 8 <= moovEnd {
-            guard let size32 = readU32(pos) else { break }
-            let boxSize = size32 == 0 ? (moovEnd - pos) : Int(size32)
-            guard boxSize >= 8, pos + boxSize <= moovEnd else { break }
-            let name = bytes[pos + 4 ..< pos + 8]
-            if name == Data([0x74, 0x72, 0x61, 0x6b]) { // "trak"
-                let trakStart = pos + 8
-                let trakEnd   = pos + boxSize
-
-                var tkhdFlagsOffset = -1   // byte offset of the 3-byte flags field inside tkhd
-                var handlerType: Data? = nil
-
-                var trakPos = trakStart
-                while trakPos + 8 <= trakEnd {
-                    guard let sz32 = readU32(trakPos) else { break }
-                    let sz = sz32 == 0 ? (trakEnd - trakPos) : Int(sz32)
-                    guard sz >= 8, trakPos + sz <= trakEnd else { break }
-                    let boxName = bytes[trakPos + 4 ..< trakPos + 8]
-
-                    if boxName == Data([0x74, 0x6b, 0x68, 0x64]) { // "tkhd"
-                        // tkhd: [size 4B][name 4B][version 1B][flags 3B] -> flags at trakPos+9
-                        let fOffset = trakPos + 9
-                        if fOffset + 3 <= trakEnd {
-                            tkhdFlagsOffset = fOffset
-                        }
-                    } else if boxName == Data([0x6d, 0x64, 0x69, 0x61]) { // "mdia"
-                        let mdiaStart = trakPos + 8
-                        let mdiaEnd   = trakPos + sz
-                        var mPos = mdiaStart
-                        while mPos + 8 <= mdiaEnd {
-                            guard let msz32 = readU32(mPos) else { break }
-                            let msz = msz32 == 0 ? (mdiaEnd - mPos) : Int(msz32)
-                            guard msz >= 8, mPos + msz <= mdiaEnd else { break }
-                            let mn = bytes[mPos + 4 ..< mPos + 8]
-                            if mn == Data([0x68, 0x64, 0x6c, 0x72]) { // "hdlr"
-                                // hdlr layout: sz+name(8) + ver(1) + flags(3) + pre_defined(4) + handler_type(4)
-                                let htOffset = mPos + 8 + 1 + 3 + 4
-                                if htOffset + 4 <= mdiaEnd {
-                                    handlerType = bytes[htOffset ..< htOffset + 4]
-                                }
-                                break
-                            }
-                            mPos += msz
-                        }
-                    }
-                    trakPos += sz
-                }
-
-                // Subtitle handler types: 'sbtl' (tx3g/mov_text) or 'text'.
-                let isSbtl = handlerType == Data([0x73, 0x62, 0x74, 0x6c]) // "sbtl"
-                let isText = handlerType == Data([0x74, 0x65, 0x78, 0x74]) // "text"
-                if (isSbtl || isText), tkhdFlagsOffset >= 0 {
-                    // enabled is bit 0 of the 3-byte BE flags; lives at byte [+2].
-                    bytes[tkhdFlagsOffset + 2] &= 0xFE
-                }
-            }
-            pos += boxSize
-        }
-        return bytes
-    }
 
     private static func mkTag(fromFourCC fourCC: String) -> UInt32? {
         let chars = Array(fourCC)

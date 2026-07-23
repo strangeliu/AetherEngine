@@ -1,7 +1,8 @@
 // aetherctl: standalone reproduction harness for AetherEngine on macOS.
 //
-// Three subcommands, all operating on a media source URL (file:// or
-// http(s)://):
+// Twenty-one subcommands, most operating on a media source URL (file://
+// or http(s)://), a few on built-in synthetic fixtures. The full list
+// with flags and examples lives in docs/cli.md; the three original modes:
 //
 //   probe <url>     - Open the demuxer, print container + stream
 //                     metadata, exit. No HLS server, no decoders.
@@ -66,15 +67,26 @@ func printUsage() {
 
     Usage:
       aetherctl probe <url>
-      aetherctl serve [--no-dv] <url>
+      aetherctl serve [--no-dv] [--start-position S] <url>
       aetherctl validate [--no-dv] <url>
       aetherctl swdecode [--frames N] <url>
+      aetherctl play [--seconds N] [--live] [--dvr-window N] [--subs <codec-or-lang>]
+                     [--audio-stats] [--host-calls play,extractor,setrate,reloadlive,seekback] <url>
+                     (full load+play session smoke test; --subs activates the first
+                      matching embedded subtitle track and logs overlay cues;
+                      --audio-stats taps decoded PCM and prints per-second audio lead
+                      plus PTS-continuity gaps; seekback rewinds 20 s at t=15 and
+                      returns to the live edge at t=30)
+      aetherctl segverify [--from N] [--count K] [--no-dv] [--dump <dir>] <url>
+                          (#92: SW-decode each segment in isolation; framesDecoded==0 => not independent)
       aetherctl disc-inspect <disc.iso>
       aetherctl dovitest <file>
       aetherctl extract [--at <sec>] [--snapshot] [--width <px>] [--loops <n>] <url>
       aetherctl audio [--seconds N] <url>
+      aetherctl audiotap [--duration S] [--out PATH.wav] [--remote] <url>
+                         (#95: decode the loopback audio track to mono 48k WAV, print continuity stats)
       aetherctl customio [--memory] [--forward-only] [--audio-only] [--reload] [--switch-audio] [--select-subs] [--extract] <file>
-      aetherctl live [--seconds N] [--seed <path>] [--dvr-window N] [--serve-only] [--measure-rss] [--report-cache-bytes] [--rewind-test] [--reload-test] [--sw] [--drop-after N] [--discontinuity-at N] [--realtime] [--gen-highbitrate-seed]
+      aetherctl live [--seconds N] [--seed <path>] [--dvr-window N] [--serve-only] [--measure-rss] [--report-cache-bytes] [--rewind-test] [--reload-test] [--sw] [--drop-after N] [--discontinuity-at N] [--realtime] [--fast-zap] [--preroll N] [--gen-highbitrate-seed]
       aetherctl dvr [--path native|sw|both] [--seconds N] [--dvr-window N]
       aetherctl dualsubs <file> --primary <streamIndex> --secondary <streamIndex> [--seek <seconds>]
       aetherctl hlsfixture <input.ts> [--port N] [--segment-seconds N]
@@ -88,6 +100,13 @@ func printUsage() {
                      Mirrors what AetherEngine.loadNative passes on a
                      non-DV TV / on macOS (where displayCapabilities
                      reports supportsDolbyVision=false anyway).
+
+    Flags (serve / seektest):
+      --throttle-kbps N
+                     TEST-ONLY slow-CDN simulation: cap source-IO
+                     delivery to N kbit/s. Set below the stream bitrate
+                     to starve the producer below real-time and provoke
+                     AVPlayer rebuffers (e.g. the #92 open-GOP repro).
 
     Flags (swdecode only):
       --frames N     Max packets to read / frames to wait for.
@@ -225,19 +244,55 @@ if first == "dvr" {
     exit(runDVR(path: path, seconds: seconds, dvrWindow: dvrWin))
 }
 
+// #92 verifier: SW-decode each segment in isolation; framesDecoded==0 => not independently decodable.
+if first == "segverify" {
+    var rest = Array(args.dropFirst(2))
+    let fromIdx = takeIntFlag("--from", from: &rest) ?? 0
+    let count   = takeIntFlag("--count", from: &rest) ?? 12
+    let noDV    = takeFlag("--no-dv", from: &rest)
+    let dumpDir = takeStringFlag("--dump", from: &rest)
+    guard let urlArg = rest.first(where: { !$0.hasPrefix("--") }) else {
+        print("ERROR: segverify requires a <url> argument")
+        exit(64)
+    }
+    rest.removeAll { $0 == urlArg }
+    rejectStrayFlags(rest, subcommand: "segverify")
+    exit(runSegVerify(url: parseSourceURL(urlArg), from: fromIdx, count: count, dvModeAvailable: !noDV, dumpDir: dumpDir))
+}
+
 // Rapid-seek burst repro (issue #35).
 if first == "seektest" {
     var rest = Array(args.dropFirst(2))
     let seeks   = takeIntFlag("--seeks", from: &rest) ?? 40
     let gapMs   = takeIntFlag("--gap-ms", from: &rest) ?? 60
     let settle  = takeDoubleFlag("--settle", from: &rest) ?? 5.0
+    let throttleKbps = takeIntFlag("--throttle-kbps", from: &rest)
     guard let urlArg = rest.first(where: { !$0.hasPrefix("--") }) else {
         print("ERROR: seektest requires a <url> argument")
         exit(64)
     }
     rest.removeAll { $0 == urlArg }
     rejectStrayFlags(rest, subcommand: "seektest")
+    if let throttleKbps {
+        AetherEngine.setSourceThrottleKbpsForTesting(throttleKbps)
+        print("[aetherctl] source throttle: \(throttleKbps) kbit/s (slow-CDN simulation)")
+    }
     exit(runSeekTest(url: parseSourceURL(urlArg), seeks: seeks, gapMs: gapMs, settleSeconds: settle))
+}
+
+// SW-path background-audio keepalive harness (iOS background audio on the software decode path).
+if first == "bgaudio" {
+    var rest = Array(args.dropFirst(2))
+    let fg = takeDoubleFlag("--fg", from: &rest) ?? 3.0
+    let bg = takeDoubleFlag("--bg", from: &rest) ?? 6.0
+    guard let urlArg = rest.first(where: { !$0.hasPrefix("--") }) else {
+        print("ERROR: bgaudio requires a <url> argument")
+        print("Usage: aetherctl bgaudio [--fg N] [--bg N] <url>")
+        exit(64)
+    }
+    rest.removeAll { $0 == urlArg }
+    rejectStrayFlags(rest, subcommand: "bgaudio")
+    exit(runBackgroundAudio(url: parseSourceURL(urlArg), fgSeconds: fg, bgSeconds: bg))
 }
 
 if first == "smbtest" {
@@ -305,6 +360,39 @@ if first == "dovitest" {
     exit(runDoviTest(url: parseSourceURL(urlArg)))
 }
 
+// #93 post-recovery judder: raw video packet timing per demuxer open profile.
+if first == "pktdump" {
+    var rest = Array(args.dropFirst(2))
+    let atSeconds = takeDoubleFlag("--at", from: &rest) ?? 0
+    let count = takeIntFlag("--count", from: &rest) ?? 200
+    let profileName = takeStringFlag("--profile", from: &rest) ?? "playback"
+    guard let urlArg = rest.first(where: { !$0.hasPrefix("--") }) else {
+        print("ERROR: pktdump requires a <url> argument")
+        print("Usage: aetherctl pktdump [--at S] [--count N] [--profile playback|restartReopen|stillExtraction] <url>")
+        exit(64)
+    }
+    rest.removeAll { $0 == urlArg }
+    rejectStrayFlags(rest, subcommand: "pktdump")
+    exit(runPktDump(url: parseSourceURL(urlArg), at: atSeconds, count: count, profileName: profileName))
+}
+
+// #95 audio tap: decode the loopback audio track to a WAV, print continuity stats.
+if first == "audiotap" {
+    var rest = Array(args.dropFirst(2))
+    let duration = takeDoubleFlag("--duration", from: &rest) ?? 30
+    let outPath = takeStringFlag("--out", from: &rest) ?? "/tmp/audiotap.wav"
+    let remote = rest.contains("--remote")
+    rest.removeAll { $0 == "--remote" }
+    guard let urlArg = rest.first(where: { !$0.hasPrefix("--") }) else {
+        print("ERROR: audiotap requires a <url> argument")
+        print("Usage: aetherctl audiotap [--duration S] [--out PATH.wav] [--remote] <url>")
+        exit(64)
+    }
+    rest.removeAll { $0 == urlArg }
+    rejectStrayFlags(rest, subcommand: "audiotap")
+    exit(runAudioTap(url: parseSourceURL(urlArg), duration: duration, outPath: outPath, remote: remote))
+}
+
 if first == "hlsfixture" {
     let rest = Array(args.dropFirst(2))
     exit(runHLSFixture(args: rest))
@@ -335,6 +423,11 @@ if first == "live" {
     let discontinuityAt = takeDoubleFlag("--discontinuity-at", from: &rest)
     // --realtime paces fixture output at ~1x wall-clock; default is as-fast-as-socket-drains.
     let realtime = takeFlag("--realtime", from: &rest)
+    // --fast-zap: LoadOptions.liveJoinProfile = .fastZap (AE#195 low-latency live join).
+    let fastZap = takeFlag("--fast-zap", from: &rest)
+    // --preroll N: backlog seconds the paced fixture bursts before 1x pacing (default 30).
+    // 0 models a strict-realtime origin with no backlog (the AE#195 slow-join case).
+    let preroll = takeDoubleFlag("--preroll", from: &rest)
     // --gen-highbitrate-seed: generate ~22 Mbps 1080p H.264 MPEG-TS seed for RSS-retention measurement.
     if takeFlag("--gen-highbitrate-seed", from: &rest) {
         let path = seed ?? "Fixtures/user/highbitrate-1080p.ts"
@@ -348,7 +441,26 @@ if first == "live" {
                  reportCacheBytes: reportCacheBytes, rewindTest: rewindTest,
                  reloadTest: reloadTest,
                  forceSoftware: forceSW, dropAfter: dropAfter,
-                 discontinuityAt: discontinuityAt, realtime: realtime))
+                 discontinuityAt: discontinuityAt, realtime: realtime,
+                 fastZap: fastZap, pacingPreroll: preroll))
+}
+
+if first == "play" {
+    var rest = Array(args.dropFirst(2))
+    let seconds = takeDoubleFlag("--seconds", from: &rest) ?? 30.0
+    let live = takeFlag("--live", from: &rest)
+    let dvrWindow = takeDoubleFlag("--dvr-window", from: &rest)
+    let subsPick = takeStringFlag("--subs", from: &rest)
+    let hostCalls = takeStringFlag("--host-calls", from: &rest).map { $0.split(separator: ",").map(String.init) } ?? []
+    let audioStats = takeFlag("--audio-stats", from: &rest)
+    rejectStrayFlags(rest, subcommand: "play")
+    guard let urlArg = rest.first else {
+        print("ERROR: play requires a <url> argument")
+        print("")
+        printUsage()
+        exit(64)
+    }
+    exit(runPlay(url: parseSourceURL(urlArg), seconds: seconds, live: live, dvrWindow: dvrWindow, subsPick: subsPick, hostCalls: hostCalls, audioStats: audioStats))
 }
 
 if ["probe", "serve", "validate", "swdecode", "extract", "audio", "customio"].contains(first) {
@@ -369,6 +481,10 @@ if ["probe", "serve", "validate", "swdecode", "extract", "audio", "customio"].co
     let audioSeconds = takeDoubleFlag("--seconds", from: &rest) ?? 10
     // --native-subs: diagnostics affordance for mov_text subtitle track (#55); serve only.
     let nativeSubsIndex = takeIntFlag("--native-subs", from: &rest)
+    // --throttle-kbps: slow-CDN simulation; starves the producer below real-time to provoke rebuffers.
+    let throttleKbps = takeIntFlag("--throttle-kbps", from: &rest)
+    // --start-position: anchor the first producer at a resume position like load(startPosition:) (#99); serve only.
+    let startPosition = takeDoubleFlag("--start-position", from: &rest)
     rejectStrayFlags(rest, subcommand: first)
     guard let urlArg = rest.first else {
         print("ERROR: \(first) requires a <url> argument")
@@ -378,11 +494,16 @@ if ["probe", "serve", "validate", "swdecode", "extract", "audio", "customio"].co
     }
     let url = parseSourceURL(urlArg)
     let dvModeAvailable = !noDV
+    if let throttleKbps {
+        AetherEngine.setSourceThrottleKbpsForTesting(throttleKbps)
+        print("[aetherctl] source throttle: \(throttleKbps) kbit/s (slow-CDN simulation)")
+    }
     switch first {
     case "probe":
         exit(runProbe(url: url))
     case "serve":
-        runServe(url: url, dvModeAvailable: dvModeAvailable, nativeSubsIndex: nativeSubsIndex)
+        runServe(url: url, dvModeAvailable: dvModeAvailable, nativeSubsIndex: nativeSubsIndex,
+                 startPosition: startPosition)
     case "validate":
         exit(runValidate(url: url, dvModeAvailable: dvModeAvailable))
     case "swdecode":

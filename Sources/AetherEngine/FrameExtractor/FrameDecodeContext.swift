@@ -18,6 +18,10 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// idle-reopen path can rebuild over the still-alive reader).
     private let reader: IOReader?
     private let formatHint: String?
+    /// For a disc image (Blu-ray / DVD ISO) URL, the title to extract stills from. nil = the default
+    /// (main) title. Threaded into `Demuxer.open` so a still follows the currently-selected disc title
+    /// instead of always decoding the default one (AE#105).
+    private let selectTitleID: Int?
 
     private var demuxer: Demuxer?
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
@@ -30,10 +34,37 @@ final class FrameDecodeContext: @unchecked Sendable {
     private var streamSAR = AVRational(num: 1, den: 1)
     private(set) var isOpen = false
     private(set) var isHDR = false
+    /// True for Dolby Vision Profile 5 / Profile 10.0 (no base layer): the decoded planes are
+    /// IPT-PQ-C2, not standard YCbCr, so they route through DolbyVisionStillConverter (#103).
+    private(set) var isDolbyVisionNoBaseLayer = false
+
+    /// Cumulative bytes this context's demuxer pulled from the source (decode-queue only).
+    /// Diagnostic: quantifies the extractor's share of link bandwidth per extraction.
+    var bytesFetched: Int64 { demuxer?.avioBytesFetched ?? 0 }
 
     /// PQ (ST 2084) / HLG transfers mean the frame is HDR and needs tone-mapping to SDR.
     static func isHDRTransfer(_ trc: AVColorTransferCharacteristic) -> Bool {
         ColorAttachments.isHDRTransfer(trc)
+    }
+
+    /// True when the stream is Dolby Vision Profile 5 (HEVC) or Profile 10.0 (AV1) - the
+    /// no-base-layer profiles whose decoded planes are IPT-PQ-C2, not standard YCbCr. Read
+    /// from the dvcC/dvvC configuration record (`AVDOVIDecoderConfigurationRecord`). Profiles
+    /// 7 / 8.x carry HDR10/HLG base layers FFmpeg decodes correctly, so they are excluded.
+    static func isDVNoBaseLayer(codecpar: UnsafePointer<AVCodecParameters>) -> Bool {
+        let count = Int(codecpar.pointee.nb_coded_side_data)
+        guard count > 0, let sideData = codecpar.pointee.coded_side_data else { return false }
+        for i in 0..<count {
+            let item = sideData[i]
+            guard item.type == AV_PKT_DATA_DOVI_CONF, let raw = item.data, item.size >= 8 else { continue }
+            let record = raw.withMemoryRebound(to: AVDOVIDecoderConfigurationRecord.self, capacity: 1) { $0.pointee }
+            let profile = Int(record.dv_profile)
+            let compat = Int(record.dv_bl_signal_compatibility_id)
+            if profile == 5 { return true }             // HEVC P5: IPT-PQ-c2, no base
+            if profile == 10 && compat == 0 { return true } // AV1 P10.0: no base
+            return false
+        }
+        return false
     }
 
     /// Thread budget for the disposable still/thumbnail decoder. Capped well below the
@@ -49,11 +80,28 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// a frozen read cannot pin the FrameExtractor's serial decode queue (issue #27).
     static let stillReadDeadlineSeconds: TimeInterval = 8
 
-    init(url: URL, httpHeaders: [String: String]) {
+    /// A still requested more than this many seconds past the demuxer's known duration is treated as
+    /// out of range and clamped (see `clampSeekSeconds`). The grace absorbs rounding on a last-frame scrub.
+    static let pastDurationTolerance: Double = 1.0
+    /// How far inside the end a clamped past-EOF request lands, to reach a safely-decodable frame.
+    static let clampBackoffSeconds: Double = 1.0
+
+    /// Clamp a still-extraction seek target to the demuxer's known duration. Seeking far past EOF
+    /// lands on a garbage/empty frame that decodes "successfully" but is blank (AE#105: a mis-selected
+    /// decoy Blu-ray title whose demuxer knew only 76s while the scrub asked for 611s). Returns the
+    /// request unchanged when the duration is unknown (<= 0) or the request is within tolerance of the
+    /// end; otherwise the last safely-decodable position.
+    static func clampSeekSeconds(requested: Double, duration: Double) -> Double {
+        guard duration > 0, requested > duration + pastDurationTolerance else { return requested }
+        return max(0, duration - clampBackoffSeconds)
+    }
+
+    init(url: URL, httpHeaders: [String: String], selectTitleID: Int? = nil) {
         self.url = url
         self.httpHeaders = httpHeaders
         self.reader = nil
         self.formatHint = nil
+        self.selectTitleID = selectTitleID
     }
 
     init(reader: IOReader, formatHint: String?) {
@@ -62,6 +110,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         self.httpHeaders = [:]
         self.reader = reader
         self.formatHint = formatHint
+        self.selectTitleID = nil
     }
 
     deinit {
@@ -95,6 +144,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         demuxer = nil
         videoStreamIndex = -1
         isHDR = false
+        isDolbyVisionNoBaseLayer = false
         isOpen = false
     }
 
@@ -103,7 +153,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         if let reader = reader {
             try demuxer.open(reader: reader, formatHint: formatHint, profile: .stillExtraction)
         } else {
-            try demuxer.open(url: url, extraHeaders: httpHeaders, profile: .stillExtraction)
+            try demuxer.open(url: url, extraHeaders: httpHeaders, profile: .stillExtraction, selectTitleID: selectTitleID)
         }
         self.demuxer = demuxer
 
@@ -126,6 +176,7 @@ final class FrameDecodeContext: @unchecked Sendable {
             streamSAR = parSAR
         }
         isHDR = Self.isHDRTransfer(codecpar.pointee.color_trc)
+        isDolbyVisionNoBaseLayer = Self.isDVNoBaseLayer(codecpar: codecpar)
         guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id) else {
             throw FrameDecodeError.unsupportedCodec
         }
@@ -200,10 +251,23 @@ final class FrameDecodeContext: @unchecked Sendable {
         // thumbnail gains nothing from it, and snapshot must keep all frames to reach exact PTS.
         ctx.pointee.skip_frame = AVDISCARD_DEFAULT
 
-        demuxer.seek(to: seconds)
+        // Clamp a request past the demuxer's known duration to the last decodable frame: seeking far
+        // past EOF returns a blank garbage frame that still reports success (AE#105). Both the seek and
+        // the forward-decode target below must use the clamped value or snapshot would chase an
+        // unreachable PTS forever.
+        let seekSeconds = Self.clampSeekSeconds(requested: seconds, duration: demuxer.duration)
+        if seekSeconds != seconds {
+            EngineLog.emit(
+                "[FrameExtractor] still past duration: t=\(String(format: "%.2f", seconds))s "
+                + "> duration=\(String(format: "%.2f", demuxer.duration))s; clamped to "
+                + "\(String(format: "%.2f", seekSeconds))s",
+                category: .swPlayback)
+        }
+
+        demuxer.seek(to: seekSeconds)
 
         guard timeBase.num > 0 else { return nil }
-        let targetPTS = Int64((seconds * Double(timeBase.den)) / Double(timeBase.num))
+        let targetPTS = Int64((seekSeconds * Double(timeBase.den)) / Double(timeBase.num))
 
         var frame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
         guard frame != nil else { return nil }
@@ -213,6 +277,16 @@ final class FrameDecodeContext: @unchecked Sendable {
             let width = mode == .thumbnail
                 ? targetWidth
                 : Self.clampedWidth(frame: f, maxSize: maxSize)
+            if isDolbyVisionNoBaseLayer {
+                let frameSAR = f.pointee.sample_aspect_ratio
+                let sar = (streamSAR.num > 1 || streamSAR.den > 1)
+                    ? streamSAR
+                    : (frameSAR.num > 0 && frameSAR.den > 0 ? frameSAR : AVRational(num: 1, den: 1))
+                if let img = DolbyVisionStillConverter.makeImage(frame: f, targetWidth: width, sar: sar) {
+                    return img
+                }
+                // No DV metadata on this frame / unsupported layout: fall through to the standard path.
+            }
             if isHDR {
                 var toned = HDRToneMapper.toneMap(frame: f, targetWidth: width, timeBase: timeBase)
                 if toned != nil {

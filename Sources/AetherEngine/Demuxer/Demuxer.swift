@@ -23,6 +23,23 @@ struct DemuxerOpenProfile: Sendable {
     /// to a single attempt: a scrub thumbnail is disposable and must fail fast
     /// rather than ride a 3-retry-times-2-URL storm (issue #27).
     var avioMaxRetries: Int
+    /// Skip the open-time `avformat_find_stream_info` pass (#87). The subtitle side demuxer
+    /// needs only `codec_id` / `codec_type`, which `avformat_open_input` already resolves from the
+    /// container header / MPEG-TS PMT; find_stream_info would then chase sparse PGS/DVB tracks to the
+    /// probe cap (they keep `has_codec_parameters` false, the #75 pattern) for nothing, landing as a
+    /// flat ~5 s startup stall on a slow remote source. The side reader runs a bounded find_stream_info
+    /// on demand only if its target subtitle stream's codec is genuinely unresolved at open.
+    var skipStreamInfo: Bool
+
+    /// Bound the open-time data connection to a finite byte range (`bytes=0-N`) instead of the
+    /// open-ended `bytes=0-` streaming request (#93 residual). Only the wedge-restart reopen sets
+    /// it: that open reads the container header plus the bounded find_stream_info probe and nothing
+    /// more (the producer seeks to the target and streams from there on its own connection), so an
+    /// open-ended full-file GET is both wasteful and, on origins that serve `bytes=0-` as a slow
+    /// dribble while answering finite ranges instantly, the whole 22 s reopen cost (device trace:
+    /// one offset=0 read, stallWaits=14/20.5 s, next to a bounded sibling range that answered in
+    /// ~300 ms). nil keeps the open-ended behaviour for every other path (playback streams from 0).
+    var boundedInitialFetch: Int64? = nil
 
     static let playback = DemuxerOpenProfile(
         probesize: 50 * 1024 * 1024,
@@ -30,7 +47,8 @@ struct DemuxerOpenProfile: Sendable {
         avioPrefetch: true,
         avioChunkSize: 4 * 1024 * 1024,
         avioRequestTimeout: 35,
-        avioMaxRetries: 3
+        avioMaxRetries: 3,
+        skipStreamInfo: false
     )
 
     static let stillExtraction = DemuxerOpenProfile(
@@ -39,7 +57,8 @@ struct DemuxerOpenProfile: Sendable {
         avioPrefetch: false,
         avioChunkSize: 1 * 1024 * 1024,
         avioRequestTimeout: 8,
-        avioMaxRetries: 1
+        avioMaxRetries: 1,
+        skipStreamInfo: false
     )
 
     /// A copy of `self` with only the open-time probe budget overridden (#68).
@@ -53,6 +72,51 @@ struct DemuxerOpenProfile: Sendable {
         if let probesize { copy.probesize = probesize }
         if let maxAnalyzeDuration { copy.maxAnalyzeDuration = maxAnalyzeDuration }
         return copy
+    }
+
+    /// Open profile for the #79 wedged-restart fresh reopen (#93 residual). The 44 s device
+    /// restart was find_stream_info re-paying the FULL playback probe budget (50 MB / 60 s)
+    /// over an already-starved link, so the reopen shrinks the budget instead of skipping the
+    /// pass. It must NOT set `skipStreamInfo`: without find_stream_info the video stream's
+    /// reorder depth stays unresolved (codecpar.video_delay == 0) and FFmpeg's generic layer
+    /// cannot reconstruct decode-order dts for matroska B-frame content. Packets then arrive
+    /// with NOPTS or presentation-ordered (dts == pts, non-monotonic) dts, and the producer's
+    /// dts repair telescopes sample durations or drops every reordered frame it cannot bump
+    /// past the dts <= pts muxer invariant: sustained video judder after every wedge recovery
+    /// while stream-copied audio stays clean (#93 post-recovery judder, device-traced 07-02).
+    /// The bounded budget resolves video_delay from the first few packets (HEVC/H.264 parser
+    /// reads it from SPS) at a small bounded read cost. Keeps the playback AVIO tuning for the
+    /// sustained pump reads that follow.
+    static let restartReopen: DemuxerOpenProfile = {
+        var profile = playback.withProbeBudget(probesize: 4 * 1024 * 1024,
+                                               maxAnalyzeDuration: 5 * 1_000_000)
+        // Bound the open connection to comfortably above the 4 MB probe budget (header + probe +
+        // margin for the AVIO buffer straddling the 4 MB boundary). The producer reconnects
+        // open-ended at the seek target immediately after, so sustained reads are untouched.
+        profile.boundedInitialFetch = 8 * 1024 * 1024
+        return profile
+    }()
+
+    /// Open profile for the embedded subtitle side-demuxer (#76, #87). `EmbeddedSubtitleDecoder`
+    /// needs only `codec_id` / `codec_type` (carried in the container header / MPEG-TS PMT,
+    /// resolved by `avformat_open_input` itself) and seeds bitmap (PGS/DVB/DVD) canvas dims
+    /// from the source video size, so the `find_stream_info` chase after sparse, never-resolving
+    /// subtitle streams is pure cost. Every PGS track keeps `has_codec_parameters` false to the
+    /// budget cap (the #75 pattern), so even the #76 5 s ceiling is paid in full on a remote URL
+    /// source, landing as a flat ~5 s startup stall when the track is selected at load (#87). So
+    /// `skipStreamInfo` opts out of the chase entirely; the side reader runs a bounded find_stream_info
+    /// on demand only if its target subtitle stream's codec is genuinely unresolved at open. The probe
+    /// ceiling still bounds that fallback pass and honors an even tighter caller budget (#68). Keeps the
+    /// playback AVIO tuning (prefetch, chunk size, per-chunk timeout): the reader does sustained paced
+    /// reads, not a one-shot still fetch.
+    static func subtitleSideDemuxer(callerProbesize: Int64?, callerMaxAnalyzeDuration: Int64?) -> DemuxerOpenProfile {
+        let probeCeiling: Int64 = 4 * 1024 * 1024
+        let analyzeCeiling: Int64 = 5 * 1_000_000
+        let probesize = min(callerProbesize ?? probeCeiling, probeCeiling)
+        let analyze = min(callerMaxAnalyzeDuration ?? analyzeCeiling, analyzeCeiling)
+        var profile = playback.withProbeBudget(probesize: probesize, maxAnalyzeDuration: analyze)
+        profile.skipStreamInfo = true
+        return profile
     }
 }
 
@@ -68,6 +132,16 @@ public final class Demuxer: @unchecked Sendable {
 
     private var avioProvider: AVIOProvider?
     private var openProfile: DemuxerOpenProfile = .playback
+
+    /// #112 round 11: whether `seekByteEstimate` has what it needs (a resolved byte size and a positive
+    /// duration). The side reader caps the timestamp-seek attempt tight when this is true, because the
+    /// verified estimate is a cheaper, bounded way to position on an index-less source.
+    func canByteEstimate(knownDuration: Double) -> Bool {
+        guard knownDuration > 0 else { return false }
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        return avioProvider?.resolvedByteSize != nil
+    }
 
     /// Number of attached-picture (cover-art) streams reclassified to ATTACHMENT before
     /// stream-info probing on the most recent open. See `reclassifyAttachedPictures`. (#75)
@@ -86,15 +160,81 @@ public final class Demuxer: @unchecked Sendable {
         (avioProvider as? AVIOReader)?.lastUnplannedReconnectAt
     }
 
+    /// Forwarded to the playback `AVIOReader` so source stall/reconnect transitions reach the engine (#85).
+    /// `didSet` re-forwards so it works whether set before or after `open()`. Set only on the playback
+    /// demuxer; the subtitle side-demuxer leaves it nil so its stalls never move `playbackPhase`. Disc /
+    /// custom providers without an `AVIOReader` simply never emit.
+    var onNetworkPhaseChanged: (@Sendable (ReaderNetworkPhase) -> Void)? {
+        didSet { (avioProvider as? AVIOReader)?.onNetworkPhaseChanged = onNetworkPhaseChanged }
+    }
+
     // MARK: - Disc titles / chapters (#67)
 
     private(set) var discTitles: [DiscTitle] = []
     private(set) var selectedDiscTitleIndex: Int = 0
 
+    /// Per-clip presentation-offset spans for a selected multi-clip Blu-ray title (empty otherwise). When
+    /// non-empty, `readPacket` and `indexedKeyframes` fold each clip's timestamps onto one contiguous
+    /// timeline so the playhead does not leap at clip boundaries (AE#105). Guarded by `accessLock`.
+    private var clipTimeline: [ClipSpan] = []
+    /// Last clip index resolved from a packet byte position; reused when a packet reports pos < 0
+    /// (reads are sequential, so the clip only advances). Guarded by `accessLock`.
+    private var lastClipIndex: Int = 0
+    /// Clip index of the previous packet READ (not the pos<0 fallback), reset to -1 on adopt and on seek.
+    /// A clip's observed base is only trusted on a clean forward crossing (`idx == lastReadClipIdx + 1`),
+    /// so a seek landing mid-clip cannot mis-anchor that clip's fold offset. AE#105.
+    private var lastReadClipIdx: Int = -1
+    /// Observed raw STC base (seconds) of clip 0's first read packet. The fold anchors every clip to this so
+    /// the folded timeline stays in clip 0's raw domain (the producer gate then zero-bases it). NaN until the
+    /// first packet is read. Guarded by `accessLock`. AE#105.
+    private var clipBase0Sec: Double = .nan
+    /// Per-clip fold offset actually applied to packets (seconds), resolved from the clip's OBSERVED raw base
+    /// the first time it is read and cached (stable across seeks). NaN = not yet resolved. Guarded by
+    /// `accessLock`. AE#105.
+    private var clipResolvedShiftSec: [Double] = []
+    /// AE#105 diag: last clip index we logged a boundary crossing for, and the last folded PTS
+    /// (seconds) seen, so a crossing can print the true raw jump against the applied offset.
+    private var diagLastLoggedClipIndex: Int = -1
+    private var diagPrevFoldedSec: Double = .nan
+
     private func adoptDiscInfo(_ info: DiscInfo) {
         discTitles = info.titles
         selectedDiscTitleIndex = info.selectedTitleIndex
+        clipTimeline = info.clipTimeline
+        lastClipIndex = 0
+        lastReadClipIdx = -1
+        clipBase0Sec = .nan
+        clipResolvedShiftSec = info.clipTimeline.isEmpty
+            ? []
+            : [0] + Array(repeating: Double.nan, count: info.clipTimeline.count - 1)
+        diagLastLoggedClipIndex = -1
+        diagPrevFoldedSec = .nan
     }
+
+    /// Predicted (MPLS-derived) seconds to subtract from a raw timestamp/index entry at byte position `pos`.
+    /// Used only by `normalizedTimestamp` for the keyframe-index hint; actual packet folding uses the
+    /// OBSERVED offset in `readPacket`. 0 when normalization is off or `pos` is in clip 0. Under `accessLock`.
+    private func clipSubtractSeconds(forPos pos: Int64) -> Double {
+        guard !clipTimeline.isEmpty else { return 0 }
+        let idx = ClipSpan.index(forPos: pos, in: clipTimeline, fallback: lastClipIndex)
+        lastClipIndex = idx
+        return clipTimeline[idx].predictedShiftSec
+    }
+
+    /// Fold a raw timestamp onto the contiguous presentation timeline given its byte position and time base.
+    /// Must be called under `accessLock`.
+    private func normalizedTimestamp(_ ts: Int64, pos: Int64, timeBase: AVRational) -> Int64 {
+        guard ts != Int64.min, !clipTimeline.isEmpty else { return ts }
+        let sub = clipSubtractSeconds(forPos: pos)
+        guard sub != 0, timeBase.num > 0, timeBase.den > 0 else { return ts }
+        let subTicks = Int64((sub * Double(timeBase.den) / Double(timeBase.num)).rounded())
+        return ts &- subTicks
+    }
+
+    /// True once a disc structure (BD/DVD/UDF) was recognized at open. Disc sources concat
+    /// MPEG-TS / VOB clips and have no EOF cue index, so the MKV cue-index prewarm seek is
+    /// useless there and a cold mid-disc range read is expensive on a remote ISO (#76).
+    var isDiscSource: Bool { !discTitles.isEmpty }
 
     /// The disc's titles mapped to the public model (empty for non-disc sources).
     func discTitleInfos() -> [TitleInfo] { discTitles.map { $0.titleInfo() } }
@@ -103,6 +243,24 @@ public final class Demuxer: @unchecked Sendable {
     /// The id of the selected title, or nil for a non-disc source.
     var selectedDiscTitleID: Int? {
         discTitles.indices.contains(selectedDiscTitleIndex) ? discTitles[selectedDiscTitleIndex].id : nil
+    }
+
+    /// Authoritative playlist/IFO duration of the selected disc title, or nil when there is no disc
+    /// title or its duration is unparsed (ticks 0). This is trusted over FFmpeg's container estimate
+    /// (see `duration`).
+    var selectedDiscTitleDurationSeconds: Double? {
+        guard discTitles.indices.contains(selectedDiscTitleIndex) else { return nil }
+        let ticks = discTitles[selectedDiscTitleIndex].durationTicks
+        return ticks > 0 ? Double(ticks) / discTickRate : nil
+    }
+
+    /// Pick the trustworthy duration for a disc-backed source. FFmpeg's mpegts estimate over
+    /// concatenated multi-clip Blu-ray m2ts with discontinuous PTS is unreliable (AE#105: a 42s title
+    /// probed as 25.5h, a 35s title as 5s), so the MPLS/IFO playlist duration wins whenever it is
+    /// present (> 0). Non-disc sources (`discTitle == nil`) keep the container estimate verbatim.
+    static func effectiveDurationSeconds(discTitle: Double?, container: Double) -> Double {
+        if let discTitle, discTitle > 0 { return discTitle }
+        return container
     }
 
     /// Open a media URL and probe its streams.
@@ -119,7 +277,7 @@ public final class Demuxer: @unchecked Sendable {
             // Route a local DVD ISO through the disc adapter (FileIOReader keeps it
             // out of RAM). Falls back to the normal local open when not a disc.
             if url.isFileURL, let fileReader = FileIOReader(url: url),
-               let discInfo = try DiscReader.wrap(fileReader, selectTitleID: selectTitleID) {
+               let discInfo = try DiscReader.wrap(fileReader, selectTitleID: selectTitleID, cacheKey: url.absoluteString) {
                 adoptDiscInfo(discInfo)
                 let bridge = CustomIOReaderBridge(reader: discInfo.reader)
                 let inputFormat = av_find_input_format(discInfo.formatHint)
@@ -156,9 +314,9 @@ public final class Demuxer: @unchecked Sendable {
     /// no filename is available. `isLive` suppresses SEEK_END that latches EOF
     /// on forward-only readers (38ad60b). AetherEngine#36: DiscReader adapts
     /// DVD/BD ISOs to VOB/MPEGTS concat streams.
-    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil) throws {
+    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil, discCacheKey: String? = nil) throws {
         self.openProfile = profile
-        if let discInfo = try DiscReader.wrap(reader, selectTitleID: selectTitleID) {
+        if let discInfo = try DiscReader.wrap(reader, selectTitleID: selectTitleID, cacheKey: discCacheKey) {
             adoptDiscInfo(discInfo)
             let bridge = CustomIOReaderBridge(reader: discInfo.reader)
             let inputFormat = av_find_input_format(discInfo.formatHint)
@@ -183,7 +341,7 @@ public final class Demuxer: @unchecked Sendable {
         // the source is not a recognizable disc, fall through to the streaming reader.
         if !isLive, Self.isDiscImageURL(url),
            let discReader = HTTPDiscIOReader(url: url, extraHeaders: extraHeaders) {
-            if let discInfo = try DiscReader.wrap(discReader, selectTitleID: selectTitleID) {
+            if let discInfo = try DiscReader.wrap(discReader, selectTitleID: selectTitleID, cacheKey: url.absoluteString) {
                 adoptDiscInfo(discInfo)
                 let bridge = CustomIOReaderBridge(reader: discInfo.reader)
                 let inputFormat = av_find_input_format(discInfo.formatHint)
@@ -199,8 +357,10 @@ public final class Demuxer: @unchecked Sendable {
             prefetchEnabled: openProfile.avioPrefetch,
             isLive: isLive,
             chunkRequestTimeout: openProfile.avioRequestTimeout,
-            chunkMaxRetries: openProfile.avioMaxRetries
+            chunkMaxRetries: openProfile.avioMaxRetries,
+            boundedInitialFetch: openProfile.boundedInitialFetch
         )
+        reader.onNetworkPhaseChanged = onNetworkPhaseChanged
         try openWithProvider(reader, isLive: isLive)
     }
 
@@ -292,12 +452,47 @@ public final class Demuxer: @unchecked Sendable {
     }
 
     private func probeStreams(_ ctx: UnsafeMutablePointer<AVFormatContext>) throws {
+        // #87: the subtitle side demuxer opts out of find_stream_info. avformat_open_input already
+        // carries codec_id / codec_type for every subtitle track (container header / PMT), and
+        // reclassifyAttachedPictures only exists to bound the find_stream_info cost, so both are skipped.
+        // The reader runs `resolveStreamInfo()` on demand if its target stream's codec is unresolved.
+        guard !openProfile.skipStreamInfo else {
+            logStreams(ctx)
+            return
+        }
         reclassifyAttachedPictures(ctx)
         let findRet = avformat_find_stream_info(ctx, nil)
         guard findRet >= 0 else {
             throw DemuxerError.streamInfoFailed(code: findRet)
         }
+        logStreams(ctx)
+    }
 
+    /// Run a bounded `avformat_find_stream_info` on an already-open context (#87). Used by the subtitle
+    /// side reader as a fallback when its target stream's codec is still unresolved after a `skipStreamInfo`
+    /// open (a container that does not declare the subtitle codec in its header). The probe budget applied
+    /// at open already caps the pass, so this stays bounded by the side demuxer's subtitle-sized ceiling.
+    func resolveStreamInfo() {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext else { return }
+        reclassifyAttachedPictures(ctx)
+        _ = avformat_find_stream_info(ctx, nil)
+    }
+
+    /// True if the stream at `index` is missing or carries no resolved codec yet (`AV_CODEC_ID_NONE`).
+    /// The side reader uses this to decide whether a `skipStreamInfo` open needs a `resolveStreamInfo()`
+    /// fallback before handing the stream to `EmbeddedSubtitleDecoder` (#87).
+    func streamCodecUnresolved(at index: Int32) -> Bool {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext, index >= 0, index < ctx.pointee.nb_streams,
+              let stream = ctx.pointee.streams[Int(index)],
+              let codecpar = stream.pointee.codecpar else { return true }
+        return codecpar.pointee.codec_id == AV_CODEC_ID_NONE
+    }
+
+    private func logStreams(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
         #if DEBUG
         EngineLog.emit("[Demuxer] Opened: \(ctx.pointee.nb_streams) streams, duration=\(ctx.pointee.duration) us", category: .demux)
         for i in 0..<Int(ctx.pointee.nb_streams) {
@@ -318,9 +513,13 @@ public final class Demuxer: @unchecked Sendable {
     }
 
     var duration: Double {
-        guard let ctx = formatContext else { return 0 }
-        let dur = ctx.pointee.duration
-        return dur > 0 ? Double(dur) / Double(AV_TIME_BASE) : 0
+        let container: Double = {
+            guard let ctx = formatContext else { return 0 }
+            let dur = ctx.pointee.duration
+            return dur > 0 ? Double(dur) / Double(AV_TIME_BASE) : 0
+        }()
+        // A disc title's MPLS/IFO duration overrides FFmpeg's unreliable mpegts estimate (AE#105).
+        return Self.effectiveDurationSeconds(discTitle: selectedDiscTitleDurationSeconds, container: container)
     }
 
     /// AVFormatContext.bit_rate in bps, or 0 if unknown. Used by
@@ -401,80 +600,38 @@ public final class Demuxer: @unchecked Sendable {
         return tracks
     }
 
-    /// Extended metadata for the primary video stream (Emby MediaStream parity in probe results).
-    /// nil when there is no video stream.
-    func videoDetailInfo() -> SourceProbe.VideoDetail? {
-        guard let ctx = formatContext else { return nil }
-        let videoIdx = videoStreamIndex
-        guard videoIdx >= 0, let stream = stream(at: videoIdx),
-              let codecpar = stream.pointee.codecpar else { return nil }
-        let par = codecpar.pointee
-
-        let profile: String? = {
-            guard par.profile != AV_PROFILE_UNKNOWN,
-                  let cstr = avcodec_profile_name(par.codec_id, par.profile)
-            else { return nil }
-            return String(cString: cstr)
-        }()
-
-        let level: Int32? = par.level != AV_LEVEL_UNKNOWN ? par.level : nil
-
-        var aspectRatio: String? = nil
-        if par.width > 0, par.height > 0 {
-            let sar = par.sample_aspect_ratio
-            var num = Int64(par.width)
-            var den = Int64(par.height)
-            if sar.num > 0, sar.den > 0 {
-                num *= Int64(sar.num)
-                den *= Int64(sar.den)
-            }
-            var reducedNum: Int32 = 0
-            var reducedDen: Int32 = 0
-            av_reduce(&reducedNum, &reducedDen, num, den, 1024)
-            if reducedNum > 0, reducedDen > 0 {
-                aspectRatio = "\(reducedNum):\(reducedDen)"
-            }
+    /// #112: PGS subtitle streams whose display sets arrive split across PES packets and need
+    /// reassembly in the SubtitlePacketStore. Only the MPEG-TS demuxer splits them (Blu-ray
+    /// authoring: PCS|WDS|PDS|ODS|END as separate PES packets, some without a PTS); Matroska
+    /// carries one complete set per packet and must NOT be assembled (converters there strip
+    /// the trailing END, which the decoder's synthetic-END flush rescues per packet).
+    /// #151: every AVMEDIA_TYPE_SUBTITLE stream index; the forward prefetcher's route + keep set.
+    func subtitleStreamIndices() -> Set<Int32> {
+        guard let ctx = formatContext else { return [] }
+        var indices: Set<Int32> = []
+        for i in 0..<Int(ctx.pointee.nb_streams) {
+            guard let stream = ctx.pointee.streams[i],
+                  let codecpar = stream.pointee.codecpar,
+                  codecpar.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE else { continue }
+            indices.insert(Int32(i))
         }
+        return indices
+    }
 
-        let isInterlaced = par.field_order != AV_FIELD_UNKNOWN
-            && par.field_order != AV_FIELD_PROGRESSIVE
-
-        func colorName(_ cstr: UnsafePointer<CChar>?) -> String? {
-            guard let cstr else { return nil }
-            let name = String(cString: cstr)
-            return (name.isEmpty || name == "unknown" || name == "unspecified") ? nil : name
+    func splitDisplaySetSubtitleStreamIndices() -> Set<Int32> {
+        guard let ctx = formatContext,
+              let formatName = ctx.pointee.iformat?.pointee.name,
+              String(cString: formatName).split(separator: ",").contains("mpegts")
+        else { return [] }
+        var indices: Set<Int32> = []
+        for i in 0..<Int(ctx.pointee.nb_streams) {
+            guard let stream = ctx.pointee.streams[i],
+                  let codecpar = stream.pointee.codecpar,
+                  codecpar.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE,
+                  codecpar.pointee.codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE else { continue }
+            indices.insert(Int32(i))
         }
-        let colorPrimaries = par.color_primaries != AVCOL_PRI_UNSPECIFIED
-            ? colorName(av_color_primaries_name(par.color_primaries)) : nil
-        let colorSpace = par.color_space != AVCOL_SPC_UNSPECIFIED
-            ? colorName(av_color_space_name(par.color_space)) : nil
-        let colorTransfer = par.color_trc != AVCOL_TRC_UNSPECIFIED
-            ? colorName(av_color_transfer_name(par.color_trc)) : nil
-
-        let pixFmt = AVPixelFormat(rawValue: par.format)
-        let pixelFormat: String? = {
-            guard pixFmt != AV_PIX_FMT_NONE, let cstr = av_get_pix_fmt_name(pixFmt) else { return nil }
-            return String(cString: cstr)
-        }()
-
-        var bitDepth = Int32(par.bits_per_raw_sample)
-        if bitDepth <= 0, pixFmt != AV_PIX_FMT_NONE, let desc = av_pix_fmt_desc_get(pixFmt) {
-            bitDepth = Int32(desc.pointee.comp.0.depth)
-        }
-
-        return SourceProbe.VideoDetail(
-            profile: profile,
-            level: level,
-            aspectRatio: aspectRatio,
-            isInterlaced: isInterlaced,
-            bitRate: max(par.bit_rate, 0),
-            overallBitRate: max(ctx.pointee.bit_rate, 0),
-            colorPrimaries: colorPrimaries,
-            colorSpace: colorSpace,
-            colorTransfer: colorTransfer,
-            bitDepth: max(bitDepth, 0),
-            pixelFormat: pixelFormat
-        )
+        return indices
     }
 
     func mediaMetadata() -> MediaMetadata {
@@ -509,6 +666,10 @@ public final class Demuxer: @unchecked Sendable {
         let codecName: String
         if let codec = avcodec_find_decoder(codecpar.pointee.codec_id) {
             codecName = String(cString: codec.pointee.name)
+        } else if let namePtr = avcodec_get_name(codecpar.pointee.codec_id) {
+            // No decoder built (e.g. eia_608): fall back to the codec-descriptor name so the track is
+            // identifiable. #77 routes in-band CEA-608/708 on this name ("eia_608").
+            codecName = String(cString: namePtr)
         } else {
             codecName = "unknown"
         }
@@ -530,29 +691,11 @@ public final class Demuxer: @unchecked Sendable {
         let isHearingImpaired = (disposition & AV_DISPOSITION_HEARING_IMPAIRED) != 0
         let isCommentary = (disposition & AV_DISPOSITION_COMMENT) != 0
         let channels = Int(codecpar.pointee.ch_layout.nb_channels)
+        let bitrate = declaredBitrate(stream: stream)
 
         // EAC3 profile 30 = JOC (Dolby Atmos on streaming). Lets UI label "Atmos".
         let isAtmos = (codecpar.pointee.codec_id == AV_CODEC_ID_EAC3)
             && codecpar.pointee.profile == 30
-
-        let codecProfile: String? = {
-            guard codecpar.pointee.profile != AV_PROFILE_UNKNOWN,
-                  let cstr = avcodec_profile_name(codecpar.pointee.codec_id, codecpar.pointee.profile)
-            else { return nil }
-            return String(cString: cstr)
-        }()
-
-        var channelLayout: String? = nil
-        if codecpar.pointee.codec_type == AVMEDIA_TYPE_AUDIO {
-            var layout = codecpar.pointee.ch_layout
-            var buf = [CChar](repeating: 0, count: 128)
-            if av_channel_layout_describe(&layout, &buf, buf.count) > 0 {
-                let described = String(cString: buf)
-                if !described.isEmpty, !described.hasPrefix("unknown") {
-                    channelLayout = described
-                }
-            }
-        }
 
         // ASS/SSA codec extradata = script header ([Script Info] + [V4+ Styles] +
         // [Events] format line). Surfaced for LoadOptions.preserveASSMarkup hosts.
@@ -574,15 +717,12 @@ public final class Demuxer: @unchecked Sendable {
             codec: codecName,
             language: language,
             channels: channels,
+            bitrate: bitrate,
             isDefault: isDefault,
             isForced: isForced,
             isHearingImpaired: isHearingImpaired,
             isCommentary: isCommentary,
             isAtmos: isAtmos,
-            codecProfile: codecProfile,
-            channelLayout: channelLayout,
-            bitRate: max(codecpar.pointee.bit_rate, 0),
-            sampleRate: max(codecpar.pointee.sample_rate, 0),
             assHeader: assHeader
         )
     }
@@ -617,10 +757,31 @@ public final class Demuxer: @unchecked Sendable {
         return fonts
     }
 
-    private func metadataValue(_ dict: OpaquePointer?, key: String) -> String? {
+    private func metadataValue(_ dict: OpaquePointer?, key: String, flags: Int32 = 0) -> String? {
         guard let dict = dict else { return nil }
-        guard let entry = av_dict_get(dict, key, nil, 0) else { return nil }
+        guard let entry = av_dict_get(dict, key, nil, flags) else { return nil }
         return String(cString: entry.pointee.value)
+    }
+
+    /// Declared per-stream bitrate in bits/second. Prefers `codecpar.bit_rate` (populated for MP4/TS);
+    /// falls back to the Matroska per-track `BPS` statistics tag that mkvmerge writes (as `BPS` or a
+    /// language-suffixed `BPS-eng`), because Matroska leaves `codecpar.bit_rate` at 0. Returns 0 when the
+    /// container declares neither, matching the "unavailable" contract of `TrackInfo.bitrate`.
+    func declaredBitrate(stream: UnsafeMutablePointer<AVStream>) -> Int64 {
+        let codecparRate = Int64(stream.pointee.codecpar.pointee.bit_rate)
+        // AV_DICT_IGNORE_SUFFIX matches `BPS-eng`/`BPS-deu` when querying `BPS`.
+        let bpsTag = metadataValue(stream.pointee.metadata, key: "BPS", flags: Int32(AV_DICT_IGNORE_SUFFIX))
+        return Self.resolveBitrate(codecparBitrate: codecparRate, bpsTag: bpsTag)
+    }
+
+    /// Pure bitrate resolution: a positive declared `codecpar.bit_rate` wins; otherwise a positive parsed
+    /// `BPS` tag; otherwise 0. Factored out so the codecpar-vs-tag precedence is unit-testable without a fixture.
+    static func resolveBitrate(codecparBitrate: Int64, bpsTag: String?) -> Int64 {
+        if codecparBitrate > 0 { return codecparBitrate }
+        if let bpsTag, let parsed = Int64(bpsTag.trimmingCharacters(in: .whitespaces)), parsed > 0 {
+            return parsed
+        }
+        return 0
     }
 
     func stream(at index: Int32) -> UnsafeMutablePointer<AVStream>? {
@@ -663,6 +824,7 @@ public final class Demuxer: @unchecked Sendable {
         }
         let count = avformat_index_get_entries_count(stream)
         guard count > 0 else { return [] }
+        let tb = stream.pointee.time_base
         var result: [Int64] = []
         result.reserveCapacity(Int(count))
         for i in 0..<count {
@@ -670,7 +832,9 @@ public final class Demuxer: @unchecked Sendable {
             // AVINDEX_KEYFRAME = 0x0001
             if entry.pointee.flags & 0x0001 != 0,
                entry.pointee.timestamp != Int64.min {
-                result.append(entry.pointee.timestamp)
+                // Fold each entry onto the contiguous timeline (multi-clip disc) so the segment plan
+                // built from these IRAP positions matches the normalized packets (AE#105).
+                result.append(normalizedTimestamp(entry.pointee.timestamp, pos: entry.pointee.pos, timeBase: tb))
             }
         }
         return result
@@ -691,6 +855,64 @@ public final class Demuxer: @unchecked Sendable {
             }
             throw DemuxerError.readFailed(code: ret)
         }
+        if !clipTimeline.isEmpty, let pkt = packet {
+            let si = Int(pkt.pointee.stream_index)
+            if si >= 0, si < Int(ctx.pointee.nb_streams), let st = ctx.pointee.streams[si] {
+                let pos = pkt.pointee.pos
+                let idx = ClipSpan.index(forPos: pos, in: clipTimeline, fallback: lastClipIndex)
+                let cleanForward = (idx == lastReadClipIdx + 1)
+                lastClipIndex = idx
+                let tb = st.pointee.time_base
+                let tbSec = (tb.num > 0 && tb.den > 0) ? Double(tb.num) / Double(tb.den) : 0
+                // Reference raw timestamp for base capture / offset resolution: prefer DTS (decode order,
+                // monotonic within a clip); fall back to PTS.
+                let rawRef = pkt.pointee.dts != Int64.min ? pkt.pointee.dts : pkt.pointee.pts
+                let rawRefSec = (rawRef != Int64.min && tbSec > 0) ? Double(rawRef) * tbSec : Double.nan
+
+                // Clip 0's observed raw base anchors the whole fold (playback starts at byte 0, so the first
+                // clip-0 packet read is its true base).
+                if idx == 0, clipBase0Sec.isNaN, rawRefSec.isFinite { clipBase0Sec = rawRefSec }
+
+                // Fold offset actually applied. Clip 0 is untouched (the producer gate zero-bases it). For a
+                // later clip, resolve once from its OBSERVED raw base minus clip 0's base minus the (small,
+                // wrap-free) MPLS presentation offset. Trust the observed base only on a clean forward
+                // crossing so a mid-clip seek cannot mis-anchor it; otherwise fall back to the predicted
+                // offset without caching, so a subsequent clean crossing still resolves it correctly.
+                var shift = 0.0
+                var resolvedNow = false
+                var usedObserved = false
+                if idx > 0 {
+                    let cached = idx < clipResolvedShiftSec.count ? clipResolvedShiftSec[idx] : 0
+                    if cached.isFinite {
+                        shift = cached
+                    } else if cleanForward, clipBase0Sec.isFinite, rawRefSec.isFinite {
+                        shift = ClipFold.offsetSeconds(observedBaseSec: rawRefSec, base0Sec: clipBase0Sec,
+                                                       cumulativeBeforeSec: clipTimeline[idx].cumulativeBeforeSec)
+                        if idx < clipResolvedShiftSec.count { clipResolvedShiftSec[idx] = shift }
+                        resolvedNow = true
+                        usedObserved = true
+                    } else {
+                        shift = clipTimeline[idx].predictedShiftSec
+                    }
+                }
+                if shift != 0, tbSec > 0 {
+                    let subTicks = Int64((shift / tbSec).rounded())
+                    if pkt.pointee.pts != Int64.min { pkt.pointee.pts &-= subTicks }
+                    if pkt.pointee.dts != Int64.min { pkt.pointee.dts &-= subTicks }
+                }
+                // AE#105 diag: print each clip-boundary crossing and each first-time offset resolution so the
+                // observed raw base can be compared against the applied offset.
+                if idx != diagLastLoggedClipIndex || resolvedNow {
+                    diagLastLoggedClipIndex = idx
+                    let foldedSec = (pkt.pointee.dts != Int64.min && tbSec > 0) ? Double(pkt.pointee.dts) * tbSec : Double.nan
+                    EngineLog.emit("[Demuxer] AE#105 clip -> idx=\(idx) stream=\(si) clean=\(cleanForward) rawBaseSec=\(String(format: "%.3f", rawRefSec)) base0=\(String(format: "%.3f", clipBase0Sec)) cumBefore=\(String(format: "%.3f", clipTimeline[idx].cumulativeBeforeSec)) predicted=\(String(format: "%.3f", clipTimeline[idx].predictedShiftSec)) applied=\(String(format: "%.3f", shift))s obs=\(usedObserved) foldedDts=\(String(format: "%.3f", foldedSec)) prevFolded=\(String(format: "%.3f", diagPrevFoldedSec))", category: .demux)
+                }
+                if pkt.pointee.dts != Int64.min, tbSec > 0 {
+                    diagPrevFoldedSec = Double(pkt.pointee.dts) * tbSec
+                }
+                lastReadClipIdx = idx
+            }
+        }
         return packet
     }
 
@@ -708,6 +930,19 @@ public final class Demuxer: @unchecked Sendable {
             #endif
         }
         avformat_flush(ctx)  // prevents assertion failures in matroskadec.c
+        lastReadClipIdx = -1  // AE#105: post-seek reads may land mid-clip; require a fresh clean crossing
+    }
+
+    /// #112 round 10: latched by the side reader once a timestamp positioning seek timed out or failed on this
+    /// container (index-less MPEG-TS: read_timestamp binary search is either wedged or broken). Later re-arms on
+    /// a reused demuxer skip straight to the byte estimate instead of paying the seek budget per positioning.
+    /// Binary lockout, never re-armed for the demuxer's lifetime.
+    private(set) var timestampSeekUnreliable = false
+
+    func markTimestampSeekUnreliable() {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        timestampSeekUnreliable = true
     }
 
     /// Seek with AVIO read deadline. Returns true if completed; false if aborted.
@@ -719,16 +954,216 @@ public final class Demuxer: @unchecked Sendable {
         accessLock.lock()
         defer { accessLock.unlock() }
         guard let ctx = formatContext else { return false }
-        let reader = avioProvider as? AVIOReader
-        reader?.beginReadDeadline(secondsFromNow: timeout)
-        defer { reader?.endReadDeadline() }
+        // #112 round 9: the deadline lives on the provider protocol. Casting to AVIOReader here left a
+        // disc-adapter source (CustomIOReaderBridge over HTTPDiscIOReader) unbounded: one positioning
+        // seek on a remote ISO sat wedged ~230 s and every later re-arm queued behind it.
+        avioProvider?.beginReadDeadline(secondsFromNow: timeout)
+        defer { avioProvider?.endReadDeadline() }
         let timestamp = Int64(seconds * Double(AV_TIME_BASE))
         let ret = avformat_seek_file(ctx, -1, Int64.min, timestamp, Int64.max, 0)
         avformat_flush(ctx)
+        lastReadClipIdx = -1  // AE#105: post-seek reads may land mid-clip; require a fresh clean crossing
         // matroska may return success with a partial index after abort; deadline flag
         // is authoritative, not ret.
-        let capped = reader?.readDeadlineFired ?? false
+        let capped = avioProvider?.readDeadlineFired ?? false
         return ret >= 0 && !capped
+    }
+
+    /// #112 round 8/10: byte-position seek for an index-less container. On a remote MPEG-TS with no index, a
+    /// timestamp `avformat_seek_file` binary-searches via read_timestamp: dozens of remote range reads, each
+    /// able to ride a starved connection's full timeout while the video pipeline competes for the origin
+    /// (device: the subtitle side reader sat in one seek for minutes and every later re-arm queued behind it).
+    /// Round 10: the estimate maps `target` onto the byte axis on the FILE-RELATIVE time axis. A Blu-ray
+    /// title's bytes cover source times [startOrigin, startOrigin + duration] (600 s origin on the reporter's
+    /// disc); mapping the absolute source PTS landed 227 s PAST the target, and the forward-only read loop
+    /// parked ahead of the playhead with nothing to show. The landing is now verified by probing the first
+    /// packet PTS and corrected proportionally (calibrated by the landing itself, at most
+    /// `byteEstimateMaxCorrections` probes), all under one read deadline. Returns false without touching the
+    /// position when size or duration is unknown.
+    @discardableResult
+    func seekByteEstimate(to seconds: Double, knownDuration: Double, timeout: TimeInterval = 8.0) -> Bool {
+        let origin = resolvedSourceStartOrigin
+        let size: Int64? = {
+            accessLock.lock()
+            defer { accessLock.unlock() }
+            return avioProvider?.resolvedByteSize
+        }()
+        guard let size,
+              var byteTarget = Self.byteEstimateTarget(
+                  fileSize: size, duration: knownDuration, target: seconds, startOrigin: origin)
+        else { return false }
+        avioProvider?.beginReadDeadline(secondsFromNow: timeout)
+        defer { avioProvider?.endReadDeadline() }
+        var attempt = 0
+        var landedLog = "unverified"
+        while true {
+            guard byteSeek(to: byteTarget) else { return false }
+            guard avioProvider?.readDeadlineFired != true,
+                  let landed = probeLandedSeconds()
+            else { break }  // cannot verify (deadline / no PTS in reach): keep the estimate as-is
+            landedLog = String(format: "%.2f", landed) + "s"
+            let decision = Self.byteEstimateCorrection(
+                landed: landed, target: seconds, startOrigin: origin, duration: knownDuration,
+                fileSize: size, currentByte: byteTarget, attempt: attempt)
+            switch decision {
+            case .accept:
+                // Rewind the probe reads so the caller's read loop starts at the accepted landing.
+                _ = byteSeek(to: byteTarget)
+                EngineLog.emit(
+                    "[Demuxer] byte-estimate landed \(landedLog) for target "
+                    + "\(String(format: "%.2f", seconds))s (origin \(String(format: "%.2f", origin))s, "
+                    + "\(attempt) correction(s))",
+                    category: .demux)
+                return true
+            case .probe(let next):
+                byteTarget = next
+                attempt += 1
+            }
+        }
+        EngineLog.emit(
+            "[Demuxer] byte-estimate accepted \(landedLog) for target \(String(format: "%.2f", seconds))s "
+            + "(origin \(String(format: "%.2f", origin))s, deadline/probe exhausted after \(attempt) correction(s))",
+            category: .demux)
+        return byteSeek(to: byteTarget)
+    }
+
+    /// #112 round 8/10: byte offset for `seekByteEstimate`. `startOrigin` is the source PTS of the file's first
+    /// byte (Blu-ray titles do not start at 0); `earlyBiasSeconds` shifts the landing a fixed number of seconds
+    /// earlier so bitrate variance around the target biases toward landing BEFORE the playhead, never past it.
+    /// (Round 8 used a fraction-of-file bias: 5% of a 2 h title is 375 s of remote forward read.)
+    nonisolated static func byteEstimateTarget(
+        fileSize: Int64, duration: Double, target: Double,
+        startOrigin: Double = 0, earlyBiasSeconds: Double = 12.0
+    ) -> Int64? {
+        guard fileSize > 0, duration > 0, target >= 0 else { return nil }
+        let fraction = min(1.0, max(0.0, (target - startOrigin - earlyBiasSeconds) / duration))
+        return Int64(Double(fileSize) * fraction)
+    }
+
+    /// Landing verdict for one byte-estimate probe (#112 round 10).
+    enum ByteProbeDecision: Equatable {
+        case accept
+        case probe(Int64)
+    }
+
+    /// A late landing is unrecoverable for the forward-only side reader; a far-early landing wastes minutes of
+    /// remote forward read. Both re-probe with the slope calibrated by the landing itself: `currentByte` covers
+    /// `landed - startOrigin` seconds of media, so the corrected byte is proportional on the file-relative axis.
+    nonisolated static let byteEstimateMaxCorrections = 2
+    nonisolated static let byteEstimateAcceptEarlyWindowSeconds = 180.0
+    nonisolated static func byteEstimateCorrection(
+        landed: Double, target: Double, startOrigin: Double, duration: Double,
+        fileSize: Int64, currentByte: Int64, attempt: Int, earlyBiasSeconds: Double = 12.0
+    ) -> ByteProbeDecision {
+        guard attempt < byteEstimateMaxCorrections, fileSize > 0, currentByte > 0 else { return .accept }
+        let landedRel = landed - startOrigin
+        let targetRel = target - startOrigin - earlyBiasSeconds
+        guard landedRel > 1.0, targetRel > 0 else { return .accept }
+        let late = landed > target
+        let farEarly = landed < target - byteEstimateAcceptEarlyWindowSeconds
+        guard late || farEarly else { return .accept }
+        let corrected = min(fileSize, max(0, Int64(Double(currentByte) * (targetRel / landedRel))))
+        guard corrected != currentByte else { return .accept }
+        return .probe(corrected)
+    }
+
+    /// Source PTS of the file's first byte, for the byte-estimate axis (#112 round 10). The reporter's remote
+    /// ISO reports format.start_time as NOPTS while the video stream carries start_time 54000000 (600 s) in
+    /// 1/90000, so the stream start backs up the format-level value.
+    nonisolated static func sourceStartOrigin(
+        formatStartUs: Int64, videoStreamStart: Int64, videoTimeBaseNum: Int32, videoTimeBaseDen: Int32
+    ) -> Double {
+        if formatStartUs != Int64.min, formatStartUs >= 0 {
+            return Double(formatStartUs) / 1_000_000
+        }
+        if videoStreamStart != Int64.min, videoStreamStart >= 0, videoTimeBaseNum > 0, videoTimeBaseDen > 0 {
+            return Double(videoStreamStart) * Double(videoTimeBaseNum) / Double(videoTimeBaseDen)
+        }
+        return 0
+    }
+
+    /// `sourceStartOrigin` resolved from this demuxer's own metadata.
+    var resolvedSourceStartOrigin: Double {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext else { return 0 }
+        var videoStart = Int64.min
+        var tbNum: Int32 = 0
+        var tbDen: Int32 = 0
+        let vIdx = max(-1, av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0))
+        if vIdx >= 0, vIdx < Int32(ctx.pointee.nb_streams), let st = ctx.pointee.streams[Int(vIdx)] {
+            videoStart = st.pointee.start_time
+            tbNum = st.pointee.time_base.num
+            tbDen = st.pointee.time_base.den
+        }
+        return Self.sourceStartOrigin(
+            formatStartUs: ctx.pointee.start_time, videoStreamStart: videoStart,
+            videoTimeBaseNum: tbNum, videoTimeBaseDen: tbDen)
+    }
+
+    /// One AVSEEK_FLAG_BYTE positioning seek + flush. Shared by the estimate probe loop.
+    private func byteSeek(to byteTarget: Int64) -> Bool {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext else { return false }
+        let ret = avformat_seek_file(ctx, -1, Int64.min, byteTarget, Int64.max, AVSEEK_FLAG_BYTE)
+        avformat_flush(ctx)
+        lastReadClipIdx = -1  // AE#105: post-seek reads may land mid-clip; require a fresh clean crossing
+        return ret >= 0
+    }
+
+    /// First packet PTS (seconds, folded source axis) after a byte-estimate landing. The side reader has every
+    /// stream but its own subtitle discarded (#104), and subtitle packets are sparse; the video stream is
+    /// temporarily re-enabled so the probe resolves within a few packets, then its discard is restored.
+    private func probeLandedSeconds() -> Double? {
+        let videoIndex: Int32 = {
+            accessLock.lock()
+            defer { accessLock.unlock() }
+            guard let ctx = formatContext else { return -1 }
+            return max(-1, av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0))
+        }()
+        let restoreDiscard = setStreamDiscardForProbe(index: videoIndex)
+        defer { if restoreDiscard { setStreamDiscard(index: videoIndex, discard: AVDISCARD_ALL) } }
+        for _ in 0..<128 {
+            guard let pkt = try? readPacket() else { return nil }
+            var packet: UnsafeMutablePointer<AVPacket>? = pkt
+            defer { trackedPacketFree(&packet) }
+            let ts = pkt.pointee.pts != Int64.min ? pkt.pointee.pts : pkt.pointee.dts
+            guard ts != Int64.min else { continue }
+            let seconds: Double? = {
+                accessLock.lock()
+                defer { accessLock.unlock() }
+                guard let ctx = formatContext,
+                      pkt.pointee.stream_index >= 0,
+                      pkt.pointee.stream_index < Int32(ctx.pointee.nb_streams),
+                      let st = ctx.pointee.streams[Int(pkt.pointee.stream_index)]
+                else { return nil }
+                let tb = st.pointee.time_base
+                guard tb.num > 0, tb.den > 0 else { return nil }
+                return Double(ts) * Double(tb.num) / Double(tb.den)
+            }()
+            if let seconds { return seconds }
+        }
+        return nil
+    }
+
+    /// Re-enables a discarded probe stream. Returns true if it flipped the discard (caller restores it).
+    private func setStreamDiscardForProbe(index: Int32) -> Bool {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext, index >= 0, index < Int32(ctx.pointee.nb_streams),
+              let st = ctx.pointee.streams[Int(index)], st.pointee.discard == AVDISCARD_ALL
+        else { return false }
+        st.pointee.discard = AVDISCARD_DEFAULT
+        return true
+    }
+
+    private func setStreamDiscard(index: Int32, discard: AVDiscard) {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext, index >= 0, index < Int32(ctx.pointee.nb_streams),
+              let st = ctx.pointee.streams[Int(index)] else { return }
+        st.pointee.discard = discard
     }
 
     /// Arm a wall-clock read deadline on the AVIO reader so a stalled HTTP read
@@ -736,12 +1171,12 @@ public final class Demuxer: @unchecked Sendable {
     /// extraction so a disposable scrub thumbnail bounds its decode and never freezes
     /// the serial decode queue (issue #27). No-op for file:// / custom sources.
     func beginReadDeadline(secondsFromNow seconds: TimeInterval) {
-        (avioProvider as? AVIOReader)?.beginReadDeadline(secondsFromNow: seconds)
+        avioProvider?.beginReadDeadline(secondsFromNow: seconds)
     }
 
     /// Disarm the read deadline armed by `beginReadDeadline`.
     func endReadDeadline() {
-        (avioProvider as? AVIOReader)?.endReadDeadline()
+        avioProvider?.endReadDeadline()
     }
 
     /// Fast lock-free unblock: AVIO read callback returns -1, av_read_frame returns

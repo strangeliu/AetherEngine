@@ -8,9 +8,32 @@ import CoreVideo
 /// Includes a small reorder buffer (4 frames) to handle B-frame decode
 /// order from VTDecompressionSession. Frames are sorted by PTS before
 /// being enqueued to the display layer in strict presentation order.
+/// Which display-layer flush operation a flush request maps to. Split out of SampleBufferRenderer.flush()
+/// as a pure value so the seek-holds-frame contract (issue #90) is testable without a live
+/// AVSampleBufferDisplayLayer.
+enum DisplayFlushOp: Equatable {
+    /// tvOS 18+/iOS 18+/macOS 15+: AVSampleBufferVideoRenderer.flush(removingDisplayedImage:).
+    case rendererFlush(removingDisplayedImage: Bool)
+    /// Legacy AVSampleBufferDisplayLayer.flushAndRemoveImage(), clears the visible frame.
+    case removeImage
+    /// Legacy AVSampleBufferDisplayLayer.flush(), keeps the last frame on screen (hold through seek).
+    case holdImage
+
+    static func resolve(removingDisplayedImage: Bool, modernRenderer: Bool) -> DisplayFlushOp {
+        if modernRenderer {
+            return .rendererFlush(removingDisplayedImage: removingDisplayedImage)
+        }
+        return removingDisplayedImage ? .removeImage : .holdImage
+    }
+}
+
 final class SampleBufferRenderer: @unchecked Sendable {
 
     private(set) var displayLayer: AVSampleBufferDisplayLayer
+
+    /// SW-PiP Phase C: composites active subtitle cues into frames while PiP is active (the system
+    /// window renders only this layer, the host overlay cannot reach it).
+    let subtitleCompositor = SubtitleFrameCompositor()
 
     /// B-frame reorder buffer (4 frames): collects decoder output, flushes to display layer in ascending PTS order. Third tuple slot carries per-frame HDR10+ T.35 SEI bytes, paired through the reorder to kCMSampleAttachmentKey_HDR10PlusPerFrameData.
     private let reorderLock = NSLock()
@@ -20,18 +43,20 @@ final class SampleBufferRenderer: @unchecked Sendable {
     /// Drop frames before this PTS after a seek (prevents keyframe-to-target fast-forward). Cleared after the first passing frame.
     private var skipUntilPTS: CMTime?
 
-    /// Cached CMVideoFormatDescription keyed by dimensions + pixel format + colorimetry. CMVideoFormatDescriptionCreateForImageBuffer snapshots color attachments at creation, so a mid-stream colorimetry change at same dimensions must invalidate the cache. Guarded by reorderLock; nil'd by flush().
+    /// Cached CMVideoFormatDescription keyed by dimensions + pixel format + colorimetry + pixel aspect ratio. CMVideoFormatDescriptionCreateForImageBuffer snapshots color AND aspect attachments at creation, so a mid-stream change at same dimensions must invalidate the cache; a PAR-less first frame froze a PAR-less description for the whole stream and collapsed anamorphic content to coded dimensions (#177). Guarded by reorderLock; nil'd by flush().
     private var cachedFormatDesc: CMVideoFormatDescription?
     private var cachedFormatKey: FormatDescriptionKey?
 
     /// Cache key for cachedFormatDesc. Colorimetry fields are Strings (not CF references) so the struct stays Equatable without CF identity traps.
-    private struct FormatDescriptionKey: Equatable {
+    struct FormatDescriptionKey: Equatable {
         var width: Int
         var height: Int
         var pixelFormat: OSType
         var primaries: String?
         var transfer: String?
         var matrix: String?
+        var parH: Int?
+        var parV: Int?
     }
 
     private var loggedLayerFailed = false
@@ -135,8 +160,10 @@ final class SampleBufferRenderer: @unchecked Sendable {
         reorderLock.unlock()
     }
 
-    /// Discard all buffered and displayed frames (seek/stop). Clears the currently visible frame immediately.
-    func flush() {
+    /// Discard all buffered frames. `removingDisplayedImage: true` (stop/teardown) also clears the visible
+    /// frame; `false` (seek) holds the last frame on screen until the post-seek frame is enqueued, so a seek
+    /// doesn't flash black between the old and new positions (matches the hardware path's hold-last-frame).
+    func flush(removingDisplayedImage: Bool = true) {
         reorderLock.lock()
         reorderBuffer.removeAll()
         // Invalidate the format description cache; the next load() may open a stream with different colorimetry at the same resolution.
@@ -144,10 +171,17 @@ final class SampleBufferRenderer: @unchecked Sendable {
         cachedFormatKey = nil
         reorderLock.unlock()
 
-        if #available(tvOS 18.0, iOS 18.0, macOS 15.0, *) {
-            displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true) { }
-        } else {
+        let modern: Bool
+        if #available(tvOS 18.0, iOS 18.0, macOS 15.0, *) { modern = true } else { modern = false }
+        switch DisplayFlushOp.resolve(removingDisplayedImage: removingDisplayedImage, modernRenderer: modern) {
+        case .rendererFlush(let remove):
+            if #available(tvOS 18.0, iOS 18.0, macOS 15.0, *) {
+                displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: remove) { }
+            }
+        case .removeImage:
             displayLayer.flushAndRemoveImage()
+        case .holdImage:
+            displayLayer.flush()
         }
     }
 
@@ -166,7 +200,8 @@ final class SampleBufferRenderer: @unchecked Sendable {
     // MARK: - Internal
 
     private func flushFrame(pixelBuffer: CVPixelBuffer, pts: CMTime, hdr10PlusData: Data?) {
-        guard let sampleBuffer = createSampleBuffer(from: pixelBuffer, pts: pts) else {
+        let outputBuffer = subtitleCompositor.composite(pixelBuffer, ptsSeconds: pts.seconds)
+        guard let sampleBuffer = createSampleBuffer(from: outputBuffer, pts: pts) else {
             return
         }
         // HDR10+ attachment overrides any payload baked into the bitstream (VT may strip per-frame SEI on decode).
@@ -213,15 +248,19 @@ final class SampleBufferRenderer: @unchecked Sendable {
         }
     }
 
-    private func createSampleBuffer(from pixelBuffer: CVPixelBuffer, pts: CMTime) -> CMSampleBuffer? {
+    /// Internal (not private) for #177 regression tests: the PAR-keyed cache behavior is the fix.
+    func createSampleBuffer(from pixelBuffer: CVPixelBuffer, pts: CMTime) -> CMSampleBuffer? {
         // Cache hit avoids CMVideoFormatDescriptionCreateForImageBuffer allocation + CF refcount churn on every frame.
+        let par = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferPixelAspectRatioKey, nil) as? NSDictionary
         let key = FormatDescriptionKey(
             width: CVPixelBufferGetWidth(pixelBuffer),
             height: CVPixelBufferGetHeight(pixelBuffer),
             pixelFormat: CVPixelBufferGetPixelFormatType(pixelBuffer),
             primaries: CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) as? String,
             transfer: CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) as? String,
-            matrix: CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+            matrix: CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String,
+            parH: (par?[kCVImageBufferPixelAspectRatioHorizontalSpacingKey] as? NSNumber)?.intValue,
+            parV: (par?[kCVImageBufferPixelAspectRatioVerticalSpacingKey] as? NSNumber)?.intValue
         )
 
         // Guarded by reorderLock: flush() nils the cache from other threads.

@@ -51,7 +51,7 @@ extension AetherEngine {
         var detectedCodecID: AVCodecID = AV_CODEC_ID_NONE
         var width: Int32 = 0
         var height: Int32 = 0
-        var dvProfile: Int32? = nil
+        var dvProfileNum: Int? = nil
         let videoIdx = demuxer.videoStreamIndex
         if videoIdx >= 0, let stream = demuxer.stream(at: videoIdx) {
             detectedFormat = Self.detectVideoFormat(stream: stream)
@@ -59,7 +59,7 @@ extension AetherEngine {
             detectedCodecID = stream.pointee.codecpar.pointee.codec_id
             width = stream.pointee.codecpar.pointee.width
             height = stream.pointee.codecpar.pointee.height
-            dvProfile = Self.dolbyVisionProfile(stream: stream)
+            dvProfileNum = Self.dvProfile(stream: stream)
         }
         let codecName: String? = {
             guard detectedCodecID != AV_CODEC_ID_NONE,
@@ -83,8 +83,7 @@ extension AetherEngine {
             videoHeight: height,
             videoFrameRate: snappedRate,
             isDolbyVision: detectedFormat == .dolbyVision,
-            dolbyVisionProfile: dvProfile,
-            videoDetail: demuxer.videoDetailInfo(),
+            dvProfile: dvProfileNum,
             audioTracks: demuxer.audioTrackInfos(),
             subtitleTracks: demuxer.subtitleTrackInfos(),
             metadata: demuxer.mediaMetadata(),
@@ -103,7 +102,29 @@ extension AetherEngine {
         let demuxer = Demuxer()
         try demuxer.open(url: url, extraHeaders: options.httpHeaders)
         defer { demuxer.close() }
+        return try swDecodeProbeRun(demuxer: demuxer, maxPackets: maxPackets)
+    }
 
+    /// SW-decode an in-memory media blob (e.g. an HLS `init.mp4` + one fMP4 segment concatenation) with a
+    /// fresh decoder and no render target. Used by `aetherctl segverify` to test whether one segment is
+    /// independently decodable: `framesDecoded == 0` means the blob carries no usable IRAP to start from
+    /// (the #92 open-GOP defect, where the segment's IRAP landed in the previous segment).
+    public nonisolated static func swDecodeProbe(
+        data: Data,
+        formatHint: String? = "mp4",
+        maxPackets: Int = 200,
+        options: LoadOptions = .init()
+    ) throws -> SoftwareDecodeProbeResult {
+        let demuxer = Demuxer()
+        try demuxer.open(reader: DataIOReader(data: data), formatHint: formatHint)
+        defer { demuxer.close() }
+        return try swDecodeProbeRun(demuxer: demuxer, maxPackets: maxPackets)
+    }
+
+    private nonisolated static func swDecodeProbeRun(
+        demuxer: Demuxer,
+        maxPackets: Int
+    ) throws -> SoftwareDecodeProbeResult {
         let videoIdx = demuxer.videoStreamIndex
         guard videoIdx >= 0, let stream = demuxer.stream(at: videoIdx) else {
             throw AetherEngineError.noVideoStream
@@ -118,6 +139,8 @@ extension AetherEngine {
         let height = stream.pointee.codecpar.pointee.height
 
         let decoder = SoftwareVideoDecoder()
+        // Probe decodes a handful of frames and throws them away: no Metal pipeline for that.
+        decoder.deinterlaceConfig = DeinterlaceConfig(mode: .software)
         // Class for captured-by-reference mutable accumulators; the onFrame closure fires SYNCHRONOUSLY on this same
         // thread inside avcodec_send_packet / receive_frame (the probe drives decode inline, no demux thread). The
         // DecodedFrameHandler is @Sendable for the off-actor playback path, so this single-threaded capture is an
@@ -209,9 +232,34 @@ extension AetherEngine {
         )
     }
 
-    /// Pure, nonisolated, and unit-testable: audio-only path when the host requested it OR the probe found no video stream.
-    nonisolated static func shouldUseAudioOnlyPath(audioOnlyRequested: Bool, hasVideoStream: Bool) -> Bool {
-        audioOnlyRequested || !hasVideoStream
+    /// Pure, nonisolated, and unit-testable: audio-only path when the host requested it OR a *successful* probe
+    /// genuinely found no video stream.
+    ///
+    /// A failed probe (`probeOpened == false`) must NOT route here. probeOpened false means we never looked, not
+    /// that there is no video; conflating the two silently degrades a real video file to the audio-only backend
+    /// when the open-time probe loses to a transient origin 429 (#78). On probe failure the caller falls through
+    /// to the native path so HLSVideoEngine reopens and discovers the stream (it demonstrably can).
+    nonisolated static func shouldUseAudioOnlyPath(audioOnlyRequested: Bool, probeOpened: Bool, hasVideoStream: Bool) -> Bool {
+        if audioOnlyRequested { return true }
+        return probeOpened && !hasVideoStream
+    }
+
+    /// What load() does about the previous session's display criteria once routing is known.
+    ///
+    /// The load seam preserves the criteria through stopInternal (a nil write bounces the panel through
+    /// SDR before apply() re-negotiates the same mode, #128). That moves the cleanup decision here:
+    enum LoadDisplayCriteriaAction {
+        /// Engine-writer video path: apply() overwrites the preserved criteria in place, single handshake.
+        case applyFresh
+        /// No engine apply() this session (audio-only, or an AVKit-sole-writer host): clear a criteria a
+        /// previous session left applied, so it can't keep the panel in DV/HDR under music playback or
+        /// fight AVKit's own write. `DisplayCriteriaController.reset()` stays didApply-gated, so this is
+        /// a no-op for hosts that never route criteria through the engine.
+        case clearStale
+    }
+
+    nonisolated static func loadDisplayCriteriaAction(suppressDisplayCriteria: Bool, audioOnlyPath: Bool) -> LoadDisplayCriteriaAction {
+        (suppressDisplayCriteria || audioOnlyPath) ? .clearStale : .applyFresh
     }
 
     /// Whitelist (not blacklist) of AVPlayer-native audio codecs: AAC, MP3, MP2, ALAC, AC-3/E-AC-3, LPCM, FLAC (native since iOS/tvOS 11). Anything else falls back to `AudioPlaybackHost` (FFmpeg).
@@ -311,6 +359,14 @@ extension AetherEngine {
             .contains(where: { c.contains($0) })
     }
 
+    /// True when the codec is an in-band CEA-608/708 caption track (`eia_608` / QuickTime `c608`). These
+    /// have no FFmpeg decoder, so they bypass the side-demuxer `EmbeddedSubtitleDecoder` and are served by
+    /// the producer CC tap, which parses their `cc_data` directly. (#77)
+    nonisolated static func isEmbeddedClosedCaptionCodec(_ codec: String) -> Bool {
+        let c = codec.lowercased()
+        return c == "eia_608" || c == "eia_708" || c == "cea708" || c == "cea_708"
+    }
+
     /// Case-insensitive language match across ISO 639-1 / 639-2 (B and T) / English name, e.g.
     /// `"en" == "eng" == "english"`, `"de" == "deu" == "ger"`. Empty / nil track language never matches.
     /// Shared by audio (#72) and subtitle (#73) language selection. Pure and unit-tested.
@@ -401,26 +457,6 @@ extension AetherEngine {
         return caps.supportsHDR10 ? .hdr10 : .sdr
     }
 
-    /// `dv_profile` from the stream's `AVDOVIDecoderConfigurationRecord` side data. nil when the stream carries no DOVI configuration.
-    private nonisolated static func dolbyVisionProfile(stream: UnsafeMutablePointer<AVStream>) -> Int32? {
-        let nb = Int(stream.pointee.codecpar.pointee.nb_coded_side_data)
-        guard nb > 0, let sideData = stream.pointee.codecpar.pointee.coded_side_data else {
-            return nil
-        }
-        for i in 0..<nb {
-            let item = sideData[i]
-            guard item.type == AV_PKT_DATA_DOVI_CONF else { continue }
-            guard let raw = item.data,
-                  item.size >= MemoryLayout<AVDOVIDecoderConfigurationRecord>.size
-            else { continue }
-            return raw.withMemoryRebound(
-                to: AVDOVIDecoderConfigurationRecord.self,
-                capacity: 1
-            ) { Int32($0.pointee.dv_profile) }
-        }
-        return nil
-    }
-
     private nonisolated static func streamHasDV(stream: UnsafeMutablePointer<AVStream>) -> Bool {
         let nb = Int(stream.pointee.codecpar.pointee.nb_coded_side_data)
         guard nb > 0, let sideData = stream.pointee.codecpar.pointee.coded_side_data else {
@@ -432,6 +468,27 @@ extension AetherEngine {
             }
         }
         return false
+    }
+
+    /// Dolby Vision profile number (5, 7, 8, 10) from the dvcC/dvvC configuration record; nil when the stream carries no DV side-data. Same record `CodecRoutePolicy` reads for routing.
+    nonisolated static func dvProfile(stream: UnsafeMutablePointer<AVStream>) -> Int? {
+        dvConfig(stream: stream)?.profile
+    }
+
+    /// Profile + base-layer signal compatibility ID from the dvcC/dvvC record (compat 0 = IPT-only, no
+    /// compatible base layer). nil when the stream carries no DV side-data.
+    nonisolated static func dvConfig(stream: UnsafeMutablePointer<AVStream>) -> (profile: Int, blCompatID: Int)? {
+        let nb = Int(stream.pointee.codecpar.pointee.nb_coded_side_data)
+        guard nb > 0, let sideData = stream.pointee.codecpar.pointee.coded_side_data else {
+            return nil
+        }
+        for i in 0..<nb {
+            let item = sideData[i]
+            guard item.type == AV_PKT_DATA_DOVI_CONF, let raw = item.data, item.size >= 8 else { continue }
+            let record = raw.withMemoryRebound(to: AVDOVIDecoderConfigurationRecord.self, capacity: 1) { $0.pointee }
+            return (Int(record.dv_profile), Int(record.dv_bl_signal_compatibility_id))
+        }
+        return nil
     }
 
     nonisolated static func detectFrameRate(stream: UnsafeMutablePointer<AVStream>) -> Double? {

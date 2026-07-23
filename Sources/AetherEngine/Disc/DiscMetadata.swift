@@ -46,19 +46,78 @@ struct DiscTitle: Sendable, Equatable {
     let chapters: [DiscChapter]
     /// Blu-ray: the m2ts clip basenames to concatenate for this title (exactly one of the resolution keys is set).
     let bdClipIDs: [String]?
+    /// Blu-ray: per-clip amount to SUBTRACT from a raw source timestamp, 45 kHz ticks, parallel to `bdClipIDs`.
+    /// Each m2ts clip carries its own STC, so a multi-clip title's concatenated source jumps at every clip
+    /// boundary. Subtracting this per-clip offset folds every clip onto one contiguous presentation timeline
+    /// that continues from clip 0 (whose offset is always 0, so the plan/anchor/seeks stay untouched). See
+    /// `Demuxer.readPacket` normalization and AE#105.
+    let bdClipSubtractTicks: [Int64]?
+    /// Blu-ray: per-clip presentation offset (sum of earlier clips' OUT-IN durations), 45 kHz ticks,
+    /// parallel to `bdClipIDs`. Small and wrap-free, so the demuxer folds each clip using its observed raw
+    /// STC base plus this, instead of the wrap-prone `inTime` in `bdClipSubtractTicks`. See AE#105.
+    let bdClipCumulativeBeforeTicks: [UInt64]?
     /// DVD: the title-set number whose VOBs back this title.
     let dvdVTSN: Int?
     /// DVD: the title number within its VTS.
     let dvdTitleNumber: Int?
 
     init(id: Int, durationTicks: UInt64, chapters: [DiscChapter] = [],
-         bdClipIDs: [String]? = nil, dvdVTSN: Int? = nil, dvdTitleNumber: Int? = nil) {
+         bdClipIDs: [String]? = nil, bdClipSubtractTicks: [Int64]? = nil,
+         bdClipCumulativeBeforeTicks: [UInt64]? = nil,
+         dvdVTSN: Int? = nil, dvdTitleNumber: Int? = nil) {
         self.id = id
         self.durationTicks = durationTicks
         self.chapters = chapters
         self.bdClipIDs = bdClipIDs
+        self.bdClipSubtractTicks = bdClipSubtractTicks
+        self.bdClipCumulativeBeforeTicks = bdClipCumulativeBeforeTicks
         self.dvdVTSN = dvdVTSN
         self.dvdTitleNumber = dvdTitleNumber
+    }
+}
+
+/// One clip's span inside a `ConcatIOReader` stream, plus how far to pull its timestamps back so the clip
+/// continues contiguously from the previous one. Built once at disc recognition for the SELECTED title and
+/// applied per packet by `Demuxer` (attributing packets to clips by their byte position). Empty / all-zero
+/// for single-clip titles and non-disc sources, where it is a no-op. See AE#105.
+struct ClipSpan: Sendable, Equatable {
+    /// Byte offset in the concatenated stream where this clip's bytes begin.
+    let concatByteStart: Int64
+    /// MPLS presentation offset of this clip's start (seconds, title-relative): a sum of earlier clips'
+    /// durations, so small and wrap-free. Combined with the OBSERVED raw STC base of clip 0 and clip k at
+    /// read time, it yields the fold offset without trusting the wrap-prone `inTime` fields (AE#105).
+    let cumulativeBeforeSec: Double
+    /// Old MPLS-predicted fold offset (`inTime[k] - inTime[0] - cumulativeBefore[k]`). `inTime` is a 32-bit
+    /// 45 kHz field that wraps at ~95443 s, so this is wrong when a clip's STC base crosses the wrap point.
+    /// Kept only as the keyframe-index hint (`normalizedTimestamp`) and as a fallback used before the
+    /// observed raw base of a clip has been read.
+    let predictedShiftSec: Double
+}
+
+extension ClipSpan {
+    /// Index of the clip span containing byte position `pos` (the last span whose `concatByteStart` <= pos).
+    /// `pos < 0` (a packet / index entry that reported no byte position) returns `fallback` clamped into
+    /// range, since reads are sequential and the clip only advances. Empty list returns `fallback`.
+    static func index(forPos pos: Int64, in spans: [ClipSpan], fallback: Int) -> Int {
+        guard !spans.isEmpty else { return fallback }
+        if pos < 0 { return min(max(fallback, 0), spans.count - 1) }
+        var lo = 0
+        var hi = spans.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if spans[mid].concatByteStart <= pos { lo = mid + 1 } else { hi = mid }
+        }
+        return max(0, lo - 1)
+    }
+}
+
+/// AE#105 fold arithmetic, isolated for testing. A later clip's fold offset pulls its OBSERVED raw STC base
+/// back so its content continues right after all earlier clips' presentation duration, anchored to clip 0's
+/// observed base. Using the observed (already 33-bit-unwrapped by the demuxer) base instead of the MPLS
+/// `inTime` field is what makes it correct when a clip's STC base crosses the 32-bit `inTime` wrap (~95443s).
+enum ClipFold {
+    static func offsetSeconds(observedBaseSec: Double, base0Sec: Double, cumulativeBeforeSec: Double) -> Double {
+        observedBaseSec - base0Sec - cumulativeBeforeSec
     }
 }
 
@@ -75,6 +134,18 @@ struct DiscInfo: Sendable {
     let formatHint: String
     let titles: [DiscTitle]
     let selectedTitleIndex: Int
+    /// Per-clip presentation-offset spans for the SELECTED multi-clip Blu-ray title, sorted by
+    /// `concatByteStart`. Empty for single-clip / DVD / non-disc sources (Demuxer normalization no-ops).
+    let clipTimeline: [ClipSpan]
+
+    init(reader: IOReader, formatHint: String, titles: [DiscTitle], selectedTitleIndex: Int,
+         clipTimeline: [ClipSpan] = []) {
+        self.reader = reader
+        self.formatHint = formatHint
+        self.titles = titles
+        self.selectedTitleIndex = selectedTitleIndex
+        self.clipTimeline = clipTimeline
+    }
 
     var selectedTitle: DiscTitle? {
         titles.indices.contains(selectedTitleIndex) ? titles[selectedTitleIndex] : nil

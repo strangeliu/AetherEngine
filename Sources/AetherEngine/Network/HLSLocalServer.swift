@@ -11,6 +11,12 @@ protocol HLSSegmentProvider: AnyObject {
     /// Media segment bytes (0-based index). Nil if not yet available or out of range; server returns 404 for nil.
     func mediaSegment(at index: Int) -> Data?
 
+    /// #93 round 3: like `mediaSegment(at:)`, but a serve that cannot deliver promptly invokes
+    /// `onSlow` exactly once (and never after returning) so the server can emit an early chunked
+    /// response header before AVPlayer's ~3.5 s time-to-first-byte -12889 window closes.
+    /// Default forwards to `mediaSegment(at:)` without ever signalling.
+    func mediaSegment(at index: Int, onSlow: (@Sendable () -> Void)?) -> Data?
+
     /// Optional file URL for disk-backed segments (cache adopt path). Server streams file -> socket bypassing Foundation Data; sendfile(2) was tried but SIGSYS'd on tvOS sandbox.
     func mediaSegmentURL(at index: Int) -> URL?
 
@@ -51,6 +57,20 @@ protocol HLSSegmentProvider: AnyObject {
     var masterHDCPLevel: String? { get }
     var masterClosedCaptions: String? { get }
 
+    /// Native subtitle renditions (#15): one per text track, for the master EXT-X-MEDIA:TYPE=SUBTITLES tags
+    /// and the /subs_{N} endpoints. Empty unless prepareNativeSubtitles is on and the cue stores are threaded.
+    /// NAMEs must be unique within the group (duplicates collapse AVFoundation's legible options).
+    var nativeSubtitleRenditions: [(ordinal: Int, language: String?, name: String, isForced: Bool)] { get }
+    /// Ordinal advertised as DEFAULT=YES in the master SUBTITLES group (Sodalite#32).
+    var nativeSubtitleDefaultOrdinal: Int { get }
+    /// Serve the SUBTITLES rendition as one whole-program .vtt (single VOD segment) instead of per-video-segment (Sodalite#32).
+    var nativeSubtitleWholeProgram: Bool { get }
+    /// WebVTT body for one subtitle SEGMENT (#15): cues whose window overlaps video segment `segmentIndex` of
+    /// `ordinal`. nil if either index is out of range. The subtitle media playlist mirrors the video media
+    /// playlist one segment per video segment, so the embedded reader (parked ~90s ahead of the playhead)
+    /// has the cues for a segment in the store by the time AVPlayer fetches it.
+    func nativeSubtitleVTT(ordinal: Int, segmentIndex: Int) -> String?
+
     /// Atomic snapshot at the top of each playlist build. discontinuitySequence = EXT-X-DISCONTINUITY-tagged segments that slid out of the window (RFC 8216 §6.2.2 requires incrementing it; omission slips AVPlayer's discontinuity tracking one window per boundary). firstVisible in the same snapshot: a separate lock acquisition let a concurrent slide produce MEDIA-SEQUENCE newer than the count.
     func notePlaylistBuild() -> (visibleCount: Int, firstVisible: Int, refreshCounter: Int, endlistAdded: Bool, discontinuitySequence: Int)
 
@@ -65,6 +85,7 @@ protocol HLSSegmentProvider: AnyObject {
 }
 
 extension HLSSegmentProvider {
+    func mediaSegment(at index: Int, onSlow: (@Sendable () -> Void)?) -> Data? { mediaSegment(at: index) }
     func mediaSegmentURL(at index: Int) -> URL? { nil }
     var firstVisibleSegmentIndex: Int { 0 }
     func segmentIsDiscontinuous(at index: Int) -> Bool { false }
@@ -79,6 +100,10 @@ extension HLSSegmentProvider {
     var masterAverageBandwidth: Int? { nil }
     var masterHDCPLevel: String? { nil }
     var masterClosedCaptions: String? { nil }
+    var nativeSubtitleRenditions: [(ordinal: Int, language: String?, name: String, isForced: Bool)] { [] }
+    var nativeSubtitleDefaultOrdinal: Int { 0 }
+    var nativeSubtitleWholeProgram: Bool { false }
+    func nativeSubtitleVTT(ordinal: Int, segmentIndex: Int) -> String? { nil }
     var liveTargetSegmentDuration: Double? { nil }
     var liveBlockingReloadEnabled: Bool { true }
     var liveTargetDurationFloorSeconds: Double? { nil }
@@ -102,6 +127,15 @@ enum HLSVideoRange: String {
     case sdr = "SDR"
     case pq = "PQ"
     case hlg = "HLG"
+}
+
+/// A served master's DV form (#98). `.primary` is the DV/HDR master start() chose. `.reducedHDR` drops
+/// SUPPLEMENTAL-CODECS (DV signaling) but keeps the source range and the SUBTITLES renditions, for the
+/// #35 cold-DV-start gate on an HDR TV. (An SDR-forcing variant was tried and reverted: VIDEO-RANGE=SDR
+/// does not fool the external-display compatibility gate, so HDR/DV on an SDR display stays media-only.)
+enum MasterPlaylistVariant: Equatable {
+    case primary
+    case reducedHDR
 }
 
 // MARK: - Local HLS Server
@@ -135,6 +169,42 @@ final class HLSLocalServer: @unchecked Sendable {
         defer { stateLock.unlock() }
         guard port > 0 else { return nil }
         return URL(string: "http://127.0.0.1:\(port)/media.m3u8")
+    }
+
+    /// HDR-preserving reduced master (#98): source VIDEO-RANGE kept, no SUPPLEMENTAL-CODECS
+    /// (DV dropped), subtitle renditions kept, for the #35 cold-DV-start gate on an HDR TV.
+    var reducedHDRMasterPlaylistURL: URL? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard port > 0, provider?.masterCodecs != nil else { return nil }
+        return URL(string: "http://127.0.0.1:\(port)/master_hdr.m3u8")
+    }
+
+    /// The device's active LAN IPv4 address for the AirPlay LAN-host swap (#86), or nil (caller keeps
+    /// 127.0.0.1). DrHurt's caveat: en0 isn't always the active interface on multi-NIC / Ethernet devices.
+    /// We scan `en*` interfaces (WiFi + wired Ethernet/Thunderbolt; cellular pdp_ip*, VPN utun*, AirDrop awdl*
+    /// are excluded by the prefix) and prefer en0 (WiFi on Apple devices), falling back to the lowest-numbered
+    /// wired en* otherwise. Synchronous getifaddrs (NWPathMonitor is async and would stall the reload path);
+    /// the rare both-WiFi-and-Ethernet case picks WiFi, which is the usual AirPlay route.
+    static func localActiveIPAddress() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var byInterface: [String: String] = [:]
+        for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let flags = Int32(ptr.pointee.ifa_flags)
+            guard (flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) == (IFF_UP | IFF_RUNNING),
+                  let sa = ptr.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: ptr.pointee.ifa_name)
+            guard name.hasPrefix("en") else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count),
+                           nil, 0, NI_NUMERICHOST) == 0 {
+                byInterface[name] = host.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            }
+        }
+        if let wifi = byInterface["en0"] { return wifi }
+        return byInterface.keys.sorted().compactMap { byInterface[$0] }.first
     }
 
     /// Number of segments currently published.
@@ -191,6 +261,7 @@ final class HLSLocalServer: @unchecked Sendable {
     }
 
     private var loggedMasterPlaylist = false
+    private var loggedReducedMasterPlaylist = false
     private var loggedMediaPlaylist = false
     private var loggedRequestHeaders = false
     private var mediaPlaylistBuildCount = 0  // periodic re-log of live playlist head/tail
@@ -241,7 +312,10 @@ final class HLSLocalServer: @unchecked Sendable {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = 0 // kernel picks ephemeral
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        // Bind all interfaces (not just loopback) so an AirPlay receiver can reach the stream over the LAN
+        // via the device's WiFi IP (#86, DrHurt). Local playback still uses 127.0.0.1; the URL host is only
+        // swapped to the LAN IP while external playback is active. Ephemeral port, serves the current stream only.
+        addr.sin_addr.s_addr = inet_addr("0.0.0.0")
 
         let bindResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -297,6 +371,7 @@ final class HLSLocalServer: @unchecked Sendable {
         listenFd = -1
         port = 0
         loggedMasterPlaylist = false
+        loggedReducedMasterPlaylist = false
         loggedMediaPlaylist = false
         mediaPlaylistBuildCount = 0
         let clients = clientFds
@@ -397,7 +472,7 @@ final class HLSLocalServer: @unchecked Sendable {
     }
 
     /// Read until end of HTTP headers (`\r\n\r\n`). Returns the raw
-    /// request bytes (headers only — no body, since we only accept
+    /// request bytes (headers only, no body, since we only accept
     /// GET). Returns nil on EOF, error, or oversize.
     private func readHTTPRequest(_ fd: Int32) -> Data? {
         var buffer = Data()
@@ -515,13 +590,39 @@ final class HLSLocalServer: @unchecked Sendable {
             }
             return send404(fd: fd, path: normalizedPath, reason: "no masterCodecs")
 
+        case "/master_hdr.m3u8":
+            // #98: HDR-preserving reduced master (DV signaling dropped, source range + subtitle
+            // renditions kept), served by the #35 cold-DV-start gate on an HDR TV.
+            if provider?.masterCodecs != nil {
+                let body = buildReducedMasterPlaylist(.reducedHDR)
+                stateLock.lock()
+                let firstTime = !loggedReducedMasterPlaylist
+                if firstTime { loggedReducedMasterPlaylist = true }
+                stateLock.unlock()
+                if firstTime {
+                    EngineLog.emit("[HLSLocalServer] \(normalizedPath) body:\n\(body)",
+                                   category: .hlsServer)
+                }
+                return send200(fd: fd, path: normalizedPath,
+                               data: Data(body.utf8),
+                               contentType: "application/vnd.apple.mpegurl")
+            }
+            return send404(fd: fd, path: normalizedPath, reason: "no masterCodecs")
+
         case "/media.m3u8":
             // For live: hold until at least one segment exists (-12888 fires immediately on empty live playlist; AVPlayer never re-polls).
             if let p = provider, p.playlistType == .live {
                 if let msn = Self.parseHLSMsn(query) {
                     // LL-HLS blocking reload: hold until segment msn is cut so AVPlayer receives it the instant it exists, not a reload-interval late. Gated on liveBlockingReloadEnabled: bursty ingest sources can't honor the contract and withheld it.
                     if p.liveBlockingReloadEnabled {
-                        _ = p.waitForLiveSegment(index: msn, timeout: 18.0)
+                        // Unsatisfiable hold (producer halted/stalled, or timeout): 503, never the
+                        // unchanged playlist. A 200 without the requested MSN after a hold is "Invalid
+                        // server blocking reload behavior" (-15410) to AVPlayer (#167 follow-up;
+                        // RFC 8216bis requires the 503 here).
+                        if !p.waitForLiveSegment(index: msn, timeout: 18.0) {
+                            return send503(fd: fd, path: normalizedPath,
+                                           reason: "blocking reload msn=\(msn) unsatisfiable")
+                        }
                     }
                 } else {
                     _ = p.waitForFirstLiveSegment(timeout: 30.0)
@@ -547,6 +648,28 @@ final class HLSLocalServer: @unchecked Sendable {
             return send200(fd: fd, path: normalizedPath,
                            data: Data(body.utf8),
                            contentType: "application/vnd.apple.mpegurl")
+
+        case let p where p.hasPrefix("/subs_") && p.hasSuffix(".m3u8"):
+            // #15: windowed subtitle media playlist, one WebVTT segment per video segment.
+            guard let parsed = Self.parseSubsPath(p), let prov = provider else {
+                return send404(fd: fd, path: normalizedPath, reason: "unparseable subtitle playlist path")
+            }
+            EngineLog.emit("[HLSLocalServer] subtitle rendition selected: subs_\(parsed.ordinal).m3u8 fetched", category: .hlsServer)
+            let subBody = Self.buildSubtitleMediaPlaylistText(ordinal: parsed.ordinal, provider: prov)
+            return send200(fd: fd, path: normalizedPath,
+                           data: Data(subBody.utf8),
+                           contentType: "application/vnd.apple.mpegurl")
+
+        case let p where p.hasPrefix("/subs_") && p.hasSuffix(".vtt"):
+            // #15: one WebVTT segment built on demand from the cue store's window for this video segment.
+            guard let parsed = Self.parseSubsPath(p), let seg = parsed.segment,
+                  let vtt = provider?.nativeSubtitleVTT(ordinal: parsed.ordinal, segmentIndex: seg) else {
+                return send404(fd: fd, path: normalizedPath, reason: "no subtitle segment for \(normalizedPath)")
+            }
+            EngineLog.emit("[HLSLocalServer] served subtitle .vtt ord=\(parsed.ordinal) seg=\(seg) bytes=\(vtt.utf8.count)", category: .hlsServer, level: .verbose)
+            return send200(fd: fd, path: normalizedPath,
+                           data: Data(vtt.utf8),
+                           contentType: "text/vtt")
 
         case "/init.mp4":
             let data = provider?.initSegment() ?? Data()
@@ -582,8 +705,34 @@ final class HLSLocalServer: @unchecked Sendable {
                                             fileURL: url,
                                             contentType: "video/mp4")
                     }
-                    if let data = provider?.mediaSegment(at: index),
-                       !data.isEmpty {
+                    // #93 round 3: a serve outliving the provider's slow threshold (wedge-window
+                    // restart, 25-50 s worst case) emits response headers NOW as a chunked
+                    // transfer; the body follows when the segment lands. Without this, AVPlayer's
+                    // ~3.5 s time-to-first-byte watchdog logs -12889 per silent request and three
+                    // strikes fail the item (failedToPlayToEndTime, terminal from the couch).
+                    let early = EarlyHeaderState()
+                    let data = provider?.mediaSegment(at: index, onSlow: { [weak self] in
+                        guard let self, early.markSentOnce() else { return }
+                        EngineLog.emit(
+                            "[HLSLocalServer] seg\(index): slow serve, sending early chunked header",
+                            category: .hlsServer)
+                        _ = self.writeAll(fd: fd,
+                                          data: Self.chunkedResponseHeader(contentType: "video/mp4"),
+                                          path: "\(normalizedPath) [early header]")
+                    })
+                    if early.wasSent {
+                        guard let data, !data.isEmpty else {
+                            // Headers are committed; abort so AVPlayer sees a truncated transfer
+                            // and retries, instead of a cacheable empty 200.
+                            EngineLog.emit(
+                                "[HLSLocalServer] seg\(index): early-header serve missed; "
+                                + "closing connection for AVPlayer retry",
+                                category: .hlsServer)
+                            return false
+                        }
+                        return sendChunkedBody(fd: fd, path: normalizedPath, data: data)
+                    }
+                    if let data, !data.isEmpty {
                         return send200(fd: fd, path: normalizedPath, data: data,
                                        contentType: "video/mp4")
                     }
@@ -608,6 +757,57 @@ final class HLSLocalServer: @unchecked Sendable {
     }
 
     // MARK: - HTTP framing
+
+    /// #93 round 3: once-latch for the early chunked header. The provider guarantees `onSlow`
+    /// never runs after `mediaSegment(at:onSlow:)` returns (SlowServeSignal's complete() barrier),
+    /// so the handler thread's `wasSent` read is ordered after any header write.
+    private final class EarlyHeaderState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sent = false
+        func markSentOnce() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if sent { return false }
+            sent = true
+            return true
+        }
+        var wasSent: Bool { lock.lock(); defer { lock.unlock() }; return sent }
+    }
+
+    /// #93 round 3: chunked 200 header for a serve that cannot deliver within the slow threshold.
+    /// No Content-Length (the segment size is unknown until produced); keep-alive is preserved,
+    /// chunked framing delimits the message.
+    static func chunkedResponseHeader(contentType: String) -> Data {
+        var header = "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: \(contentType)\r\n"
+        header += "Transfer-Encoding: chunked\r\n"
+        header += "Access-Control-Allow-Origin: *\r\n"
+        header += "Cache-Control: no-cache\r\n"
+        header += "Connection: keep-alive\r\n\r\n"
+        return Data(header.utf8)
+    }
+
+    /// Chunk-size line: hex byte count + CRLF (RFC 9112 §7.1).
+    static func chunkFrameHeader(size: Int) -> Data {
+        Data("\(String(size, radix: 16))\r\n".utf8)
+    }
+
+    static let chunkFrameTrailer = Data("\r\n".utf8)
+    static let chunkedFinal = Data("0\r\n\r\n".utf8)
+
+    /// Body for an early-header serve: the whole segment as one chunk. Four separate send()
+    /// calls so mmap-backed segment Data is never copied into a Swift heap buffer.
+    private func sendChunkedBody(fd: Int32, path: String, data: Data) -> Bool {
+        EngineLog.emit(
+            "[HLSLocalServer] -> 200 \(path) bytes=\(data.count) type=video/mp4 [chunked, early header]",
+            category: .hlsServer, level: .verbose)
+        guard writeAll(fd: fd, data: Self.chunkFrameHeader(size: data.count), path: "\(path) [chunk size]"),
+              writeAll(fd: fd, data: data, path: path),
+              writeAll(fd: fd, data: Self.chunkFrameTrailer, path: "\(path) [chunk trailer]"),
+              writeAll(fd: fd, data: Self.chunkedFinal, path: "\(path) [chunk final]") else {
+            return false
+        }
+        return true
+    }
 
     /// Shared response-header builder. Header and body are sent in two separate send() calls: data may be mmap-backed and must NOT be copied via Data.append (would materialize segment into Swift heap, defeating the BSD-socket rewrite).
     private static func responseHeader(
@@ -797,6 +997,13 @@ final class HLSLocalServer: @unchecked Sendable {
                                              subResourceBaseURL: subResourceBaseURL)
     }
 
+    private func buildReducedMasterPlaylist(_ variant: MasterPlaylistVariant) -> String {
+        guard let provider = provider else { return "#EXTM3U\n" }
+        return Self.buildMasterPlaylistText(provider: provider,
+                                             subResourceBaseURL: subResourceBaseURL,
+                                             variant: variant)
+    }
+
     private func buildMediaPlaylist() -> String {
         guard let provider = provider else { return "#EXTM3U\n" }
         return Self.buildMediaPlaylistText(provider: provider,
@@ -817,7 +1024,8 @@ final class HLSLocalServer: @unchecked Sendable {
 
     /// Pure playlist builders callable without a live server instance. subResourceBaseURL emits absolute URIs for AVAssetResourceLoader; nil emits relative URIs for the HTTP workflow.
     static func buildMasterPlaylistText(provider: HLSSegmentProvider,
-                                         subResourceBaseURL: URL? = nil) -> String {
+                                         subResourceBaseURL: URL? = nil,
+                                         variant: MasterPlaylistVariant = .primary) -> String {
         guard let codecs = provider.masterCodecs else {
             return "#EXTM3U\n"
         }
@@ -834,7 +1042,9 @@ final class HLSLocalServer: @unchecked Sendable {
             streamInfAttrs.append("AVERAGE-BANDWIDTH=\(avg)")
         }
         streamInfAttrs.append("CODECS=\"\(codecs)\"")
-        if let supplemental = provider.masterSupplementalCodecs {
+        // #98 Stage 1.5: a reduced master drops the DV SUPPLEMENTAL-CODECS so the variant reads as
+        // plain HDR/SDR HEVC; the segment sample entries still drive decoding.
+        if variant == .primary, let supplemental = provider.masterSupplementalCodecs {
             streamInfAttrs.append("SUPPLEMENTAL-CODECS=\"\(supplemental)\"")
         }
         if let resolution = provider.masterResolution {
@@ -852,9 +1062,121 @@ final class HLSLocalServer: @unchecked Sendable {
         if let cc = provider.masterClosedCaptions {
             streamInfAttrs.append("CLOSED-CAPTIONS=\(cc)")
         }
+        // #15: native WebVTT subtitle renditions (separate from the A/V variant; in-band timed text is
+        // non-conformant for HLS). Orthogonal to the video VIDEO-RANGE/CODECS attributes.
+        // Sodalite#32: DEFAULT=NO,AUTOSELECT=NO so AVKit never auto-selects a subtitle rendition in fullscreen
+        // (the on-frame overlay owns fullscreen subtitles). The host explicitly selects the matching rendition
+        // only on PiP entry and deselects it on PiP exit, so the two never double up.
+        let subRenditions = provider.nativeSubtitleRenditions
+        for r in subRenditions {
+            var mediaAttrs = ["TYPE=SUBTITLES", "GROUP-ID=\"subs\"", "NAME=\"\(r.name)\""]
+            if let lang = r.language { mediaAttrs.append("LANGUAGE=\"\(lang)\"") }
+            mediaAttrs.append(contentsOf: ["DEFAULT=NO", "AUTOSELECT=NO"])
+            // Deliberately NO FORCED=YES, even for a source-forced track: AVKit force-displays a FORCED
+            // rendition whose language matches the selected audio regardless of DEFAULT/AUTOSELECT and the
+            // user's CC-off preference, which self-engages a rendition and contradicts the invariant above
+            // (the on-frame overlay owns fullscreen subtitles; the host selects a rendition only on PiP).
+            // A source-forced German track on German audio then rendered with subtitles off (Sodalite#38
+            // follow-on, DV-master path). Same-language forced/full pairs are disambiguated by NAME, not
+            // FORCED. `r.isForced` still rides the published track list so the host can label/pick it.
+            mediaAttrs.append("URI=\"subs_\(r.ordinal).m3u8\"")
+            lines.append("#EXT-X-MEDIA:\(mediaAttrs.joined(separator: ","))")
+        }
+        if !subRenditions.isEmpty {
+            streamInfAttrs.append("SUBTITLES=\"subs\"")
+        }
         lines.append("#EXT-X-STREAM-INF:\(streamInfAttrs.joined(separator: ","))")
         lines.append("media.m3u8")
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Windowed WebVTT subtitle media playlist (#15): MIRRORS the video media playlist one-for-one.
+    ///
+    /// The native subtitle path is embedded-only and its reader parks ~90s ahead of the playhead
+    /// (playhead-paced), filling the cue store incrementally; the store never holds the
+    /// whole program at once. A single VOD .vtt fetched once would be truncated for embedded subs. Instead we
+    /// emit ONE .vtt segment per video segment (same count, same per-segment EXTINF, same MEDIA-SEQUENCE,
+    /// same PLAYLIST-TYPE/ENDLIST as the video) using the SAME `notePlaylistBuild()` snapshot so the two
+    /// playlists stay consistent. AVPlayer fetches `subs_{ord}_{i}.vtt` around when it plays `seg{i}.mp4`, by
+    /// which point the ~90s-ahead reader has that window's cues in the store. WebVTT segments carry no init
+    /// segment, so no EXT-X-MAP.
+    static func buildSubtitleMediaPlaylistText(ordinal: Int, provider: HLSSegmentProvider) -> String {
+        let snapshot = provider.notePlaylistBuild()
+        let count = snapshot.visibleCount
+        let firstVisible = min(snapshot.firstVisible, count)
+
+        // Sodalite#32: whole-program shape, ONE VOD segment spanning the full duration, one .vtt with all cues.
+        // The only AVPlayer-reliable sideload structure; the per-segment window made AVKit fetch a couple of
+        // sparse segments and never render. TARGETDURATION/EXTINF = full program length (Apple rules 5.5/8.7).
+        if provider.nativeSubtitleWholeProgram {
+            var total = 0.0
+            for i in firstVisible..<count { total += provider.segmentDuration(at: i) }
+            var lines: [String] = ["#EXTM3U", "#EXT-X-VERSION:7"]
+            lines.append("#EXT-X-TARGETDURATION:\(max(1, Int(ceil(total))))")
+            lines.append("#EXT-X-MEDIA-SEQUENCE:0")
+            lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
+            // No trailing comma on EXTINF: the proven-working whole-file sideload omits it ("seems to break it"
+            // otherwise), and AVKit accepts it here. Sodalite#32.
+            lines.append("#EXTINF:\(String(format: "%.3f", total))")
+            lines.append("subs_\(ordinal)_0.vtt")
+            lines.append("#EXT-X-ENDLIST")
+            return lines.joined(separator: "\n") + "\n"
+        }
+        let typeIsEvent = (provider.playlistType == .event && !snapshot.endlistAdded)
+        let typeIsLive = (provider.playlistType == .live && !snapshot.endlistAdded)
+
+        var maxDuration: Double = 0
+        for i in firstVisible..<count {
+            maxDuration = max(maxDuration, provider.segmentDuration(at: i))
+        }
+        var targetDuration = Int(ceil(max(1.0, maxDuration)))
+        if typeIsLive, let liveTarget = provider.liveTargetSegmentDuration {
+            targetDuration = max(targetDuration, Int(ceil(liveTarget * 1.5)))
+        }
+        if typeIsLive, let cadenceFloor = provider.liveTargetDurationFloorSeconds {
+            targetDuration = max(targetDuration, Int(ceil(cadenceFloor)))
+        }
+
+        var lines: [String] = []
+        lines.append("#EXTM3U")
+        lines.append("#EXT-X-VERSION:7")
+        lines.append("#EXT-X-TARGETDURATION:\(targetDuration)")
+        lines.append("#EXT-X-MEDIA-SEQUENCE:\(firstVisible)")
+        if typeIsLive {
+            lines.append("#EXT-X-DISCONTINUITY-SEQUENCE:\(snapshot.discontinuitySequence)")
+        } else if typeIsEvent {
+            lines.append("#EXT-X-PLAYLIST-TYPE:EVENT")
+        } else {
+            lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
+        }
+        for i in firstVisible..<count {
+            if typeIsLive && provider.segmentIsDiscontinuous(at: i) {
+                lines.append("#EXT-X-DISCONTINUITY")
+            }
+            let dur = provider.segmentDuration(at: i)
+            lines.append("#EXTINF:\(String(format: "%.3f", dur)),")
+            lines.append("subs_\(ordinal)_\(i).vtt")
+        }
+        if !typeIsLive && (snapshot.endlistAdded || !typeIsEvent) {
+            lines.append("#EXT-X-ENDLIST")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Parse a subtitle endpoint path. "/subs_{ord}.m3u8" -> (ord, nil); "/subs_{ord}_{seg}.vtt" -> (ord, seg).
+    /// nil when the path is not a well-formed subs_ endpoint. #15.
+    static func parseSubsPath(_ path: String) -> (ordinal: Int, segment: Int?)? {
+        let name = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        guard name.hasPrefix("subs_") else { return nil }
+        var body = String(name.dropFirst("subs_".count))
+        if let dot = body.lastIndex(of: ".") { body = String(body[..<dot]) }
+        let parts = body.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = parts.first, let ord = Int(first) else { return nil }
+        if parts.count == 2 {
+            guard let seg = Int(parts[1]) else { return nil }
+            return (ord, seg)
+        }
+        return (ord, nil)
     }
 
     static func buildMediaPlaylistText(provider: HLSSegmentProvider,
@@ -867,32 +1189,37 @@ final class HLSLocalServer: @unchecked Sendable {
         // Sliding live: no PLAYLIST-TYPE tag and no ENDLIST (EVENT forbids removal; VOD implies finished asset).
         let typeIsLive = (provider.playlistType == .live && !snapshot.endlistAdded)
 
-        // TARGETDURATION must be >= every EXTINF (HLS spec).
+        // TARGETDURATION must be >= every EXTINF (HLS spec). For live it is also floored by ceil(1.5 x cut
+        // target) (widens AVPlayer's unchanged-playlist patience, anti -12888: (1) empty first manifest,
+        // (2) transcode warm-up stall) and by the observed upstream arrival cadence (bursty ingest). The
+        // SAME derivation feeds the startup cushion (LiveEdgePolicy.startupCushionSatisfied), so the depth
+        // the cushion builds to matches the holdback AVPlayer computes from this value.
         var maxDuration: Double = 0
         for i in firstVisible..<count {
             maxDuration = max(maxDuration, provider.segmentDuration(at: i))
         }
-        var targetDuration = Int(ceil(max(1.0, maxDuration)))
-
-        // Live TARGETDURATION floor = ceil(1.5 * cutTarget). Fixes two problems: (1) empty first manifest (maxDuration=0 -> TD=1, AVPlayer gets only 1.5s patience, -12888 on high-bitrate sources); (2) transcode warm-up ~8s stall at startup (-12888 once before recovery). Advertising a generous TD widens AVPlayer's unchanged-playlist patience at no startup-latency cost; EXTINF stays at cutTarget, reload cadence unchanged.
-        if typeIsLive, let liveTarget = provider.liveTargetSegmentDuration {
-            let liveFloor = Int(ceil(liveTarget * 1.5))
-            targetDuration = max(targetDuration, liveFloor)
-        }
-
-        // Bursty ingest: raise TD to the real upstream arrival cadence so AVPlayer's unchanged-playlist patience (1.5x TD) covers the inter-batch gap. Pairs with liveBlockingReloadEnabled=false.
-        if typeIsLive, let cadenceFloor = provider.liveTargetDurationFloorSeconds {
-            targetDuration = max(targetDuration, Int(ceil(cadenceFloor)))
-        }
+        let targetDuration = LiveEdgePolicy.targetDurationSeconds(
+            maxSegmentDuration: maxDuration,
+            cutTargetSeconds: typeIsLive ? provider.liveTargetSegmentDuration : nil,
+            cadenceFloorSeconds: typeIsLive ? provider.liveTargetDurationFloorSeconds : nil)
 
         var lines: [String] = []
         lines.append("#EXTM3U")
         lines.append("#EXT-X-VERSION:7")
         if typeIsLive {
+            var serverControl: [String] = []
             // CAN-BLOCK-RELOAD: AVPlayer sends ?_HLS_msn=N and the server holds the response until that segment is cut (see waitForLiveSegment), so AVPlayer gets each segment the instant it exists instead of a poll-interval late. Segment-level only (no EXT-X-PART). Gated on liveBlockingReloadEnabled: bursty sources can't honor the contract (-15410 and periodic stalls on device repro 2026-06-11); they fall back to plain reloads with a raised TARGETDURATION.
             if provider.liveBlockingReloadEnabled {
-                lines.append("#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES")
+                serverControl.append("CAN-BLOCK-RELOAD=YES")
             }
+            // HOLD-BACK: pin the live-edge holdback to 3 x TARGETDURATION (the RFC 8216bis floor, and
+            // AVPlayer's implicit default made explicit). Without it AVPlayer restarts inside its own
+            // stall-danger zone (-16832) whenever the served window carries less than 3 x TD behind the
+            // edge (AE#189: 5.76s long-GOP segments -> TD=6 -> 18s holdback vs a 9.6s startup window). The
+            // startup cushion is built to exactly this depth, so the advertised value is always satisfiable.
+            let holdBack = LiveEdgePolicy.holdBackSeconds(targetDuration: targetDuration)
+            serverControl.append("HOLD-BACK=\(String(format: "%.3f", holdBack))")
+            lines.append("#EXT-X-SERVER-CONTROL:\(serverControl.joined(separator: ","))")
         }
         lines.append("#EXT-X-TARGETDURATION:\(targetDuration)")
         lines.append("#EXT-X-MEDIA-SEQUENCE:\(firstVisible)")

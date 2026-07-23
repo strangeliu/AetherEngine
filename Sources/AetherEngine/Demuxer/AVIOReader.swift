@@ -13,6 +13,18 @@ import Libavutil
 ///
 /// AVIO callbacks run on the demux queue; prefetch/delivery on background queues.
 /// Shared state protected by locks.
+
+/// Dedupes `ReaderNetworkPhase` emissions so a flapping origin does not spam the callback (#85).
+/// Mutated only on the demux thread (the read loop), so it needs no locking.
+struct NetworkPhaseGate {
+    private var last: ReaderNetworkPhase = .flowing
+    mutating func shouldEmit(_ next: ReaderNetworkPhase) -> Bool {
+        guard next != last else { return false }
+        last = next
+        return true
+    }
+}
+
 final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     private let url: URL
@@ -28,13 +40,28 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         config.httpMaximumConnectionsPerHost = 2
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        // No URLCache instance — kills the in-memory cache that the
+        // No URLCache instance, kills the in-memory cache that the
         // long-lived-session fix from fef8ef4 was working around.
         config.urlCache = nil
         return config
     }
     private var position: Int64 = 0
     private var fileSize: Int64 = -1
+
+    /// Typed source-fetch network phase, pushed on every stall/reconnect/recovery transition (#85).
+    /// Mirrors `HLSVideoEngine.onSeekStateChanged`. `@Sendable`: invoked from the demux thread, the
+    /// consumer hops to the main actor. Set only on the MAIN playback reader, never the subtitle side reader.
+    var onNetworkPhaseChanged: (@Sendable (ReaderNetworkPhase) -> Void)?
+
+    /// Demux-thread-only dedupe for `onNetworkPhaseChanged`.
+    private var networkPhaseGate = NetworkPhaseGate()
+
+    /// Emit a phase transition through the gate (demux thread only).
+    private func emitNetworkPhase(_ phase: ReaderNetworkPhase) {
+        if networkPhaseGate.shouldEmit(phase) {
+            onNetworkPhaseChanged?(phase)
+        }
+    }
 
     /// Cached CDN URL after redirect resolution; skips proxy hop on subsequent chunks.
     /// Auth-expiry statuses (401/403/404/410) against it invalidate and fall back to
@@ -97,7 +124,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     private var isStreaming: Bool { fileSize <= 0 }
 
-    var isSeekable: Bool { true }
+    /// #126: a VOD source that resolved no size runs the forward-only streaming reader
+    /// (1 MB back-window, no reconnect); it must not be routed onto seek-dependent paths.
+    /// Live keeps true: the persistent reader owns reconnection and live routing never
+    /// seeks backward. Meaningful only after `open()` has resolved the mode.
+    var isSeekable: Bool { isLive || !isStreaming }
 
     private(set) var context: UnsafeMutablePointer<AVIOContext>?
     private var buffer: UnsafeMutablePointer<UInt8>?
@@ -114,6 +145,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// When false, no speculative next-chunk prefetch (random-access: next read
     /// almost always seeks elsewhere, so prefetch would be wasted bandwidth).
     private let prefetchEnabled: Bool
+    /// When set, the open-time data connection requests a finite `bytes=0-N` range instead of the
+    /// open-ended `bytes=0-` stream (#93 residual). Scopes to the open connection only; read-loop
+    /// reconnects and seek reconnects stay open-ended. nil = open-ended everywhere (playback).
+    private let boundedInitialFetch: Int64?
     private static let avioBufferSize: Int32 = 256 * 1024  // 256 KB
     private static let streamTrimThreshold = 1024 * 1024  // 1 MB, keep for small backward seeks
     // Backpressure: suspend the streaming task above highWater, resume below lowWater.
@@ -140,8 +175,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     // MARK: - Persistent Mode (single forward-streaming connection, playback path)
 
-    // Backpressure: pause delivery above highWater; peak resident window ~22 MB.
+    // Backpressure: suspend the persistent task above highWater, resume below lowWater
+    // (#174). Suspend/resume is the only contractual flow control; blocking the delegate
+    // callback leaves the socket read running on TLS/H2 transports, and the undelivered
+    // body then accumulates in unbounded URLSession-internal allocations until jetsam.
+    // Peak resident window ~= highWater + transport in-flight (a few MB).
     private static let winHighWater = 16 * 1024 * 1024
+    private static let winLowWater = 8 * 1024 * 1024
     // Keep this many bytes behind the cursor for small matroska backward re-reads.
     private static let winLookback = 2 * 1024 * 1024
     // Trim in batches to avoid O(n^2) memmove storm on every 256 KB read.
@@ -171,6 +211,23 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     // Once detour reads turn sequential past this much, re-anchor the streaming connection
     // there so sustained playback returns to the cheap window path (e.g. after a backward scrub).
     private static let detourReanchorBytes: Int64 = 8 * 1024 * 1024
+    // Interactive per-fetch budget for a detour block (#93/#96). A backward-scrub read serves via the
+    // detour cache; a miss fetches a 4 MB block over the pooled session. On a per-connection-starved
+    // origin that fetch used to ride the full chunkRequestTimeout (idle 15s / total 35s) before falling
+    // through to the rescue reconnect, which opens a fresh connection the origin serves in ~30-190ms
+    // (rrgomes' #93/#96 traces: the whole 15-35s sat here, invisibly, in the detour fetch). A 4 MB block
+    // over a healthy remote 4K source lands in ~1s, so a tight budget aborts a starved fetch fast and
+    // lets the reconnect serve, without tripping healthy parse-time detour fetches (#69 stays intact:
+    // its fetches complete well under this, and a genuinely slow parse fetch reconnecting is bounded by
+    // the #71 rate-limit streak, far gentler than the pre-cache per-read storm).
+    private static let detourFetchBudgetSeconds: TimeInterval = 4
+
+    /// Effective per-fetch budget for a detour block: the tight interactive cap, never exceeding the
+    /// caller's chunk budget (still-extraction passes a smaller one; it never reaches this path, but
+    /// the clamp keeps the invariant). Internal so the bound is unit-tested without a live origin.
+    static func effectiveDetourBudget(chunkRequestTimeout: TimeInterval) -> TimeInterval {
+        min(detourFetchBudgetSeconds, chunkRequestTimeout)
+    }
 
     // Cap on CONSECUTIVE rate-limited (429/503) network attempts before giving up cleanly.
     // Distinct axis from unproductiveReconnects: NOT reset by seekReconnect, so parse-driven
@@ -193,6 +250,23 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var connGeneration = 0
     private var activeSession: URLSession?
     private var activeTask: URLSessionDataTask?
+    // #174: true while the persistent task is suspended for window backpressure.
+    // winCond-guarded; every suspend/resume transition goes through this flag so the
+    // task's suspend count stays balanced.
+    private var persistentTaskSuspended = false
+
+    /// #174: winCond-guarded snapshot of the suspend state, internal so the task-level
+    /// backpressure is unit-tested against a loopback origin without private state access.
+    var persistentTaskIsSuspendedForTesting: Bool {
+        winCond.lock()
+        defer { winCond.unlock() }
+        return persistentTaskSuspended
+    }
+    // #93 restart latency diagnostics (winCond-guarded): bytes dropped by the stale-generation
+    // guard, plus per-generation time-to-first-data tracking.
+    private var staleGenDroppedBytes: Int64 = 0
+    private var connStartedAt = DispatchTime.now()
+    private var connFirstDataSeen = false
     // Consecutive unproductive reconnects (demux-thread-only).
     private var unproductiveReconnects = 0
     private var bytesAtLastReconnect: Int64 = 0
@@ -237,7 +311,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private let chunkRequestTimeout: TimeInterval
     private let chunkMaxRetries: Int
 
-    init(url: URL, extraHeaders: [String: String] = [:], chunkSize: Int = 4 * 1024 * 1024, prefetchEnabled: Bool = true, isLive: Bool = false, chunkRequestTimeout: TimeInterval = 35, chunkMaxRetries: Int = 3) {
+    /// TEST-ONLY slow-CDN throttle (kbit/s, 0 = unlimited), captured once from the static hook at init.
+    private let throttleKbps: Int
+    private var throttleVClockNs: UInt64 = 0
+    private let throttleLock = NSLock()
+
+    init(url: URL, extraHeaders: [String: String] = [:], chunkSize: Int = 4 * 1024 * 1024, prefetchEnabled: Bool = true, isLive: Bool = false, chunkRequestTimeout: TimeInterval = 35, chunkMaxRetries: Int = 3, boundedInitialFetch: Int64? = nil) {
         self.url = url
         self.extraHeaders = extraHeaders
         self.chunkSize = chunkSize
@@ -245,6 +324,24 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         self.isLive = isLive
         self.chunkRequestTimeout = chunkRequestTimeout
         self.chunkMaxRetries = max(1, chunkMaxRetries)
+        self.boundedInitialFetch = boundedInitialFetch.map { max(1, $0) }
+        self.throttleKbps = AetherEngine.sourceThrottleKbpsForTesting
+    }
+
+    /// Slow-CDN simulation: hold delivered bytes to `throttleKbps` by sleeping the demux thread before the
+    /// bytes reach the demuxer. No-op unless the test hook is set. Lock-guarded: prefetch and demux paths
+    /// can both deliver. Sleeping here is consistent with the existing reconnect backoff on this thread.
+    private func applyThrottle(deliveredBytes: Int) {
+        guard throttleKbps > 0, deliveredBytes > 0 else { return }
+        throttleLock.lock()
+        let sleepNs = SourceThrottle.advance(
+            vclockNs: &throttleVClockNs,
+            nowNs: DispatchTime.now().uptimeNanoseconds,
+            deliveredBytes: deliveredBytes,
+            kbps: throttleKbps
+        )
+        throttleLock.unlock()
+        if sleepNs > 0 { Thread.sleep(forTimeInterval: Double(sleepNs) / 1_000_000_000) }
     }
 
     private func applyExtraHeaders(_ request: inout URLRequest) {
@@ -281,15 +378,40 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // the size probe: its 206 Content-Range is folded into fileSize by
             // persistentReceivedResponse (issue #70), so the common case skips the dedicated
             // probeFileSize() round-trip (and its HEAD fallback, the request some origins 429).
-            startPersistentConnection(at: 0)
+            startPersistentConnection(at: 0, boundedTo: boundedInitialFetch)
             let gotData = awaitFirstPersistentData()
+            // AE#140: an HLS playlist URL misrouted onto the raw-byte live path. A live origin serves the
+            // finite #EXTM3U body at HTTP 200 and closes the connection; the endless-feed reader then
+            // re-fetches that body forever. Those reconnects look PRODUCTIVE (a full body at 200, and every
+            // find_stream_info probe seek resets the unproductive streak via seekReconnect), so the #71
+            // give-up counters never trip, avformat_open_input never returns, and load() hangs with no
+            // terminal state. Fail closed here, before the reconnect loop is ever entered: a raw media
+            // container never begins with '#' (TS syncs on 0x47; MP4/MKV open with binary box/EBML markers),
+            // so an #EXTM3U prefix is an unambiguous misroute. The host is pointed at the HLS entry points.
+            if isLive, gotData, Self.bodyBeginsWithHLSPlaylistTag(firstWindowPrefix()) {
+                EngineLog.emit("[AVIOReader] HLS playlist body on the raw live path (AE#140); failing closed. Use LoadOptions.nativeRemoteHLS or HLSLiveIngestReader for m3u8 sources.", category: .demux)
+                markClosed()
+                close()
+                throw AVIOReaderError.hlsPlaylistOnRawLivePath
+            }
+            // AE#154: same classification on the non-live path. FFmpeg (--disable-network) can
+            // neither probe an m3u8 behind a custom pb (no extension / MIME hint reaches the hls
+            // probe) nor fetch a variant, so avformat_open_input dies with AVERROR_INVALIDDATA.
+            // Fail typed instead; load() reroutes the URL onto the native remote-HLS bypass.
+            if !isLive, gotData, Self.bodyBeginsWithHLSPlaylistTag(firstWindowPrefix()) {
+                EngineLog.emit("[AVIOReader] HLS playlist body on the VOD loopback path (AE#154); rerouting to the native remote-HLS bypass.", category: .demux)
+                markClosed()
+                close()
+                throw AVIOReaderError.hlsPlaylistOnVODPath
+            }
             var tookFallback = false
             if !isLive {
                 // Atomically decide, under winCond, whether the optimistic connection resolved
                 // a size; if not, abandon it (generation bump ignores a size landing in the
                 // race window). fileSize is read under the lock because the delegate thread now
                 // writes it (issue #70 review #4/#5).
-                let (haveSize, abandoned) = resolveOptimisticOpen()
+                let (haveSize, abandoned, abandonedTask, wasSuspended) = resolveOptimisticOpen()
+                if wasSuspended { abandonedTask?.resume() }
                 abandoned?.invalidateAndCancel()
                 if !haveSize {
                     // The data connection resolved no size (no-length origin, a transient 429,
@@ -300,7 +422,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     // resilience to all of those cases (issue #70 review #1/#3/#4).
                     tookFallback = true
                     EngineLog.emit("[AVIOReader] Data connection resolved no size, falling back to probe", category: .demux, level: .verbose)
-                    fileSize = probeFileSize()
+                    fileSize = resolveInitialFileSize()
                     if isStreaming {
                         startStreamingDownload()
                         _ = streamDataReady.wait(timeout: .now() + .seconds(15))
@@ -319,7 +441,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         } else {
             // Non-prefetch (still extraction / one-shot seekable): the size is needed up
             // front for SEEK_END and container index seeks, so keep the dedicated probe.
-            fileSize = probeFileSize()
+            fileSize = resolveInitialFileSize()
             if isStreaming {
                 startStreamingDownload()
                 _ = streamDataReady.wait(timeout: .now() + .seconds(15))
@@ -329,6 +451,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     currentOffset = 0
                 }
             }
+        }
+
+        // #126: a VOD source that finishes open() without a resolved size runs the forward-only
+        // streaming reader; FFmpeg must not believe pb is seekable. With a seekable-flagged pb the
+        // mov demuxer far-forward-skips to a tail moov (buffering the entire skipped span in RAM),
+        // parses an index it can never rewind to, and every sample read then dies with "partial
+        // file" / zero produced packets. Non-seekable pb makes moov-at-end fail cleanly at open
+        // and keeps faststart files on honest sequential reads.
+        if !isLive, isStreaming, let ctx = context {
+            ctx.pointee.seekable = 0
         }
     }
 
@@ -346,6 +478,31 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         return gotData
     }
 
+    /// Snapshot up to `max` leading bytes of the first window (open-time, before any read has consumed
+    /// it, so `winStart == 0`). winCond-guarded like every other window access. Used only by the AE#140
+    /// misroute check; returns [] if no data has arrived.
+    private func firstWindowPrefix(max: Int = 16) -> [UInt8] {
+        winCond.lock()
+        defer { winCond.unlock() }
+        let n = Swift.min(max, window.count)
+        return n > 0 ? Array(window.prefix(n)) : []
+    }
+
+    /// True when a body's leading bytes are the HLS playlist tag `#EXTM3U`, tolerating a UTF-8 BOM and
+    /// leading ASCII whitespace. A raw media container never opens with '#', so this is an unambiguous
+    /// signal that an m3u8 playlist was handed to the raw-byte reader (AE#140). Static + internal so the
+    /// classifier is unit-tested without a live origin.
+    static func bodyBeginsWithHLSPlaylistTag(_ bytes: [UInt8]) -> Bool {
+        var i = 0
+        if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF { i = 3 }
+        while i < bytes.count, bytes[i] == 0x20 || bytes[i] == 0x09 || bytes[i] == 0x0A || bytes[i] == 0x0D {
+            i += 1
+        }
+        let tag = Array("#EXTM3U".utf8)
+        guard bytes.count - i >= tag.count else { return false }
+        return Array(bytes[i..<(i + tag.count)]) == tag
+    }
+
     /// Under a single winCond critical section: snapshot whether the optimistic open-time
     /// connection resolved a size (fileSize > 0, written by the delegate thread in
     /// persistentReceivedResponse), and if not, atomically abandon that connection so the
@@ -353,18 +510,21 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// the read means a size that lands in the race window is ignored rather than racing a
     /// half-done teardown (issue #70 review #4/#5). Returns the session to cancel outside
     /// the lock. Demux thread, open-time only; leaves the AVIO context intact (unlike close()).
-    private func resolveOptimisticOpen() -> (haveSize: Bool, abandoned: URLSession?) {
+    private func resolveOptimisticOpen() -> (haveSize: Bool, abandoned: URLSession?, abandonedTask: URLSessionDataTask?, wasSuspended: Bool) {
         winCond.lock()
         defer { winCond.unlock() }
-        if fileSize > 0 { return (true, nil) }
+        if fileSize > 0 { return (true, nil, nil, false) }
         connGeneration &+= 1
         let session = activeSession
+        let task = activeTask
+        let suspended = persistentTaskSuspended
+        persistentTaskSuspended = false
         activeSession = nil
         activeTask = nil
         window = Data()
         connEnded = true
         winCond.broadcast()
-        return (false, session)
+        return (false, session, task, suspended)
     }
 
     // Close flags written on the teardown thread (markClosed / fullyClose) and read on the demux
@@ -381,6 +541,15 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var isFullyClosed: Bool {
         get { isFullyClosedLock.withLock { $0 } }
         set { isFullyClosedLock.withLock { $0 = newValue } }
+    }
+
+    /// #112 round 8: the resolved total byte size (Content-Length / Content-Range), nil until known.
+    /// Read under winCond like every other fileSize access. Used by `Demuxer.seekByteEstimate` for the
+    /// single-probe byte-position fallback when a timestamp seek on an index-less container times out.
+    var resolvedByteSize: Int64? {
+        winCond.lock()
+        defer { winCond.unlock() }
+        return fileSize > 0 ? fileSize : nil
     }
 
     /// Wall-clock deadline for reads. Armed by `beginReadDeadline` to abort
@@ -411,13 +580,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         readDeadline = .distantFuture
     }
 
+    /// Deadline expired; latches `readDeadlineFired` at the check sites.
+    private var readDeadlinePassedOrAborted: Bool { isPastReadDeadline }
+
     // Streaming task/session held so teardown can cancel and unblock streamDownloadSync.
     private var streamingSession: URLSession?
     private var streamingTask: URLSessionDataTask?
     // Suspend/resume calls are balanced under streamLock.
     private var streamingTaskSuspended = false
 
-    /// Unblock a suspended av_read_frame without freeing resources.
+    /// Unblock a suspended av_read_frame and release the live network connection.
     /// Must be called BEFORE acquiring the demuxer's access lock.
     func markClosed() {
         isClosed = true
@@ -433,8 +605,25 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         sTask?.cancel()
         winCond.lock()
         connGeneration &+= 1
+        // #93/#96 residual: cancel the persistent Range GET here, not only in close(). markClosed is
+        // the abort used by the #79 reopen path (dem.markClosed() to unblock a wedged read); leaving
+        // its long-lived open-ended connection alive lets it keep draining the origin for the whole
+        // reopen + first-read window, and that connection fair-shares the origin's bandwidth with the
+        // fresh reader's cold read, which is exactly the per-connection starvation behind the residual
+        // 15-30s cold reads. The AVIO context is untouched (close() still frees it); only the socket
+        // is released. Grab under winCond, invalidate outside it (mirrors close()).
+        let session = activeSession
+        let task = activeTask
+        let persistentWasSuspended = persistentTaskSuspended
+        persistentTaskSuspended = false
+        activeSession = nil
+        activeTask = nil
+        connEnded = true
         winCond.broadcast()
         winCond.unlock()
+        if persistentWasSuspended { task?.resume() }
+        task?.cancel()
+        session?.invalidateAndCancel()
     }
 
     /// Free all resources. Separate from `markClosed` (step 1: unblock reads)
@@ -482,24 +671,33 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         connGeneration &+= 1
         connEnded = true
         let session = activeSession
+        let task = activeTask
+        let persistentWasSuspended = persistentTaskSuspended
+        persistentTaskSuspended = false
         activeSession = nil
         activeTask = nil
         window = Data()
         winCond.broadcast()
         winCond.unlock()
+        if persistentWasSuspended { task?.resume() }
         session?.invalidateAndCancel()
     }
 
     // MARK: - Read (called by FFmpeg on demux thread)
 
-    fileprivate func read(into buf: UnsafeMutablePointer<UInt8>, size: Int32) -> Int32 {
+    // Internal (not fileprivate) so the #174 backpressure tests can drive the consumer
+    // side directly; production entry stays the C read callback below.
+    func read(into buf: UnsafeMutablePointer<UInt8>, size: Int32) -> Int32 {
         guard !isClosed else { return -1 }
-        if isPastReadDeadline { readDeadlineFired = true; return -1 }
+        if readDeadlinePassedOrAborted { readDeadlineFired = true; return -1 }
         // Check usePersistentReader before isStreaming: live feeds without
         // Content-Length must use the reconnect-capable persistent path.
-        if usePersistentReader { return readPersistent(into: buf, size: size) }
-        if isStreaming { return readStreaming(into: buf, size: size) }
-        return readSeekable(into: buf, size: size)
+        let n: Int32
+        if usePersistentReader { n = readPersistent(into: buf, size: size) }
+        else if isStreaming { n = readStreaming(into: buf, size: size) }
+        else { n = readSeekable(into: buf, size: size) }
+        if n > 0 { applyThrottle(deliveredBytes: Int(n)) }
+        return n
     }
 
     // MARK: - Seekable Read (Range-based)
@@ -513,7 +711,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // fetches so it cannot park the decode queue (issue #27). Mirrors the
             // checks readPersistent already does at its loop head.
             if isClosed { return totalRead > 0 ? Int32(totalRead) : -1 }
-            if isPastReadDeadline { readDeadlineFired = true; return totalRead > 0 ? Int32(totalRead) : -1 }
+            if readDeadlinePassedOrAborted { readDeadlineFired = true; return totalRead > 0 ? Int32(totalRead) : -1 }
 
             bufferLock.lock()
             let bufEnd = currentOffset + Int64(currentBuffer.count)
@@ -581,8 +779,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 guard let data = fetchChunk(from: position, size: fetchSize), !data.isEmpty else {
                     // An aborted fetch (supersede/close/deadline) must report a read
                     // error, not EOF (which would truncate the stream cleanly). issue #27.
-                    if isClosed || isPastReadDeadline {
-                        if isPastReadDeadline { readDeadlineFired = true }
+                    if isClosed || readDeadlinePassedOrAborted {
+                        if readDeadlinePassedOrAborted { readDeadlineFired = true }
                         return totalRead > 0 ? Int32(totalRead) : -1
                     }
                     // nil = transport failure; empty = 2xx with no body (would loop forever otherwise).
@@ -673,16 +871,58 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let requestSize = Int(size)
         var totalRead = 0
 
-        while totalRead < requestSize {
-            if isClosed { return totalRead > 0 ? Int32(totalRead) : -1 }
-            if isPastReadDeadline { readDeadlineFired = true; return totalRead > 0 ? Int32(totalRead) : -1 }
+        // #93 restart latency: accumulate where THIS read spends its time; one summary line fires
+        // on completion when the whole call exceeded the threshold (see SlowReadDiagnostics).
+        let readStart = DispatchTime.now()
+        var diag = SlowReadDiagnostics()
+        func msSince(_ t: DispatchTime) -> Double {
+            Double(DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds) / 1_000_000
+        }
+        // #93/#96 residual: count the reconnect AND time the synchronous connect path it drives
+        // (the old session's invalidateAndCancel + new task setup, all on this demux thread), so a
+        // slow read that sinks its time into reconnecting names it as `connect=` instead of `unaccounted=`.
+        func timedReconnect(seek: Bool, at offset: Int64) {
+            diag.recordReconnect()
+            let connectStart = DispatchTime.now()
+            if seek { seekReconnect(at: offset) } else { startPersistentConnection(at: offset) }
+            diag.recordConnect(ms: msSince(connectStart))
+        }
+        winCond.lock()
+        let diagEntryPosition = position
+        let diagGenAtStart = connGeneration
+        let diagDropsAtStart = staleGenDroppedBytes
+        winCond.unlock()
+        defer {
+            let elapsedMs = msSince(readStart)
+            if elapsedMs >= diag.thresholdMs {
+                winCond.lock()
+                let genAtEnd = connGeneration
+                let dropped = staleGenDroppedBytes - diagDropsAtStart
+                winCond.unlock()
+                diag.recordStaleGenerationDrop(bytes: dropped)
+                if let line = diag.line(elapsedMs: elapsedMs, offset: diagEntryPosition,
+                                        generationSpan: (diagGenAtStart, genAtEnd)) {
+                    EngineLog.emit(line, category: .demux)
+                }
+            }
+        }
 
+        while totalRead < requestSize {
+            diag.recordIteration()
+            if isClosed { return totalRead > 0 ? Int32(totalRead) : -1 }
+            if readDeadlinePassedOrAborted { readDeadlineFired = true; return totalRead > 0 ? Int32(totalRead) : -1 }
+
+            // #93/#96 residual: time the loop-head lock acquisition. A delegate thread holding winCond
+            // across its window copy blocks the read HERE with nothing to show for it, so this turns
+            // that invisible wait into `lockWait=`.
+            let lockWaitStart = DispatchTime.now()
             winCond.lock()
+            diag.recordLockWait(ms: msSince(lockWaitStart))
 
             if activeTask == nil {
                 let target = position
                 winCond.unlock()
-                seekReconnect(at: target)
+                timedReconnect(seek: true, at: target)
                 continue
             }
 
@@ -699,20 +939,27 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     // the cheap window path instead of fetching 4 MB blocks forever.
                     if curPosition == detourRunNextExpected && detourRunBytes >= Self.detourReanchorBytes {
                         detourResetRun()
-                        seekReconnect(at: curPosition)
+                        timedReconnect(seek: true, at: curPosition)
                         continue
                     }
+                    let detourStart = DispatchTime.now()
                     switch serveFromDetour(into: buf.advanced(by: totalRead),
                                            maxLen: requestSize - totalRead,
                                            at: curPosition, allowFetch: true) {
                     case .served(let n):
+                        // A resident-block hit is a pure memcpy (sub-ms); anything slower crossed the network.
+                        let detourMs = msSince(detourStart)
+                        diag.recordDetourServe(ms: detourMs, fetched: detourMs > 2)
                         winCond.lock(); position = curPosition + Int64(n); winCond.broadcast(); winCond.unlock()
                         totalRead += n
                         unproductiveReconnects = 0
                         rateLimitStreak = 0
+                        emitNetworkPhase(.flowing)   // detour cache served: not stalled (#85)
                         detourTrackSequential(at: curPosition, length: n)
                         continue
                     case .rateLimited(let retryAfter):
+                        // #93/#96: account the (throttled) fetch attempt's time so it leaves `unaccounted`.
+                        diag.recordDetourFetchAttempt(ms: msSince(detourStart))
                         // Origin is throttling the detour fetch too (#71). Back off in place and
                         // RETRY the detour fetch; do NOT open a fresh connection (that re-enters
                         // the 429 churn the cache exists to remove). Give up cleanly at the cap.
@@ -720,17 +967,23 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                             EngineLog.emit("[AVIOReader] Detour rate-limit gave up at offset \(curPosition) (\(rateLimitStreak) consecutive 429/503)", category: .demux)
                             return totalRead > 0 ? Int32(totalRead) : -1
                         }
+                        let backoffStart = DispatchTime.now()
                         backoffBeforeReconnect(streak: rateLimitStreak, retryAfter: retryAfter)
+                        diag.recordBackoff(ms: msSince(backoffStart))
                         continue
                     case .miss:
+                        // #93/#96: this is where the residual cold read actually lived. A starved fetch
+                        // rode its budget then missed; account that time (else it hides in `unaccounted`)
+                        // before falling through to the rescue reconnect that serves in ~30-190ms.
+                        diag.recordDetourFetchAttempt(ms: msSince(detourStart))
                         if isClosed { return totalRead > 0 ? Int32(totalRead) : -1 }
-                        if isPastReadDeadline { readDeadlineFired = true; return totalRead > 0 ? Int32(totalRead) : -1 }
+                        if readDeadlinePassedOrAborted { readDeadlineFired = true; return totalRead > 0 ? Int32(totalRead) : -1 }
                         // Hard transport failure: degrade to the OLD single-reconnect behavior.
-                        seekReconnect(at: curPosition)
+                        timedReconnect(seek: true, at: curPosition)
                         continue
                     }
                 }
-                seekReconnect(at: curPosition)
+                timedReconnect(seek: true, at: curPosition)
                 continue
             }
 
@@ -748,8 +1001,17 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 trimWindowLocked()
                 unproductiveReconnects = 0      // real progress
                 rateLimitStreak = 0             // real progress clears the 429 give-up streak (#71)
-                winCond.broadcast()              // window may have shrunk: wake backpressure
+                emitNetworkPhase(.flowing)      // recovered: source delivering again (#85)
+                // #174: resume the suspended transfer once the drain crosses lowWater.
+                var toResume: URLSessionDataTask?
+                if persistentTaskSuspended,
+                   window.count - max(0, Int(position - winStart)) <= Self.winLowWater {
+                    persistentTaskSuspended = false
+                    toResume = activeTask
+                }
+                winCond.broadcast()
                 winCond.unlock()
+                toResume?.resume()
                 continue
             }
 
@@ -775,31 +1037,46 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                                            maxLen: requestSize - totalRead,
                                            at: curPosition, allowFetch: false) {
                     case .served(let n):
+                        diag.recordDetourServe(ms: 0, fetched: false)   // resident-only path
                         winCond.lock(); position = curPosition + Int64(n); winCond.broadcast(); winCond.unlock()
                         totalRead += n
                         unproductiveReconnects = 0
                         rateLimitStreak = 0
+                        emitNetworkPhase(.flowing)   // detour cache served: not stalled (#85)
                         detourTrackSequential(at: curPosition, length: n)
                         continue
                     case .rateLimited, .miss:
                         break   // allowFetch:false never rate-limits; a miss falls through to reconnect
                     }
                 }
-                seekReconnect(at: curPosition)
+                timedReconnect(seek: true, at: curPosition)
                 continue
             }
 
             if !ended {
+                // #174: a suspended task never delivers; resume before waiting (mirrors
+                // readStreaming). Reached when a within-window forward seek lands at the
+                // frontier while the transfer is parked above lowWater.
+                if persistentTaskSuspended {
+                    persistentTaskSuspended = false
+                    let toResume = activeTask
+                    winCond.unlock()
+                    toResume?.resume()
+                    continue
+                }
                 // Wait for the live connection to fill forward. A false return
                 // means connStallTimeout elapsed with no data (socket stall).
+                let waitStart = DispatchTime.now()
                 let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: Self.connStallTimeout), readDeadline))
                 winCond.unlock()
+                diag.recordStallWait(ms: msSince(waitStart), signaled: signaled)
                 // Check deadline before stall handling to avoid misrouting a
                 // deadline wake as a socket stall (which would reconnect).
                 if isPastReadDeadline { continue }
                 if !signaled {
                     if recordReconnectAndShouldGiveUp() {
                         EngineLog.emit("[AVIOReader] Persistent stall gave up at offset \(frontier) (\(unproductiveReconnects) unproductive)\(isLive ? " [live source lost]" : "")", category: .demux)
+                        emitNetworkPhase(.flowing)   // reader is exiting; let state carry the terminal outcome (#85)
                         if isLive {
                             return totalRead > 0 ? Int32(totalRead) : AVERROR_EIO_VALUE
                         }
@@ -807,8 +1084,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     }
                     EngineLog.emit("[AVIOReader] Persistent stall at offset \(frontier), reconnecting", category: .demux)
                     lastUnplannedReconnectAt = Date()
+                    emitNetworkPhase(.reconnecting)   // unplanned reconnect now in flight (#85)
+                    let backoffStart = DispatchTime.now()
                     backoffBeforeReconnect(streak: unproductiveReconnects, retryAfter: 0)
-                    startPersistentConnection(at: frontier)
+                    diag.recordBackoff(ms: msSince(backoffStart))
+                    timedReconnect(seek: false, at: frontier)
                 }
                 continue
             }
@@ -824,6 +1104,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             if giveUp {
                 let streakDesc = isRateLimited ? "\(rateLimitStreak) consecutive 429/503" : "\(unproductiveReconnects) unproductive"
                 EngineLog.emit("[AVIOReader] Persistent reconnect exhausted at offset \(frontier) status=\(status) (\(streakDesc))\(isLive ? " [live source lost]" : "")", category: .demux)
+                emitNetworkPhase(.flowing)   // reader is exiting; let state carry the terminal outcome (#85)
                 if isLive {
                     return totalRead > 0 ? Int32(totalRead) : AVERROR_EIO_VALUE
                 }
@@ -832,8 +1113,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             let backoffStreak = isRateLimited ? rateLimitStreak : unproductiveReconnects
             EngineLog.emit("[AVIOReader] Persistent conn ended at offset \(frontier) status=\(status), reconnecting (streak=\(backoffStreak) retryAfter=\(retryAfter)s)", category: .demux)
             lastUnplannedReconnectAt = Date()
+            emitNetworkPhase(.reconnecting)   // unplanned reconnect now in flight (#85)
+            let backoffStart = DispatchTime.now()
             backoffBeforeReconnect(streak: backoffStreak, retryAfter: retryAfter)
-            startPersistentConnection(at: frontier)
+            diag.recordBackoff(ms: msSince(backoffStart))
+            timedReconnect(seek: false, at: frontier)
         }
 
         return Int32(totalRead)
@@ -971,10 +1255,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let rangeEnd = offset + Int64(size) - 1
         var request = URLRequest(url: requestURL())
         request.setValue("bytes=\(offset)-\(rangeEnd)", forHTTPHeaderField: "Range")
-        request.timeoutInterval = min(15, chunkRequestTimeout)
+        // #93/#96: a starved backward-scrub detour fetch must abort fast (the rescue reconnect serves
+        // instantly), so this path uses the tight interactive budget, not the full chunk timeout.
+        let budget = Self.effectiveDetourBudget(chunkRequestTimeout: chunkRequestTimeout)
+        request.timeoutInterval = budget
         applyExtraHeaders(&request)
         do {
-            let (data, response) = try syncRequest(request, budget: chunkRequestTimeout)
+            let (data, response) = try syncRequest(request, budget: budget)
             if let http = response as? HTTPURLResponse {
                 let status = http.statusCode
                 if status == 429 || status == 503 {
@@ -1019,7 +1306,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     /// Open a fresh Range: bytes=<offset>- connection. Bumps generation so
     /// late callbacks from the old connection are ignored.
-    private func startPersistentConnection(at offset: Int64) {
+    private func startPersistentConnection(at offset: Int64, boundedTo: Int64? = nil) {
         winCond.lock()
         connGeneration &+= 1
         let generation = connGeneration
@@ -1028,19 +1315,32 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         connEnded = false
         connStatus = 0
         connRetryAfter = 0
+        connStartedAt = DispatchTime.now()   // #93: time-to-first-data per generation
+        connFirstDataSeen = false
         let oldSession = activeSession
+        let oldTask = activeTask
+        let oldSuspended = persistentTaskSuspended
+        persistentTaskSuspended = false
         activeSession = nil
         activeTask = nil
-        // Wake a backpressure-blocked old-gen delegate so it sees it is stale.
         winCond.broadcast()
         winCond.unlock()
 
+        // #174: balance a pending suspend before cancel (mirrors the streaming teardown).
+        if oldSuspended { oldTask?.resume() }
         oldSession?.invalidateAndCancel()
 
         if isClosed { return }
 
         var request = URLRequest(url: requestURL())
-        request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+        // #93 residual: a bounded open connection asks for a finite range so an origin that dribbles
+        // the open-ended `bytes=0-` stream serves it as a fast finite GET. The 206 Content-Range still
+        // carries the total size, so fileSize resolution (issue #70) is unaffected.
+        if let boundedTo {
+            request.setValue("bytes=\(offset)-\(offset + boundedTo - 1)", forHTTPHeaderField: "Range")
+        } else {
+            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+        }
         request.timeoutInterval = 0  // long-lived; stalls handled by the reader
         applyExtraHeaders(&request)
 
@@ -1074,13 +1374,24 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     }
 
     /// Force-copies `data` into the sliding window and applies backpressure by
-    /// blocking until the consumer drains below winHighWater. Force-copy releases
-    /// source dispatch_data per delivery (same leak control as the chunk path).
+    /// suspending the task once the window exceeds winHighWater (#174); readPersistent
+    /// resumes it when the consumer drains below winLowWater. Never blocks: parking this
+    /// delegate callback has no flow-control contract (TLS/H2 transports keep reading at
+    /// line rate into unbounded internal buffers, the #174 EXC_RESOURCE). Force-copy
+    /// releases source dispatch_data per delivery (same leak control as the chunk path).
     fileprivate func appendPersistentData(_ data: Data, generation: Int) {
         winCond.lock()
         guard generation == connGeneration, !isFullyClosed else {
+            // #93: a slow read's summary line reports how much data the stale-generation
+            // guard discarded while the read waited.
+            staleGenDroppedBytes += Int64(data.count)
             winCond.unlock()
             return
+        }
+        var firstDataMs: Double? = nil
+        if !connFirstDataSeen {
+            connFirstDataSeen = true
+            firstDataMs = Double(DispatchTime.now().uptimeNanoseconds - connStartedAt.uptimeNanoseconds) / 1_000_000
         }
         let count = data.count
         let base = window.count
@@ -1094,13 +1405,32 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         addBytesFetched(count)
         winCond.broadcast()
-        // Backpressure: 0.2s timeout is belt-and-suspenders; correctness from broadcasts.
-        while generation == connGeneration && !isClosed {
-            let ahead = window.count - max(0, Int(position - winStart))
-            if ahead <= Self.winHighWater { break }
-            _ = winCond.wait(until: Date(timeIntervalSinceNow: 0.2))
+        // Deliveries already dispatched before the suspend takes effect still land here
+        // (flag already set, no double-suspend), so the window can overshoot highWater by
+        // the transport's in-flight amount; the suspend count stays balanced via the flag.
+        var toSuspend: URLSessionDataTask?
+        let ahead = window.count - max(0, Int(position - winStart))
+        if ahead > Self.winHighWater, !persistentTaskSuspended, !isClosed {
+            persistentTaskSuspended = true
+            toSuspend = activeTask
         }
         winCond.unlock()
+        toSuspend?.suspend()
+        if let firstDataMs {
+            // #93/#96 residual: a slow first-data gap is release-visible so a device trace can pair it
+            // with the response-header timing above. Small header gap + large first-data gap = the body
+            // stalled after headers; large header gap = server-side connection queuing. Fast reads stay
+            // on the DEBUG-only path to keep the release log quiet.
+            if firstDataMs > 2000 {
+                EngineLog.emit("[AVIOReader] gen=\(generation) first data after \(Int(firstDataMs))ms",
+                               category: .demux)
+            } else {
+                #if DEBUG
+                EngineLog.emit("[AVIOReader] gen=\(generation) first data after \(Int(firstDataMs))ms",
+                               category: .demux)
+                #endif
+            }
+        }
     }
 
     fileprivate func persistentReceivedResponse(
@@ -1114,10 +1444,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         if status == 429 || status == 503 {
             retryAfter = Self.parseRetryAfter(http)
         }
+        var headerMs: Double? = nil
         winCond.lock()
         if generation == connGeneration {
             connStatus = status
             connRetryAfter = retryAfter
+            // #93/#96 residual: time-to-first-response-header for this generation. A large value here
+            // with a small subsequent first-data gap points at server-side connection queuing (the
+            // origin accepted the socket but withheld the response while it served another connection
+            // of the same file at full rate), the prime suspect for the ~15s cold reads.
+            headerMs = Double(DispatchTime.now().uptimeNanoseconds - connStartedAt.uptimeNanoseconds) / 1_000_000
         }
         // VOD: 200 at offset > 0 means server ignored Range and sent the full body
         // from byte 0 (silent corruption). Reject it. Live is exempt: transcode
@@ -1132,11 +1468,20 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         if generation == connGeneration, !isLive, fileSize <= 0,
            let total = Self.sizeFromResponse(http, requestedOffset: requestedOffset) {
             fileSize = total
+            // #112: share this resolved length so a later side demuxer on the same origin can skip a probe that
+            // might be starved under this connection's load and would otherwise collapse it to forward-only.
+            SourceContentLengthCache.store(total, for: url)
             #if DEBUG
             EngineLog.emit("[AVIOReader] File size: \(total) bytes (data connection)", category: .demux)
             #endif
         }
         winCond.unlock()
+        if let headerMs, headerMs > 2000 {
+            EngineLog.emit(
+                "[AVIOReader] gen=\(generation) response headers after \(Int(headerMs))ms status=\(status)",
+                category: .demux
+            )
+        }
         if status == 200 && requestedOffset > 0 && !isLive {
             EngineLog.emit(
                 "[AVIOReader] server ignored Range (200 for offset \(requestedOffset)); rejecting body",
@@ -1387,27 +1732,110 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         return nil
     }
 
-    private func probeFileSize() -> Int64 {
-        // Range bytes=0- probe (AetherEngine#8: HEAD breaks on Cloudflare-fronted
-        // origins returning 405). Without a known size, streaming mode is used and
-        // SEEK_SET/SEEK_END return -1, breaking MKV/AVI index seeks and scrubbing.
-        if let size = rangeProbeFileSize(), size > 0 {
-            #if DEBUG
-            EngineLog.emit("[AVIOReader] File size: \(size) bytes (Range probe)", category: .demux)
-            #endif
-            return size
+    /// #112: resolve the source length for the open, preferring a live probe and falling back to a length another
+    /// demuxer already resolved for the same origin. A fresh probe here can be 429'd or answered without a length
+    /// while the video producer is hammering the origin, which would drop this reader to forward-only streaming so
+    /// every `avformat_seek_file` returns -1 and PGS reconstruction reads nothing. The producer's persistent open
+    /// caches the real length (SourceContentLengthCache.store at the data-connection response), so a starved probe
+    /// reuses it and stays byte-seekable. A successful probe also seeds the cache for whoever opens next.
+    private func resolveInitialFileSize() -> Int64 {
+        let probed = probeFileSize()
+        if probed > 0 {
+            SourceContentLengthCache.store(probed, for: url)
+            return probed
         }
-        return headProbeFileSize()
+        if let cached = SourceContentLengthCache.lookup(url), cached > 0 {
+            EngineLog.emit("[AVIOReader] size probe empty; reusing cached \(cached) bytes to keep seekability (#112)", category: .demux)
+            return cached
+        }
+        return probed
     }
 
-    /// Open-ended Range bytes=0- GET cancelled at didReceive response (no body transfers).
-    /// Returns the total from Content-Range on 206, or expectedContentLength on 2xx (origins
-    /// that ignore Range). bytes=0- over bytes=0-0: some origins special-case the single-byte
-    /// form and omit length, then 429 the HEAD fallback (issue #70); bytes=0- answers with a
-    /// proper Content-Range in one shot.
-    private func rangeProbeFileSize() -> Int64? {
+    /// Concurrent queue for the staggered open-time size probes; each probe blocks its
+    /// worker on a semaphore-driven URLSession round-trip.
+    private static let sizeProbeQueue = DispatchQueue(label: "aether.avio.size-probe", attributes: .concurrent)
+
+    /// How long the primary open-ended range probe runs alone before the two fallback
+    /// probes fire. Fast origins resolve well inside this window and never see a
+    /// fallback request (identical wire behavior to the old sequential ladder).
+    static let sizeProbeStaggerSeconds: TimeInterval = 0.75
+
+    /// Shared, condition-guarded state for the staggered-concurrent size probes. Every field is
+    /// touched only while `cond` is held, so the box is safe to capture in the @Sendable probe closures.
+    private final class ProbeSizeState: @unchecked Sendable {
+        let cond = NSCondition()
+        var resolvedSize: Int64 = -1
+        var outstanding = 0
+    }
+
+    private func probeFileSize() -> Int64 {
+        // Staggered-concurrent ladder (#107 follow-up). The probes themselves are unchanged:
+        // Range bytes=0- primary (AetherEngine#8: HEAD breaks on Cloudflare-fronted origins
+        // returning 405), HEAD for live-transcode endpoints that reject Range, and the #126
+        // bounded bytes=0-1 for origins that answer bytes=0- with 200/chunked but honor real
+        // ranges. Sequentially each failing probe cost a full origin round-trip; a live tuner
+        // pays its ~4 s tune-in on EVERY connection, so the ladder tripled the open latency
+        // of every genuinely length-less source. The fallbacks now start after a short
+        // stagger and run in parallel; the first positive size wins.
+        // All mutable probe state lives inside ProbeSizeState, guarded entirely by its own
+        // NSCondition, so the box is a safe capture for the @Sendable asyncAfter closures below
+        // (Swift 6 SendableClosureCaptures otherwise flags the raw local vars and the run thunk).
+        let state = ProbeSizeState()
+
+        func launch(after delay: TimeInterval, name: String, _ run: @escaping @Sendable () -> Int64) {
+            state.cond.lock(); state.outstanding += 1; state.cond.unlock()
+            Self.sizeProbeQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                state.cond.lock()
+                let alreadyResolved = state.resolvedSize > 0
+                state.cond.unlock()
+                let closed = self?.isClosed ?? true
+                let size = (alreadyResolved || closed) ? -1 : run()
+                state.cond.lock()
+                if size > 0, state.resolvedSize <= 0 {
+                    state.resolvedSize = size
+                    EngineLog.emit("[AVIOReader] File size: \(size) bytes (\(name))", category: .demux)
+                }
+                state.outstanding -= 1
+                state.cond.broadcast()
+                state.cond.unlock()
+            }
+        }
+
+        launch(after: 0, name: "Range probe") { [weak self] in
+            self?.rangeProbeFileSize(range: "bytes=0-") ?? -1
+        }
+        launch(after: Self.sizeProbeStaggerSeconds, name: "HEAD fallback") { [weak self] in
+            self?.headProbeFileSize() ?? -1
+        }
+        launch(after: Self.sizeProbeStaggerSeconds, name: "bounded-range fallback") { [weak self] in
+            self?.rangeProbeFileSize(range: "bytes=0-1") ?? -1
+        }
+
+        // Budget mirrors a single sequential probe (its own 20-25 s ceiling) plus the stagger;
+        // isClosed teardown breaks the individual probes, which then signal outstanding down.
+        let deadline = Date(timeIntervalSinceNow: Self.sizeProbeStaggerSeconds + min(25, chunkRequestTimeout) + 2)
+        state.cond.lock()
+        while state.resolvedSize <= 0 && state.outstanding > 0 {
+            if !state.cond.wait(until: deadline) { break }
+        }
+        let size = state.resolvedSize
+        state.cond.unlock()
+        if size <= 0 {
+            EngineLog.emit("[AVIOReader] no probe resolved a size, streaming mode (forward-only)", category: .demux)
+        }
+        return size > 0 ? size : -1
+    }
+
+    /// Range GET cancelled at didReceive response (no body transfers). Returns the total from
+    /// Content-Range on 206, or expectedContentLength on 2xx (origins that ignore Range).
+    /// The primary probe is the open-ended bytes=0- form; bytes=0- over bytes=0-0: some origins
+    /// special-case the single-byte form and omit length, then 429 the HEAD fallback (issue #70);
+    /// bytes=0- answers with a proper Content-Range in one shot. The bounded bytes=0-1 form is
+    /// the #126 last-resort probe for origins that answer bytes=0- without a length but honor
+    /// real ranges.
+    private func rangeProbeFileSize(range: String) -> Int64? {
         var request = URLRequest(url: url)
-        request.setValue("bytes=0-", forHTTPHeaderField: "Range")
+        request.setValue(range, forHTTPHeaderField: "Range")
         request.timeoutInterval = 20
         applyExtraHeaders(&request)
 
@@ -1427,14 +1855,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // open returns at once (issue #27). Playback keeps its 25s ceiling.
         let probeBudget = min(25, chunkRequestTimeout)
         if Self.awaitSignal(semaphore, budget: probeBudget, pollInterval: 0.1,
-                            shouldAbort: { [weak self] in self?.isClosed == true }) != .signaled {
+                            shouldAbort: { [weak self] in
+                                self?.isClosed == true
+                            }) != .signaled {
             task.cancel()
-            EngineLog.emit("[AVIOReader] Range probe timed out, trying HEAD", category: .demux, level: .verbose)
+            EngineLog.emit("[AVIOReader] Range probe (\(range)) timed out", category: .demux, level: .verbose)
             return nil
         }
 
         if delegate.totalSize == nil {
-            EngineLog.emit("[AVIOReader] Range probe didn't yield a size, trying HEAD", category: .demux, level: .verbose)
+            EngineLog.emit("[AVIOReader] Range probe (\(range)) didn't yield a size", category: .demux, level: .verbose)
         }
         return delegate.totalSize
     }
@@ -1452,16 +1882,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             let (_, response) = try syncRequest(request, budget: chunkRequestTimeout)
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode) else {
-                EngineLog.emit("[AVIOReader] HEAD failed (HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)), streaming mode", category: .demux, level: .verbose)
+                EngineLog.emit("[AVIOReader] HEAD failed (HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1))", category: .demux, level: .verbose)
                 return -1
             }
             let length = http.expectedContentLength
             #if DEBUG
-            EngineLog.emit("[AVIOReader] File size: \(length) bytes (HEAD fallback)\(length <= 0 ? " streaming mode" : "")", category: .demux)
+            EngineLog.emit("[AVIOReader] File size: \(length) bytes (HEAD fallback)", category: .demux)
             #endif
             return length
         } catch {
-            EngineLog.emit("[AVIOReader] HEAD probe failed: \(error.localizedDescription), streaming mode", category: .demux, level: .verbose)
+            EngineLog.emit("[AVIOReader] HEAD probe failed: \(error.localizedDescription)", category: .demux, level: .verbose)
             return -1
         }
     }
@@ -1578,7 +2008,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // read aborts within ~100ms instead of riding the full budget (issue #27).
         let outcome = Self.awaitSignal(
             semaphore, budget: budget, pollInterval: 0.1,
-            shouldAbort: { [weak self] in self?.isClosed == true || self?.isPastReadDeadline == true }
+            shouldAbort: { [weak self] in self?.isClosed == true || self?.readDeadlinePassedOrAborted == true }
         )
         guard outcome == .signaled else {
             task.cancel()
@@ -1668,20 +2098,18 @@ final class DetourBlockCache: @unchecked Sendable {
 
 /// Preserves Range + extra headers across cross-host redirects. URLSession strips
 /// custom headers on host change; without this, CDN behind AIOStreams proxy gets a
-/// plain GET and either streams the full body or 400s.
+/// plain GET and either streams the full body or 400s. Credential headers follow
+/// RedirectHeaderPolicy (#126): same-host destinations only, never cross-origin.
 private func redirectPreservingHeaders(
     task: URLSessionTask,
     newRequest request: URLRequest,
     extraHeaders: [String: String]
 ) -> URLRequest {
-    var updated = request
-    if let originalRange = task.originalRequest?.value(forHTTPHeaderField: "Range") {
-        updated.setValue(originalRange, forHTTPHeaderField: "Range")
-    }
-    for (name, value) in extraHeaders {
-        updated.setValue(value, forHTTPHeaderField: name)
-    }
-    return updated
+    RedirectHeaderPolicy.redirectRequest(
+        request,
+        originalURL: task.originalRequest?.url,
+        originalRange: task.originalRequest?.value(forHTTPHeaderField: "Range"),
+        extraHeaders: extraHeaders)
 }
 
 // MARK: - Persistent Read Delegate
@@ -1929,12 +2357,21 @@ enum AVIOReaderError: Error, CustomStringConvertible {
     case allocationFailed
     case noResponse
     case requestTimeout
+    /// AE#140: an HLS playlist body arrived on the raw-byte live reader (misroute). Surfaced to load()
+    /// so it can fail closed with a typed rejection instead of looping the endless-feed reconnect.
+    case hlsPlaylistOnRawLivePath
+    /// AE#154: an HLS playlist body arrived on the non-live loopback reader. FFmpeg (built with
+    /// --disable-network) can never demux it; surfaced to load() so it reroutes the source onto the
+    /// native remote-HLS bypass instead of dying with a bare AVERROR_INVALIDDATA.
+    case hlsPlaylistOnVODPath
 
     var description: String {
         switch self {
         case .allocationFailed: return "Failed to allocate AVIO buffer"
         case .noResponse: return "No response from server"
         case .requestTimeout: return "Request timed out"
+        case .hlsPlaylistOnRawLivePath: return "HLS playlist supplied to the raw live path"
+        case .hlsPlaylistOnVODPath: return "HLS playlist supplied to the VOD loopback path"
         }
     }
 }

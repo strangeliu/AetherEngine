@@ -17,7 +17,7 @@ extension HLSVideoEngine {
 
     // MARK: - Segment planning
 
-    /// True when the indexed keyframe list is dense enough to trust for a keyframe-aligned plan (#64).
+    /// True when the indexed keyframe list is dense enough AND wide enough to trust for a keyframe-aligned plan (#64, #91).
     ///
     /// MPEG-TS / M2TS have no upfront keyframe table the way MKV Cues / MP4 stss do: the libavformat
     /// index holds only what `avformat_find_stream_info` plus the mid-file cue-prewarm seek happened to
@@ -25,20 +25,37 @@ extension HLSVideoEngine {
     /// handful near the seek point). `buildKeyframeSegmentPlan` would then emit a single multi-thousand-
     /// second first segment, and the `frag_custom` muxer buffers that whole span in libavformat's
     /// interleaver before its first flush, which on a 110 min Blu-ray climbed to ~13 GB of RAM and
-    /// swapped until the device disk filled. The witness is the largest gap between consecutive
-    /// keyframes: a real index never gaps more than a few GOPs (well under the cap), a clustered TS
-    /// index gaps by thousands of seconds. Such an index is routed to the uniform-stride fallback.
+    /// swapped until the device disk filled.
+    ///
+    /// Two witnesses, both required:
+    ///
+    /// - **Gap (#64)**: the largest gap between consecutive keyframes. A real index never gaps more than
+    ///   a few GOPs (well under the cap); a clustered TS index gaps by thousands of seconds.
+    /// - **Coverage (#91)**: the span from the first to the last indexed keyframe. When a remote MKV's
+    ///   Cues tail read fails, the prewarm seek loads nothing and only the open-time keyframes survive,
+    ///   all bunched within the first few seconds. Their gaps are tiny so the gap check passes, but the
+    ///   index spans almost none of the title. The keyframe planner cuts segment 0 at the first keyframe
+    ///   at-or-after `targetSegmentDuration`; with no keyframe that far out the plan degenerates to one
+    ///   whole-file segment, from which AVPlayer loads zero tracks. Below one segment of coverage the
+    ///   keyframe planner cannot make even the first cut, so such an index is rejected here.
+    ///
+    /// Coverage is the span between keyframes, never reaching to EOF, so a dense index that stops early
+    /// (the trailing-gap-not-counted case) is unaffected: its span already exceeds one segment.
+    /// An index failing either witness is routed to the uniform-stride fallback.
     static func keyframeIndexIsTrustworthy(
         keyframes: [Int64],
         videoTimeBase: AVRational,
         sourceDurationSeconds: Double,
-        maxTrustedGapSeconds: Double = Swift.max(HLSVideoEngine.targetSegmentDuration * 4, 30)
+        maxTrustedGapSeconds: Double = Swift.max(HLSVideoEngine.targetSegmentDuration * 4, 30),
+        minCoverageSeconds: Double = HLSVideoEngine.targetSegmentDuration
     ) -> Bool {
         guard keyframes.count >= 2,
               sourceDurationSeconds > 0,
               videoTimeBase.num > 0, videoTimeBase.den > 0 else { return false }
         let tb = Double(videoTimeBase.num) / Double(videoTimeBase.den)
         let sorted = keyframes.sorted()
+        let coverageSeconds = Double(sorted[sorted.count - 1] - sorted[0]) * tb
+        guard coverageSeconds >= minCoverageSeconds else { return false }
         var largestGapSeconds = 0.0
         for i in 1..<sorted.count {
             let gapSeconds = Double(sorted[i] - sorted[i - 1]) * tb
@@ -138,6 +155,54 @@ extension HLSVideoEngine {
         return plan
     }
 
+    /// Segments shorter than this are folded into a neighbour by `collapseShortSegments`. A keyframe
+    /// cluster (several IRAPs within a few frames) otherwise makes `buildKeyframeSegmentPlan` emit
+    /// sub-frame segments whose narrow [start,end) window can miss every demuxed keyframe, so the producer
+    /// never cuts that index and the advertised-but-unproduced segment wedges playback. Well above a single
+    /// frame (~40 ms) and well below a normal ~`targetSegmentDuration` segment, so only degenerate cluster
+    /// segments are affected.
+    static let minSegmentDurationSeconds: Double = 1.0
+
+    /// Fold every plan segment shorter than `minDurationSeconds` into a neighbour so no advertised segment
+    /// has a window too narrow to contain a demuxed keyframe. Plan and producer share one boundary list
+    /// (`segmentBoundaries = plan.map(startPts)`), and the producer only emits a segment index when a
+    /// keyframe's PTS maps into its window (`segmentOffset`); a sub-frame window from a keyframe cluster can
+    /// catch none, so that index is skipped and its later fetch wedges AVPlayer (CoreMedia -15628 ->
+    /// endless item reload; Sodalite near-EOF resume hang, device-confirmed). Merging widens the window so
+    /// a resident keyframe is guaranteed and the two agree. Interior/final short segments fold into the
+    /// PRECEDING kept segment; a too-short first segment (no predecessor) folds forward into its successor.
+    /// Every kept boundary is still an original plan boundary (a real keyframe), and total duration is
+    /// conserved. Pure for offline testing.
+    static func collapseShortSegments(_ plan: [Segment], minDurationSeconds: Double) -> [Segment] {
+        guard plan.count > 1, minDurationSeconds > 0 else { return plan }
+        var out: [Segment] = []
+        out.reserveCapacity(plan.count)
+        for seg in plan {
+            if seg.durationSeconds < minDurationSeconds, let last = out.last {
+                out[out.count - 1] = Segment(
+                    startPts: last.startPts,
+                    endPts: seg.endPts,
+                    startSeconds: last.startSeconds,
+                    durationSeconds: last.durationSeconds + seg.durationSeconds,
+                    discontinuous: last.discontinuous)
+            } else {
+                out.append(seg)
+            }
+        }
+        // A too-short FIRST segment has no predecessor to swallow it; fold it forward into its successor.
+        if out.count > 1, out[0].durationSeconds < minDurationSeconds {
+            let a = out[0], b = out[1]
+            out[1] = Segment(
+                startPts: a.startPts,
+                endPts: b.endPts,
+                startSeconds: a.startSeconds,
+                durationSeconds: a.durationSeconds + b.durationSeconds,
+                discontinuous: a.discontinuous)
+            out.removeFirst()
+        }
+        return out
+    }
+
     /// Scan packets for in-band VPS/SPS/PPS when hvcC `numOfArrays=0` (DV P5 MP4 encoders, e.g. Wandering Earth 2 WEB-DL, issue #19). AVPlayer symptom: `item.tracks count=2`, `fourCC=<no fdesc>`, `CoreMediaErrorDomain -4`. Caller must seek back after this consumes packets.
     func rebuildHEVCExtradataWithInBandParameterSets(
         demuxer: Demuxer,
@@ -217,6 +282,55 @@ extension HLSVideoEngine {
         return hvcC
     }
 
+    /// Rewrite an hvcC config record to keep only the VPS(32)/SPS(33)/PPS(34) parameter-set arrays, dropping
+    /// SEI_PREFIX(39)/SEI_SUFFIX(40) and any other NAL arrays. libx265 (and other encoders) embed a large
+    /// user-data SEI_PREFIX array in the hvcC; the VOD muxer forwards the source config record verbatim, so
+    /// that array reaches the fMP4 init sample description. Apple TV hardware builds the HEVC format
+    /// description straight from the hvcC parameter-set arrays and rejects a record carrying non-parameter-set
+    /// arrays: `asset.tracks count=0`, `AVFoundationErrorDomain -11829`, `CoreMediaErrorDomain -12848` (AE#187).
+    /// macOS and the tvOS Simulator tolerate it, so it only surfaces on device. The live MPEG-TS and direct
+    /// fMP4-HLS paths never hit this because their hvcC is rebuilt from parameter sets alone; canonicalizing
+    /// here aligns the VOD path with them. HDR10 static metadata is unaffected: it rides in-band per-IRAP in
+    /// the media packets (untouched) and in the muxer's `mdcv`/`clli` boxes, not the hvcC SEI array. DV is
+    /// unaffected too: the dvcC/dvvC boxes and RPU live outside the hvcC extradata. Returns nil when the record
+    /// already holds only parameter-set arrays (no rewrite needed) or cannot be parsed as an hvcC.
+    static func canonicalizeHEVCConfigRecord(_ extradata: [UInt8]) -> [UInt8]? {
+        guard extradata.count >= 23 else { return nil }
+        guard extradata[0] == 1 else { return nil }  // configurationVersion; guards against Annex-B / non-hvcC
+        let numOfArrays = Int(extradata[22])
+        guard numOfArrays > 0 else { return nil }  // numOfArrays=0 is the in-band-rebuild path, not this one
+
+        // Collect each array's [start, end) byte range and its NAL type, bounds-checked. Any inconsistency
+        // (truncated record) returns nil so a malformed source is forwarded unchanged rather than corrupted.
+        var arrays: [(type: Int, range: Range<Int>)] = []
+        var offset = 23
+        for _ in 0..<numOfArrays {
+            let arrayStart = offset
+            guard offset + 3 <= extradata.count else { return nil }
+            let nalType = Int(extradata[offset]) & 0x3F
+            let numNalus = (Int(extradata[offset + 1]) << 8) | Int(extradata[offset + 2])
+            offset += 3
+            for _ in 0..<numNalus {
+                guard offset + 2 <= extradata.count else { return nil }
+                let nalLen = (Int(extradata[offset]) << 8) | Int(extradata[offset + 1])
+                offset += 2 + nalLen
+                guard offset <= extradata.count else { return nil }
+            }
+            arrays.append((type: nalType, range: arrayStart..<offset))
+        }
+
+        let parameterSetTypes: Set<Int> = [32, 33, 34]  // VPS, SPS, PPS
+        let kept = arrays.filter { parameterSetTypes.contains($0.type) }
+        guard kept.count < arrays.count else { return nil }  // nothing to drop: already canonical
+
+        var out: [UInt8] = []
+        out.reserveCapacity(23 + kept.reduce(0) { $0 + $1.range.count })
+        out.append(contentsOf: extradata[0..<22])  // header verbatim (profile/tier/level/lengthSize)
+        out.append(UInt8(kept.count))               // rewritten numOfArrays
+        for array in kept { out.append(contentsOf: extradata[array.range]) }
+        return out
+    }
+
     /// ADTS AAC from MPEG-TS arrives without an AudioSpecificConfig in `extradata`; the fMP4 `mp4a`/`esds` sample entry can't be written. Synthesizes a 2-byte ASC, installs it, and clears the TS codec_tag the mov muxer rejects. Returns true when applied; caller strips per-frame ADTS headers.
     static func prepareAACForFMP4(
         _ codecpar: UnsafeMutablePointer<AVCodecParameters>
@@ -261,5 +375,81 @@ extension HLSVideoEngine {
         return profile == 4        // FF_PROFILE_AAC_HE
             || profile == 28       // FF_PROFILE_AAC_HE_V2
             || frameSize == 2048   // SBR doubles the LC frame to 2048 samples
+    }
+
+    /// AE#187 defense-in-depth: strip a zero-sample `sdtp` box from the video track's `stbl` in the captured init.
+    ///
+    /// Our init is a fragmented `empty_moov` init: the `moov` describes no samples (they live in each
+    /// `moof`), so an `sdtp` (per-sample dependency flags) covering zero samples is meaningless. Apple TV's
+    /// HEVC hardware track builder validates the box against the empty sample table and drops the video track
+    /// (item fails -11829 / -12848); macOS and the Simulator ignore the stray box, and FFmpeg's own
+    /// fragmented init omits it. movenc (n8.1.2, the pinned FFmpegBuild) cannot emit this box under
+    /// `empty_moov` (it zeroes `track->entry` before writing the `stbl`), but a consumer that links an older
+    /// FFmpeg the wrong way (AE#187: a `-force_load`ed 7.1.5 shadowing the vendored 2.2.0) still does, so the
+    /// guard runs on the emitted init bytes and neutralizes the box regardless of who wrote it. Returns nil
+    /// (init forwarded unchanged) when the init is not parseable, has no `moov`/video track, or the video
+    /// `stbl` carries no zero-sample `sdtp`.
+    static func stripEmptyVideoSampleDependencyBox(fromInit initBytes: [UInt8]) -> [UInt8]? {
+        let b = initBytes
+        let n = b.count
+        guard n >= 8 else { return nil }
+
+        func u32(_ o: Int) -> UInt32? {
+            guard o >= 0, o + 4 <= n else { return nil }
+            return (UInt32(b[o]) << 24) | (UInt32(b[o + 1]) << 16) | (UInt32(b[o + 2]) << 8) | UInt32(b[o + 3])
+        }
+        func fourcc(_ o: Int) -> String? {
+            guard o >= 0, o + 4 <= n else { return nil }
+            return String(bytes: b[o..<o + 4], encoding: .ascii)
+        }
+        func boxes(in start: Int, _ end: Int) -> [(boxStart: Int, type: String, payloadStart: Int, boxEnd: Int)] {
+            var out: [(Int, String, Int, Int)] = []
+            var o = start
+            while o + 8 <= end {
+                guard let size = u32(o), size != 1, let t = fourcc(o + 4) else { break }
+                let boxSize = size == 0 ? (end - o) : Int(size)
+                guard boxSize >= 8, o + boxSize <= end else { break }
+                out.append((o, t, o + 8, o + boxSize))
+                o += boxSize
+            }
+            return out.map { (boxStart: $0.0, type: $0.1, payloadStart: $0.2, boxEnd: $0.3) }
+        }
+
+        guard let moov = boxes(in: 0, n).first(where: { $0.type == "moov" }) else { return nil }
+        let moovChildren = boxes(in: moov.payloadStart, moov.boxEnd)
+
+        for trak in moovChildren where trak.type == "trak" {
+            let trakChildren = boxes(in: trak.payloadStart, trak.boxEnd)
+            guard let mdia = trakChildren.first(where: { $0.type == "mdia" }) else { continue }
+            let mdiaChildren = boxes(in: mdia.payloadStart, mdia.boxEnd)
+            guard let hdlr = mdiaChildren.first(where: { $0.type == "hdlr" }),
+                  fourcc(hdlr.payloadStart + 8) == "vide" else { continue }   // hdlr: v/flags(4)+pre_defined(4)+handler_type(4)
+            guard let minf = mdiaChildren.first(where: { $0.type == "minf" }) else { continue }
+            let minfChildren = boxes(in: minf.payloadStart, minf.boxEnd)
+            guard let stbl = minfChildren.first(where: { $0.type == "stbl" }) else { continue }
+            let stblChildren = boxes(in: stbl.payloadStart, stbl.boxEnd)
+            // A fragmented init's stbl holds no samples; a zero-sample sdtp (box size 12 = 8 header +
+            // 4 version/flags, no per-sample bytes) is the anomaly Apple TV rejects. Leave any sdtp that
+            // actually describes samples (a non-fragmented init) untouched.
+            guard let sdtp = stblChildren.first(where: { $0.type == "sdtp" && ($0.boxEnd - $0.boxStart) == 12 })
+            else { continue }
+
+            var out = Array(b[0..<sdtp.boxStart]) + Array(b[sdtp.boxEnd..<n])
+            let removed = sdtp.boxEnd - sdtp.boxStart
+            // sdtp is nested stbl>minf>mdia>trak>moov; every ancestor header precedes sdtp.boxStart (so its
+            // offset is unchanged in `out`), and each ancestor shrinks by the removed box's size.
+            func patchSize(at boxStart: Int, sub: Int) {
+                let old = (UInt32(out[boxStart]) << 24) | (UInt32(out[boxStart + 1]) << 16)
+                        | (UInt32(out[boxStart + 2]) << 8) | UInt32(out[boxStart + 3])
+                let new = old - UInt32(sub)
+                out[boxStart] = UInt8(new >> 24 & 0xFF); out[boxStart + 1] = UInt8(new >> 16 & 0xFF)
+                out[boxStart + 2] = UInt8(new >> 8 & 0xFF); out[boxStart + 3] = UInt8(new & 0xFF)
+            }
+            for ancestor in [stbl.boxStart, minf.boxStart, mdia.boxStart, trak.boxStart, moov.boxStart] {
+                patchSize(at: ancestor, sub: removed)
+            }
+            return out
+        }
+        return nil
     }
 }

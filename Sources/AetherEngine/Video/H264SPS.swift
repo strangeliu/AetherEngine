@@ -5,6 +5,33 @@ enum H264SPS {
 
     /// Parse cropped dimensions from a raw SPS NAL (with 1-byte NAL header, e.g. 0x67). Returns nil on malformed input.
     static func dimensions(fromNAL nal: [UInt8]) -> (width: Int, height: Int)? {
+        parse(fromNAL: nal).map { ($0.width, $0.height) }
+    }
+
+    /// frame_mbs_only_flag from a raw SPS NAL. false = the stream may code interlaced pictures (PAFF or
+    /// MBAFF). #150: consulted as routing fallback when the demuxer's field_order probe stays UNKNOWN.
+    static func frameMbsOnly(fromNAL nal: [UInt8]) -> Bool? {
+        parse(fromNAL: nal)?.frameMbsOnly
+    }
+
+    /// First SPS NAL (incl. 1-byte header) from codecpar extradata, accepting both layouts: Annex-B
+    /// (MPEG-TS, start-code delimited) and avcC (MP4/MKV, configurationVersion byte 0x01 then
+    /// length-prefixed parameter sets). Returns nil when neither layout yields an SPS.
+    static func spsNAL(fromExtradata extradata: [UInt8]) -> [UInt8]? {
+        guard extradata.count > 1 else { return nil }
+        if extradata[0] == 0x01 {
+            // avcC: version, profile, compat, level, lengthSizeMinusOne, numSPS (low 5 bits), then
+            // per-SPS 2-byte length + NAL.
+            guard extradata.count > 8, (extradata[5] & 0x1f) >= 1 else { return nil }
+            let len = (Int(extradata[6]) << 8) | Int(extradata[7])
+            guard len > 0, extradata.count >= 8 + len else { return nil }
+            let nal = Array(extradata[8..<(8 + len)])
+            return (nal[0] & 0x1f) == 7 ? nal : nil
+        }
+        return extradata.withUnsafeBufferPointer { extractSPSandPPS(fromAnnexB: $0)?.sps }
+    }
+
+    private static func parse(fromNAL nal: [UInt8]) -> (width: Int, height: Int, frameMbsOnly: Bool)? {
         guard nal.count > 1, (nal[0] & 0x1f) == 7 else { return nil }
         let rbsp = unescape(Array(nal[1...]))  // strip NAL header + emulation-prevention (00 00 03 -> 00 00)
         var r = BitReader(rbsp)
@@ -75,7 +102,7 @@ enum H264SPS {
         }
 
         guard width > 0, height > 0 else { return nil }
-        return (width, height)
+        return (width, height, frameMbsOnly)
     }
 
     /// Scan Annex-B for the first SPS (NAL type 7) and PPS (NAL type 8), returned with their 1-byte NAL header.
@@ -104,6 +131,28 @@ enum H264SPS {
         }
         if let sps, let pps { return (sps, pps) }
         return nil
+    }
+
+    /// Scan Annex-B for a coded IDR slice NAL (type 5). #133: a mid-stream live join must open on a true
+    /// IDR, not an open-GOP recovery-point I-slice (type 1) whose references precede the join point; starting
+    /// there renders garbage (green frames) until the next real IDR. Cheap NAL-header walk, no RBSP parse.
+    static func containsIDR(fromAnnexB data: UnsafeBufferPointer<UInt8>) -> Bool {
+        var i = 0
+        let n = data.count
+        func startCode(at p: Int) -> Int {
+            if p + 3 < n, data[p] == 0, data[p+1] == 0, data[p+2] == 0, data[p+3] == 1 { return 4 }
+            if p + 2 < n, data[p] == 0, data[p+1] == 0, data[p+2] == 1 { return 3 }
+            return 0
+        }
+        while i < n {
+            let sc = startCode(at: i)
+            if sc == 0 { i += 1; continue }
+            let start = i + sc
+            guard start < n else { break }
+            if (data[start] & 0x1f) == 5 { return true }
+            i = start
+        }
+        return false
     }
 
     /// Build Annex-B extradata the mov muxer accepts directly; ff_isom_write_avcc sniffs the start code and packs avcC.
