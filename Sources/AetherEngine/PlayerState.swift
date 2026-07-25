@@ -123,10 +123,14 @@ public enum DeinterlaceFieldRate: String, Sendable, Equatable {
 /// Live-join latency profile for loopback live sessions (`LoadOptions.liveJoinProfile`, AetherEngine#195).
 public enum LiveJoinProfile: Sendable, Equatable {
     /// Historical behavior: ~4s segment cut target, served TARGETDURATION >= 6, live-edge holdback
-    /// (and with it the first-manifest startup cushion, AE#189) >= 18s.
+    /// (and with it the first-manifest startup cushion, AE#189) >= 18s. The first playlist always
+    /// waits for the full advertised holdback.
     case standard
     /// Channel-zapping profile: cut live segments at every keyframe past 0.5s, so TARGETDURATION and
-    /// the holdback the join waits for collapse to the source keyframe cadence (typically 3-6s).
+    /// holdback collapse to the source keyframe cadence. The first playlist prefers the full holdback,
+    /// but after two finalized segments a strict-realtime source gets one observed-segment grace,
+    /// clamped to 0.5...2.0s, before a shallow first window is served. That bounded start can produce
+    /// one early -16832 warning or a short rebuffer.
     case fastZap
 }
 
@@ -179,12 +183,14 @@ public struct LoadOptions: Sendable, Equatable {
     /// (AE#189) becomes >= 18s, which a strict-realtime origin can only fill in wall-clock time (10-18s of
     /// black on an IPTV zap). `.fastZap` cuts at every keyframe past 0.5s instead: segments quantize to the
     /// source keyframe cadence, TARGETDURATION follows the real GOP length, and the holdback shrinks with
-    /// it (short-GOP 1080p50 IPTV joins in ~3-6s). The AE#189 contract is unchanged in both profiles (first
-    /// serve only once the window covers the advertised holdback), so long-GOP sources degrade to
-    /// `.standard` behavior automatically. Trade-off: a smaller TARGETDURATION also tightens AVPlayer's
-    /// unchanged-playlist patience and live-edge buffer, so an origin that stalls or bursts mid-stream is
-    /// likelier to rebuffer or error than under `.standard`; opt in for zapping UX, keep `.standard` for
-    /// lean-back viewing. Ignored for `nativeRemoteHLS` and VOD. Default `.standard` (AetherEngine#195).
+    /// it. The first serve still prefers the full holdback, but after two finalized segments a
+    /// strict-realtime source gets one observed-segment grace clamped to 0.5...2.0s, then may serve a
+    /// shallow first window. This bounds black-screen startup but may produce one early `-16832` or a
+    /// short rebuffer. `.standard` retains the full-holdback guarantee. A smaller TARGETDURATION also
+    /// tightens AVPlayer's unchanged-playlist patience and live-edge buffer, so an origin that stalls or
+    /// bursts mid-stream is likelier to rebuffer or error; opt in for zapping UX, keep `.standard` for
+    /// lean-back viewing. Ignored for `nativeRemoteHLS` and VOD. Default `.standard`
+    /// (AetherEngine#195/#208).
     public var liveJoinProfile: LiveJoinProfile = .standard
 
     /// AVPlayer item from the remote URL directly (Jellyfin live `master.m3u8`): no demuxer probe, no loopback. AVPlayer manages live edge / reconnect. Pair with `isLive: true`. Default `false`.
@@ -206,6 +212,15 @@ public struct LoadOptions: Sendable, Equatable {
 
     /// Start the native WebVTT subtitle readers eagerly at load (instead of lazily on `setNativeSubtitleSelected`), so the `/subs_N_M.vtt` segments are already populated when AVKit fetches them under a host-independent selection (e.g. an `EXT-X-MEDIA ... DEFAULT=YES` rendition that AVKit auto-selects). Equivalent to a fully-populated static VOD subtitle file. Only meaningful with `prepareNativeSubtitles`. Default `false` (Sodalite#32 probe).
     public var eagerNativeSubtitleReaders: Bool = false
+
+    /// Confirm E-AC-3 JOC (Dolby Atmos) on this session's audio tracks, so `audioTracks` carries an honest
+    /// `TrackInfo.isAtmos` for a badge instead of the pre-decode guess. No container reliably declares JOC, so
+    /// this runs the same bounded decode pass as `AetherEngine.probeDetectingAtmos` (see `AtmosDetectionOptions`
+    /// for the caps) on a second handle to the source, once per E-AC-3 track, and republishes `audioTracks` as
+    /// tracks confirm. It starts only after the session is up and runs at utility priority, so it never delays
+    /// the first frame. Skipped for live sources and for forward-only custom readers, which cannot be re-read.
+    /// Default `false` (#214 follow-up).
+    public var confirmAtmos: Bool = false
 
     /// Preferred subtitle languages (ISO 639-1/2) used ONLY to choose which native WebVTT rendition is marked DEFAULT=YES in the master, so a host-selected legible track renders (AVKit hides a non-default legible selection as mute-only). Read back as `nativeSubtitleDefaultOrdinal`. Unlike `preferredSubtitleLanguages` this does NOT auto-activate the host-overlay subtitle path, so it won't double up with the native render. Default empty (Sodalite#32).
     public var nativeSubtitlePreferredLanguages: [String] = []
@@ -247,9 +262,15 @@ public struct LoadOptions: Sendable, Equatable {
     /// resident (the two are coupled by construction, see `SegmentCache`). Larger values buffer more of
     /// the source up front (network-dropout robustness) at the cost of disk (segments are disk-backed,
     /// mmap reads) and ahead-of-time demux work: 4K HEVC runs ~ 10 MB per segment, so 150 segments can
-    /// occupy ~ 1.5 GB on disk. The engine clamps to 4...150 (below 4 AVPlayer's own ~ 5-7-segment
-    /// prefetch would starve, see `LiveWindowSizing.minSafeSegments`). nil keeps the historical default
-    /// of 10 (~ 40 s). Ignored for `nativeRemoteHLS`, where AVPlayer talks to the remote server directly.
+    /// occupy ~ 1.5 GB on disk. The engine clamps to 4...2700 (below 4 AVPlayer's own ~ 5-7-segment
+    /// prefetch would starve, see `LiveWindowSizing.minSafeSegments`; 2700 ~ 3 h is a sanity bound that
+    /// covers a whole feature film, so a host's "buffer without limit" option can pass `Int.max`).
+    /// Beyond the historical 150 the real bound is bytes, not segments: the prefetch runs until it
+    /// fills the session retention budget (a quarter of the tmp volume's free space, see
+    /// `HLSVideoEngine.vodRetentionBudgetBytes`) and then tracks the playhead, so a large window
+    /// buffers as much of the source as safely fits rather than a fixed count (#207). nil keeps the
+    /// historical default of 10 (~ 40 s). Ignored for `nativeRemoteHLS`, where AVPlayer talks to the
+    /// remote server directly.
     public var forwardBufferSegments: Int?
 
     /// Autostart at load completion. Default `true`: every load path ends in `host.play()` and a
@@ -305,6 +326,7 @@ public struct LoadOptions: Sendable, Equatable {
         preserveASSMarkup: Bool = false,
         prepareNativeSubtitles: Bool = false,
         eagerNativeSubtitleReaders: Bool = false,
+        confirmAtmos: Bool = false,
         nativeSubtitlePreferredLanguages: [String] = [],
         probesize: Int64? = nil,
         maxAnalyzeDuration: Int64? = nil,
@@ -334,6 +356,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.preserveASSMarkup = preserveASSMarkup
         self.prepareNativeSubtitles = prepareNativeSubtitles
         self.eagerNativeSubtitleReaders = eagerNativeSubtitleReaders
+        self.confirmAtmos = confirmAtmos
         self.nativeSubtitlePreferredLanguages = nativeSubtitlePreferredLanguages
         self.probesize = probesize
         self.maxAnalyzeDuration = maxAnalyzeDuration
@@ -377,7 +400,8 @@ public struct SourceProbe: Sendable {
     public let isDolbyVision: Bool
     /// Dolby Vision profile number (5, 7, 8, 10) read from the dvcC/dvvC configuration record; nil when not DV.
     public let dvProfile: Int?
-    public let audioTracks: [TrackInfo]
+    /// Settable inside the module so `probeDetectingAtmos` can enrich one track without rebuilding the struct field by field.
+    public internal(set) var audioTracks: [TrackInfo]
     /// Includes both text and bitmap (PGS / DVB) variants.
     public let subtitleTracks: [TrackInfo]
     public let metadata: MediaMetadata
@@ -486,7 +510,8 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// Container disposition `COMMENT` (director / cast commentary tracks). Applies to audio and subtitle.
     public let isCommentary: Bool
     /// EAC3 with JOC profile (Dolby Atmos). Lets the UI surface "Atmos" instead of the bed channel count (typically 5.1).
-    public let isAtmos: Bool
+    /// Settable inside the module so `probeDetectingAtmos` can confirm it post-decode without rebuilding the struct field by field.
+    public internal(set) var isAtmos: Bool
 
     /// ASS / SSA tracks only: `[Script Info]` + `[V4+ Styles]` + `[Events]` format line from codec extradata. Hosts rendering ASS styling themselves (see `LoadOptions.preserveASSMarkup`) need it to resolve style references. nil for all other track kinds.
     public let assHeader: String?

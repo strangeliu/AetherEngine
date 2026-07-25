@@ -133,6 +133,22 @@ public final class AetherEngine: ObservableObject {
         recomputeSeekSignal(target: target)
     }
 
+    /// Complete the seek state after a late async recovery landing settled the clock through the
+    /// `$renderedTime` sink. The deadline loop holds the clock at the target and returns without
+    /// finalizing when a pathologically slow source has not served the target GOP within the whole
+    /// extension budget (spinner-at-target rather than the old revert + flap). When the re-anchored
+    /// producer finally serves the target, the sink settles the clock onto it; clear the
+    /// programmatic-seek gate and reconcile the transport here so `state`/`isSeeking` leave `.seeking`
+    /// instead of parking a spinner over a now-live frame. No-op unless a programmatic seek is still in
+    /// flight (the normal in-budget landing finalizes inline and clears this before the sink fires).
+    func finalizeLateRecoverySeekLanding() {
+        guard programmaticSeekInFlight else { return }
+        setProgrammaticSeek(inFlight: false, target: nil)
+        if let nativeHost {
+            reconcileNativeSeekTransport(host: nativeHost, isStarved: false)
+        }
+    }
+
     /// Wired to `HLSVideoEngine.onSeekStateChanged`; see `requestRestart`.
     func setNativeScrubSeek(inFlight: Bool, target: Double?) {
         nativeScrubSeekInFlight = inFlight
@@ -146,6 +162,30 @@ public final class AetherEngine: ObservableObject {
 
     /// Forwarder; for push updates subscribe to `clock.$currentTime` (objectWillChange does NOT fire on ticks).
     public var currentTime: Double { clock.currentTime }
+
+    /// Deactivate the shared `AVAudioSession` when playback is torn down for good. Default `false`.
+    ///
+    /// Opt in only if your app owns the audio session. On an E-AC-3/Atmos BITSTREAM PASSTHROUGH route the
+    /// HDMI sink keeps its own decode ring, and with the session still active it can loop the last MAT
+    /// frame after the player is released (audio keeps stuttering after leaving the video, even off-screen).
+    /// Deactivating on final teardown closes that ring.
+    ///
+    /// It is off by default because the native path deliberately never *activates* the session -- AVKit
+    /// does that per playback (#24) -- so switching this on makes the engine mutate process-global state it
+    /// did not create, using `.notifyOthersOnDeactivation`. An app that plays its own audio (UI sounds, TTS,
+    /// an `AVAudioEngine`, a background music player) would have its session torn out from under it. Only
+    /// a genuine final teardown honours this: `stop()` (with `resetDisplayCriteria: true`), never a
+    /// handoff, reload, or retune.
+    ///
+    /// Applies to every backend, not just the native one. The software and audio renderer paths bypass
+    /// AVKit and activate the session themselves (`activateRendererAudioSession`), so for those the
+    /// deactivation is the engine releasing what the engine took.
+    ///
+    /// The release runs just after the teardown rather than inside it. `setActive(false)` is an XPC round
+    /// trip that takes roughly half a second on an Atmos MAT passthrough route, which inline would be half
+    /// a second of frozen UI before the host's dismiss can start. A `load()` that follows cancels a release
+    /// that has not run yet, so a stop/load pair never loses its session.
+    public var deactivatesAudioSessionOnStop: Bool = false
 
     @Published public internal(set) var duration: Double = 0
 
@@ -655,6 +695,27 @@ public final class AetherEngine: ObservableObject {
     /// (no forward buffer after the budget) is reconciled.
     static let nativeSeekReconcileBudgetSeconds: Double = 8.0
 
+    /// DV/SMB forward-seek revert fix: when the first budget expires but the producer is demonstrably
+    /// serving the target region (buffer at the seek target is above the floor and still growing), the
+    /// seek is slow, not wedged, and the recovery (clock revert + producer re-anchor) would destroy
+    /// in-flight download progress and park the session. Grant a bounded number of shorter extension
+    /// windows so a slow SMB / Dolby-Vision source can land, before falling back to recovery.
+    static let nativeSeekMaxDeadlineExtensions: Int = 4
+    /// Per-extension budget, shorter than the initial budget so a landing is detected promptly.
+    ///
+    /// This also bounds how long `await seek(to:)` can stay suspended. Worst case is
+    /// `8s initial + 4×4s extensions + 4s re-issued seek + 4×4s post-re-anchor waits ≈ 44s`, reached only
+    /// on a source that keeps making measurable progress and then never lands. The loop cannot exceed it:
+    /// both counters are monotone and never reset, so it runs at most 10 iterations before the terminal
+    /// give-up, which reports `.rebuffering`/`.stalled` rather than staying `.seeking`.
+    static let nativeSeekExtensionBudgetSeconds: Double = 4.0
+    /// This much media buffered AT the seek target proves the producer is serving it: extend rather than
+    /// recover. `bufferedEnd`/`seekIsWedged` are blind to it (they only span the pinned pre-seek
+    /// playhead); `NativeAVPlayerHost.bufferedSecondsAtTarget(_:)` measures it directly against the
+    /// target, needing no playhead reference. Presence alone is not enough, see
+    /// `shouldExtendSeekDeadlineForProgress`, which also requires the figure to be growing.
+    static let nativeSeekProgressIslandFloorSeconds: Double = 1.0
+
     /// Native AVPlayer + AVPlayerLayer host. Non-nil between load and stop.
     var nativeHost: NativeAVPlayerHost?
 
@@ -885,6 +946,15 @@ public final class AetherEngine: ObservableObject {
     var subtitleOCRDecoder: EmbeddedSubtitleDecoder?
     var subtitleOCRCursors: [Int: SubtitleDrainCursor] = [:]
     var subtitleOCRPendingStates: [Int: SubtitleOCRPendingState] = [:]
+
+    /// #214 follow-up: `LoadOptions.confirmAtmos` state. The ledger is the session's authority on which
+    /// stream indices carry JOC, because a mid-session audio switch republishes `audioTracks` and would
+    /// otherwise drop a confirmed flag. It is keyed to the source it was gathered from, so it invalidates
+    /// itself on a new item and survives a session-preserving reload of the same one.
+    var atmosConfirmationTask: Task<Void, Never>?
+    var atmosConfirmationDemuxer: Demuxer?
+    var confirmedAtmosStreamIndices: Set<Int32> = []
+    var confirmedAtmosSource: URL?
 
     /// AE#154: publishes the remote-HLS bypass item's legible options as `subtitleTracks`.
     /// Session-scoped; cancelled on load()/stop() alongside the other subtitle tasks.
@@ -1620,6 +1690,11 @@ public final class AetherEngine: ObservableObject {
     private var audioSessionCategoryTask: Task<Void, Never>?
 
     #if os(iOS) || os(tvOS)
+    /// Pending off-main deactivation (#215). See `scheduleAudioSessionDeactivation()`.
+    private var audioSessionDeactivationTask: Task<Void, Never>?
+    #endif
+
+    #if os(iOS) || os(tvOS)
     /// Route-sharing policy the engine declares with the session category. Platform-split (#116):
     /// tvOS keeps `.longFormAudio` for HDMI route negotiation (#24); on iOS that policy marks the
     /// process as a long-form audio client, which pins AVKit's
@@ -1635,6 +1710,7 @@ public final class AetherEngine: ObservableObject {
     public init() throws {
         // Route av_log into EngineLog before any libav* entry point so probe/load diagnostics are captured.
         FFmpegLogBridge.install()
+        _ = DeinterlaceHardwareWarmup.shared
 
         // Declare category + multichannel support but do NOT activate the session here.
         //
@@ -2032,6 +2108,7 @@ public final class AetherEngine: ObservableObject {
         sourceVideoFrameRate = detectedRate
         sourceVideoBitrate = detectedVideoBitrate
         audioTracks = probedAudioTracks
+        applyConfirmedAtmos()
         subtitleTracks = probedSubtitleTracks
         // #88: load-declared external tracks join the list now, BEFORE preferred-language selection
         // and the native rendition table are built from it.
@@ -2150,6 +2227,7 @@ public final class AetherEngine: ObservableObject {
                 state = .error("Failed to load: \(error.localizedDescription)")
                 throw error
             }
+            startAtmosConfirmation()
             return sourceProbe
         }
 
@@ -2470,6 +2548,8 @@ public final class AetherEngine: ObservableObject {
         // video path (the audio-only branch returns earlier and renders no subtitles); a no-op when the
         // preference list is empty, no track matches, or the host already activated one.
         applyPreferredSubtitleSelection(startAnchor: startPosition, sourceDuration: sourceProbe?.durationSeconds)
+        // #214 follow-up: opt-in JOC confirmation runs behind the session, never in front of the first frame.
+        startAtmosConfirmation()
         return sourceProbe
     }
 
@@ -2717,12 +2797,25 @@ public final class AetherEngine: ObservableObject {
             let renderedAtSeekStart = nativeHost?.renderedTime ?? 0
             pendingSeekInitialRenderedPosition = renderedAtSeekStart
             lastRenderedForPendingSeek = renderedAtSeekStart
+            // Direction of travel for landing detection: a forward seek's playhead climbs from the old
+            // position toward (and, once playing, PAST) the target; a backward seek's descends to it.
+            let seekIsForward = clockTarget >= renderedAtSeekStart
             // Await real AVPlayer landing so isSeeking spans it (#37/#38), but bound the wait (#65): a seek
             // AVPlayer can never land (producer-wedge starvation) must not leave the optimistic clock latched
             // forever. A normal/slow-but-buffering seek lands or keeps buffering well within the budget.
-            let landed = await nativeHost?.seek(to: clockTarget,
+            var deadlineExtensionsUsed = 0
+            // Last observed buffer AT the target, so an extension can require the island to be GROWING
+            // rather than merely present: a producer that served 4 s and then died reads identically to
+            // one still filling, and presence alone would buy it the whole extension budget.
+            var lastTargetIslandSeconds: Double?
+            // Recovery fallthrough state (backward-into-unbuffered / true wedge / budget exhausted):
+            // once the producer is re-anchored at the target we hold the clock there and wait on the
+            // re-issued seek for a bounded number of windows rather than reverting to the old position.
+            var reanchored = false
+            var postReanchorWaits = 0
+            var landed = await nativeHost?.seek(to: clockTarget,
                                                 deadlineSeconds: Self.nativeSeekReconcileBudgetSeconds) ?? true
-            if !landed {
+            deadlineLoop: while !landed {
                 // Deadline expired. Only the surviving (winning) generation reconciles; a superseded seek
                 // returns at the guard below and lets the newer seek own the final state.
                 guard loadGeneration == gen, seekGeneration == seekGen else { return }
@@ -2733,12 +2826,42 @@ public final class AetherEngine: ObservableObject {
                     )
                     return
                 }
+                // The `$renderedTime` sink can finalize this very seek underneath the loop, and its
+                // landing predicate is deliberately looser than the loop's: `pendingSeekLanded` accepts
+                // any rendered position within ±5 s of the target (symmetric), while `seekLandedAtTarget`
+                // wants ±0.75 s on the near side. A landing 3 s short of the target therefore settles the
+                // clock and runs `finalizeLateRecoverySeekLanding` (clearing the seek gate, reconciling the
+                // transport) while this loop still reads "not landed" and would go on to re-anchor the
+                // producer and re-issue a backward seek on an item that is already playing, the exact
+                // yank the overshoot rule above exists to prevent. `programmaticSeekInFlight` is the
+                // authoritative "this seek is still ours" latch: it is set before the first host seek and
+                // cleared only by a finalize (here, in the sink, or at the give-up) or `stopInternal`.
+                guard programmaticSeekInFlight else {
+                    EngineLog.emit(
+                        "[AetherEngine] seek finalized elsewhere while the deadline loop waited "
+                        + "(late landing settled through the rendered-time sink); leaving recovery to it",
+                        category: .engine
+                    )
+                    return
+                }
+                // Cancellation of the calling task must not be spent running the recovery at full speed.
+                // `awaitPendingSeekLanding` sleeps on the caller's task, so a cancelled `Task.sleep` throws
+                // instantly and every remaining window returns `false` in microseconds: the loop would burn
+                // its whole budget in one runloop turn and still restart the producer on the way through.
+                // (`host.seek(to:deadlineSeconds:)` runs its deadline on a detached task and is unaffected,
+                // which is why this could not happen before the wait windows existed.) Terminate on the
+                // give-up contract instead: clock held at the target, gate cleared, honest phase reported.
+                guard !Task.isCancelled else {
+                    setProgrammaticSeek(inFlight: false, target: nil)
+                    reconcileNativeSeekTransport(host: host, isStarved: true)
+                    EngineLog.emit(
+                        "[AetherEngine] seek deadline recovery cancelled; holding clock at target "
+                        + "\(String(format: "%.2f", target))s without re-anchoring",
+                        category: .engine
+                    )
+                    return
+                }
                 pendingRecoverySeekDeadlineExpired = true
-                // Eight seconds is a hard interactive cap. A second unbounded AVPlayer seek could
-                // inherit repeated 20 s source stalls and leave the caller suspended for 40+ s.
-                // Keep the original pending seek alive. Re-anchor only a starved producer; a
-                // healthy-but-slow producer is already filling toward the target and restarting it
-                // would throw away useful progress.
                 let avpReal = host.renderedTime
                 // The deadline continuation and AVPlayer completion are both MainActor jobs. If the
                 // completion published renderedTime first, its sink still saw deadlineExpired=false.
@@ -2762,51 +2885,191 @@ public final class AetherEngine: ObservableObject {
                     )
                     return
                 }
+                // Overshoot landing: a zero-tolerance seek lands AT the target, then a *playing* item keeps
+                // moving in the seek direction while the deadline continuation settles, so a forward seek can
+                // render a GOP PAST the target (device: rendered=1289.70 vs target=1288.14, contiguous buffer,
+                // timeControlStatus=playing). The old tolerance treated that overshoot as "not landed" and the
+                // fallthrough re-seeked backward to the exact target, dragging a playing playhead back ~1.5s and
+                // re-stalling it (Brandon: "loading even though it had already started playing, then reverted
+                // back a second or 2"). Accept a landing at/past the target in the seek direction and finalize;
+                // NEVER issue a backward correction for a forward overshoot (overshoot is strictly better for
+                // the user than a re-stall + yank). The opposite bound stays tight so the pinned pre-seek
+                // playhead (forward: far below target; backward: far above) is never mistaken for a landing.
+                if Self.seekLandedAtTarget(
+                    rendered: avpReal, target: clockTarget, forward: seekIsForward) {
+                    EngineLog.emit(
+                        "[AetherEngine] seek landed at deadline "
+                        + "(rendered=\(String(format: "%.2f", avpReal))s "
+                        + "target=\(String(format: "%.2f", clockTarget))s "
+                        + "\(seekIsForward ? "fwd" : "back")); finalizing without re-seek",
+                        category: .engine
+                    )
+                    landed = true
+                    break deadlineLoop
+                }
+                // AE#141: a progressing producer is only worth preserving when its march can actually
+                // deliver the pending target. A far-forward target beyond coverage (640 s target, march at
+                // ~316 s) rides 3x30 s serve timeouts into item death if left to "land late", and the
+                // old-position buffer health cannot see that. Computed BEFORE the extend branch so it can
+                // veto an extension too -- granting 16 s of "land late" to an unreachable target is exactly
+                // what AE#141 forbids.
+                //
+                // Uses the immutable local `clockTarget`, not the published `pendingRecoverySeekClockTarget`:
+                // the $renderedTime sink can retire that field mid-flight (organic progress far from the
+                // target reads as "seek abandoned"), and a nil there would both weaken this gate and make
+                // `recoveryAnchorPosition` fall back to the frozen OLD position -- re-anchoring the producer
+                // at the very spot the user is leaving while the clock is held at, and the seek re-issued
+                // to, the target.
+                let targetBeyondCoverage: Bool = {
+                    guard let session = nativeVideoSession else { return false }
+                    return !session.producerCoversPlaylistTime(clockTarget)
+                }()
+                // DV/SMB forward-seek revert fix: `seekIsWedged`/`bufferedEnd` only measure the buffer
+                // contiguous with AVPlayer's pre-seek playhead, which stays pinned during a pending
+                // zero-tolerance forward seek, so a slow-but-working forward seek (the producer IS
+                // serving the target) reads identically to a true wedge. Reconciling here (clock revert +
+                // producer re-anchor) would discard the in-flight download and park the session flapping on
+                // a slow SMB source. Measure what the producer has actually served AT the target instead,
+                // and extend only while that is above the floor AND still growing.
+                // A backward seek excludes the abandoned playhead's own buffer explicitly: the measurement
+                // window is only wide enough to keep a FAR backward target clear of it, and a near one
+                // (less than the window back) would otherwise read the old, full buffer as progress at the
+                // target and earn an extension the producer never served.
+                let targetIsland = host.bufferedSecondsAtTarget(
+                    clockTarget, excludeAtOrAbove: seekIsForward ? nil : avpReal)
+                if Self.shouldExtendSeekDeadlineForProgress(
+                    targetIslandSeconds: targetIsland,
+                    previousIslandSeconds: lastTargetIslandSeconds,
+                    extensionsUsed: deadlineExtensionsUsed,
+                    maxExtensions: Self.nativeSeekMaxDeadlineExtensions,
+                    islandFloor: Self.nativeSeekProgressIslandFloorSeconds,
+                    targetBeyondProducerCoverage: targetBeyondCoverage
+                ) {
+                    deadlineExtensionsUsed += 1
+                    lastTargetIslandSeconds = targetIsland
+                    // Re-assert the optimistic scrub clock at the target: the host cleared seekInFlight at
+                    // the deadline, un-gating the periodic observer, which could otherwise stick the clock
+                    // at the old playhead while the island fills. `awaitPendingSeekLanding` re-gates it and
+                    // waits on the SAME in-flight seek (no new avPlayer.seek, so the loaded target island is
+                    // not flushed); the producer is deliberately NOT restarted, and together that preserves the
+                    // in-flight target download that the old re-anchor discarded (the ~40s device stall).
+                    nativeClockSeconds = clockTarget
+                    clock.currentTime = target
+                    EngineLog.emit(
+                        "[AetherEngine] seek slow but producer serving target "
+                        + "(island=\(String(format: "%.2f", targetIsland))s at target, "
+                        + "rendered=\(String(format: "%.2f", avpReal))s "
+                        + "buffered=\(String(format: "%.2f", host.bufferedEnd))s); extending budget "
+                        + "\(deadlineExtensionsUsed)/\(Self.nativeSeekMaxDeadlineExtensions)",
+                        category: .engine
+                    )
+                    landed = await host.awaitPendingSeekLanding(
+                        target: clockTarget,
+                        deadlineSeconds: Self.nativeSeekExtensionBudgetSeconds,
+                        forward: seekIsForward)
+                    continue deadlineLoop
+                }
+                lastTargetIslandSeconds = targetIsland
+                // No forward island (or extend budget exhausted). This is a true wedge, a
+                // backward-into-unbuffered seek (the target sits BEHIND the frozen playhead, so
+                // `avPlayerBufferAheadSeconds` never counts it -> island is structurally 0), or a
+                // forward seek that spent its whole extension budget. The old recovery reverted the
+                // clock to the frozen rendered position and reconciled the transport, which on a slow
+                // DV/SMB source is exactly the device-reported failure: the scrubber visibly jumps back
+                // to the pre-seek spot and the session flaps paused<->playing for ~40s while the old
+                // segment drains. Instead HOLD the clock at the target (same UX contract as the extend
+                // branch: scrubber parked at target + buffering spinner), re-anchor the producer to the
+                // target once, re-issue the seek so AVPlayer abandons the old-position buffer and targets
+                // the re-anchored region, and wait for it to land -- reconciling FORWARD to the target,
+                // never back to the rendered position.
                 let wasStarved = seekIsWedged(
                     renderedTime: avpReal, bufferedEnd: host.bufferedEnd)
-                // AE#141: a progressing producer is only worth preserving when its march can
-                // actually deliver the pending target. A far-forward target beyond coverage
-                // (640 s target, march at ~316 s) rides 3x30 s serve timeouts into item death
-                // if left to "land late"; the old-position buffer health cannot see that.
-                let targetBeyondCoverage: Bool = {
-                    guard let target = pendingRecoverySeekClockTarget,
-                          let session = nativeVideoSession else { return false }
-                    return !session.producerCoversPlaylistTime(target)
-                }()
-                let needsReanchor = Self.shouldReanchorProducerAfterSeekDeadline(
-                    isStarved: wasStarved, targetBeyondProducerCoverage: targetBeyondCoverage)
-                nativeClockSeconds = avpReal
-                // currentTime on the 0-based display axis (AE#105 origin); sourceTime stays source PTS for subs.
-                clock.currentTime = PresentationAxis.display(sourcePTS: avpReal + playlistShiftSeconds,
-                                                             origin: sourcePresentationOrigin)
-                clock.sourceTime = avpReal + playlistShiftSeconds
-                setProgrammaticSeek(inFlight: false, target: nil)
-                reconcileNativeSeekTransport(host: host, isStarved: needsReanchor)
-                let recoveryAnchor = Self.recoveryAnchorPosition(
-                    frozenPosition: avpReal, pendingSeekTarget: pendingRecoverySeekClockTarget,
-                    currentRendered: avpReal)
-                if needsReanchor {
-                    reanchorProducerToPlaylistTime(recoveryAnchor)
-                    // The playhead will jump when the restarted producer lets the pending seek land.
-                    reanchorSubtitleOverlays()
-                    pendingRecoverySeekSubtitlesReanchored = true
-                }
-                // pendingRecoverySeekClockTarget deliberately survives this reconcile: the UI
-                // clock gives up the phantom target, but recovery keeps aiming there until rendered
-                // output reaches it or organic playback proves AVPlayer abandoned the seek.
+                // `targetBeyondCoverage` (AE#141) was computed above, before the extend branch, so it
+                // gates both the extension and this re-anchor decision.
                 let reason = wasStarved
                     ? "starved"
                     : (targetBeyondCoverage
                         ? "old position still buffered, target beyond producer coverage"
                         : "old position still buffered")
+                // Hold the optimistic clock at the target; pendingRecoverySeekClockTarget stays set so
+                // applyNativeHostClockTick keeps it there between ticks (no revert to the old playhead).
+                nativeClockSeconds = clockTarget
+                clock.currentTime = target
+                if !reanchored {
+                    reanchored = true
+                    postReanchorWaits = 0
+                    let recoveryAnchor = Self.recoveryAnchorPosition(
+                        frozenPosition: avpReal, pendingSeekTarget: clockTarget,
+                        currentRendered: avpReal)
+                    let didReanchor = Self.shouldReanchorProducerAfterSeekDeadline(
+                        isStarved: wasStarved, targetBeyondProducerCoverage: targetBeyondCoverage)
+                    if didReanchor {
+                        reanchorProducerToPlaylistTime(recoveryAnchor)
+                        // The playhead will jump when the restarted producer lets the pending seek land.
+                        reanchorSubtitleOverlays()
+                        pendingRecoverySeekSubtitlesReanchored = true
+                    }
+                    EngineLog.emit(
+                        "[AetherEngine] seek did not land within budget "
+                        + "(\(deadlineExtensionsUsed) extension\(deadlineExtensionsUsed == 1 ? "" : "s"); "
+                        + "\(reason), "
+                        + "island=\(String(format: "%.2f", targetIsland))s at target, "
+                        + "rendered=\(String(format: "%.2f", avpReal))s "
+                        + "buffered=\(String(format: "%.2f", host.bufferedEnd))s); holding clock at target "
+                        + "\(String(format: "%.2f", target))s"
+                        + (didReanchor
+                            ? " and re-anchored producer at \(String(format: "%.2f", recoveryAnchor))s, re-seeking"
+                            : ", re-seeking without restarting the progressing producer"),
+                        category: .engine
+                    )
+                    // Re-issue the seek toward the (re-anchored) target. A deadline does not cancel the
+                    // prior seek, but this fresh zero-tolerance seek supersedes it and points AVPlayer at
+                    // the re-anchored region so it stops waiting on the abandoned old-position segments.
+                    landed = await host.seek(to: clockTarget,
+                                             deadlineSeconds: Self.nativeSeekExtensionBudgetSeconds)
+                    continue deadlineLoop
+                }
+                // Already re-anchored + re-seeked. Keep holding the clock at the target and wait on the
+                // re-issued seek for a bounded number of windows; the re-anchored producer is serving the
+                // target so it should land within a couple of GOP fetches on any workable source.
+                if postReanchorWaits < Self.nativeSeekMaxDeadlineExtensions {
+                    postReanchorWaits += 1
+                    EngineLog.emit(
+                        "[AetherEngine] holding clock at target \(String(format: "%.2f", target))s while "
+                        + "re-anchored producer serves it (wait \(postReanchorWaits)/"
+                        + "\(Self.nativeSeekMaxDeadlineExtensions))",
+                        category: .engine
+                    )
+                    landed = await host.awaitPendingSeekLanding(
+                        target: clockTarget,
+                        deadlineSeconds: Self.nativeSeekExtensionBudgetSeconds,
+                        forward: seekIsForward)
+                    continue deadlineLoop
+                }
+                // Budget fully spent and still buffering after the re-anchor. Keep the clock held at the
+                // target (no revert, no scrubber jump-back -- the whole point of this path), but do NOT
+                // stay `.seeking`: `programmaticSeekInFlight`/`isSeeking` are cleared only by
+                // setProgrammaticSeek, finalizeLateRecoverySeekLanding, or stopInternal, and none of those
+                // is on a timer. Both $renderedTime exits require host.renderedTime to be PUBLISHED again,
+                // which the periodic observer does not do while waitingToPlayAtSpecifiedRate and the seek
+                // completion withholds while buffering (#123). On a source that never serves the target --
+                // an SMB share dropped mid-seek, a dead producer, the #65 wedge signature of "stall with no
+                // surfaced failure" -- nothing would ever fire and the engine would park in `.seeking`
+                // forever. That is the permanent-spinner class this whole change exists to remove, so
+                // relocating it to the give-up is not acceptable.
+                //
+                // Report the honest phase instead: clear the programmatic-seek gate and reconcile the
+                // transport as starved, which surfaces `.rebuffering`/`.stalled` rather than an
+                // indistinguishable infinite spinner. `pendingRecoverySeekClockTarget` deliberately stays
+                // set so the clock keeps holding at the target and the producer keeps aiming there; a late
+                // landing still settles through the sink, where finalizeLateRecoverySeekLanding is then a
+                // harmless no-op.
+                setProgrammaticSeek(inFlight: false, target: nil)
+                reconcileNativeSeekTransport(host: host, isStarved: true)
                 EngineLog.emit(
-                    "[AetherEngine] seek did not land within \(Self.nativeSeekReconcileBudgetSeconds)s "
-                    + "(\(reason), "
-                    + "rendered=\(String(format: "%.2f", avpReal))s "
-                    + "buffered=\(String(format: "%.2f", host.bufferedEnd))s); reconciled clock"
-                    + (needsReanchor
-                        ? " and re-anchored producer at \(String(format: "%.2f", recoveryAnchor))s"
-                        : " without restarting the progressing producer"),
+                    "[AetherEngine] seek still buffering after re-anchor + full budget "
+                    + "(\(Self.nativeSeekMaxDeadlineExtensions) waits); holding clock at target "
+                    + "\(String(format: "%.2f", target))s (no revert), reported as stalled",
                     category: .engine
                 )
                 return
@@ -2886,10 +3149,63 @@ public final class AetherEngine: ObservableObject {
         isStarved || targetBeyondProducerCoverage
     }
 
+    /// Pure decision: on a seek-deadline expiry, should the engine grant another (shorter) extension
+    /// window instead of reverting the clock + re-anchoring the producer?
+    ///
+    /// Yes only while the producer is *demonstrably* serving the target. Three conditions:
+    ///
+    /// - `targetIslandSeconds >= islandFloor`: enough media is buffered AT the target to call it served.
+    /// - The island is still **growing** (`targetIslandSeconds > previousIslandSeconds + growthEpsilon`),
+    ///   except for the first extension, which has no earlier sample to compare against. Presence alone is
+    ///   a single observation and cannot distinguish a producer that is still filling from one that
+    ///   buffered a few seconds and then died, and the latter would otherwise buy the full 16 s of extensions
+    ///   while nothing happens.
+    /// - `targetBeyondProducerCoverage == false`: AE#141: a target the producer's march cannot reach
+    ///   rides serve timeouts into item death if left to "land late", so it must never be granted an
+    ///   extension no matter how healthy the buffer looks.
+    ///
+    /// Plus the budget check. This keeps a slow-but-working forward seek (DV/SMB) from being converted
+    /// into a permanent wedge by a recovery that would discard the in-flight download, without letting a
+    /// dead or unreachable one sit for the whole budget.
+    nonisolated static func shouldExtendSeekDeadlineForProgress(
+        targetIslandSeconds: Double,
+        previousIslandSeconds: Double?,
+        extensionsUsed: Int,
+        maxExtensions: Int,
+        islandFloor: Double,
+        targetBeyondProducerCoverage: Bool,
+        growthEpsilon: Double = 0.25
+    ) -> Bool {
+        guard extensionsUsed < maxExtensions else { return false }
+        guard !targetBeyondProducerCoverage else { return false }
+        guard targetIslandSeconds >= islandFloor else { return false }
+        guard let previous = previousIslandSeconds else { return true }
+        return targetIslandSeconds > previous + growthEpsilon
+    }
+
     nonisolated static func shouldCatchUpDeadlineLanding(
         renderedTimePublished: Bool
     ) -> Bool {
         renderedTimePublished
+    }
+
+    /// Pure decision: has a zero-tolerance seek physically landed at the target by the deadline, allowing
+    /// for a directional overshoot? A zero-tolerance `avPlayer.seek` lands AT the target, but a *playing*
+    /// item keeps advancing in the seek direction while the deadline continuation settles, so by the time
+    /// the engine samples `rendered` a forward seek can sit a GOP PAST the target and a backward seek a
+    /// hair past it (downward). Accept a landing at/past the target in the seek direction; keep the
+    /// opposite bound tight (`tolerance`) so the pinned pre-seek playhead (which sits far BELOW the target
+    /// for a forward seek and far ABOVE it for a backward seek until the seek completes) is never mistaken
+    /// for a landing. Prevents the fallthrough from issuing a backward exact re-seek to "correct" a forward
+    /// overshoot (which drags a playing playhead back and re-stalls it).
+    nonisolated static func seekLandedAtTarget(
+        rendered: Double,
+        target: Double,
+        forward: Bool,
+        tolerance: Double = 0.75
+    ) -> Bool {
+        guard rendered.isFinite else { return false }
+        return forward ? rendered >= target - tolerance : rendered <= target + tolerance
     }
 
     /// Deprecated alias. The engine clock is now unified onto source PTS; prefer `seek(to:)` in new code.
@@ -2906,8 +3222,15 @@ public final class AetherEngine: ObservableObject {
     ///   through SDR (#128). The caller owns the follow-up; if no load() happens after all, the app UI
     ///   stays in the playback mode until a plain stop() clears it. Note that back-to-back load() calls
     ///   preserve the criteria on their own; the flag only matters when stop() is called between items.
-    public func stop(resetDisplayCriteria: Bool = true) {
-        stopInternal(resetDisplayCriteria: resetDisplayCriteria)
+    ///
+    /// - Parameter finalTeardown: whether this stop means "leaving playback entirely" rather than handing
+    ///   off to another `load()`. Defaults to `resetDisplayCriteria`, which is the right answer for almost
+    ///   every caller, but the two are separable: a host that keeps display criteria across a stop/load
+    ///   pair (`resetDisplayCriteria: false`) and *is* genuinely leaving playback can pass
+    ///   `finalTeardown: true`. Only a final teardown honours `deactivatesAudioSessionOnStop`.
+    public func stop(resetDisplayCriteria: Bool = true, finalTeardown: Bool? = nil) {
+        stopInternal(resetDisplayCriteria: resetDisplayCriteria,
+                     finalTeardown: finalTeardown ?? resetDisplayCriteria)
         state = .idle
         clock.currentTime = 0
         clock.bufferedPosition = 0
@@ -3224,6 +3547,85 @@ public final class AetherEngine: ObservableObject {
 
     // MARK: - Internal teardown
 
+    /// Whether a teardown may release the shared `AVAudioSession` (#215).
+    ///
+    /// Three independent conditions, all required:
+    /// - `finalTeardown`: the caller declared "leaving playback", which only `stop()` does. `!keepNativeHost`
+    ///   is NOT a usable proxy for it: it defaults to `false`, so every bare `stopInternal()` (the live-reload
+    ///   watchdog, for one, which expects the host to retune immediately) would tear a process-wide session
+    ///   down mid-cycle.
+    /// - `!keepNativeHost`: belt and braces. A preserved host means audio keeps flowing into the next load.
+    /// - `hostOptedIn`: `deactivatesAudioSessionOnStop`. The session is process-global state the engine
+    ///   mostly does not own, so releasing it is the host app's call.
+    nonisolated static func shouldDeactivateAudioSessionOnTeardown(finalTeardown: Bool,
+                                                                   keepNativeHost: Bool,
+                                                                   hostOptedIn: Bool) -> Bool {
+        finalTeardown && !keepNativeHost && hostOptedIn
+    }
+
+    #if os(iOS) || os(tvOS)
+    /// Counterpart to the activations the engine takes part in (#215). The native path never activates the
+    /// session itself (AVKit does it per playback, #24); the software and audio renderer paths do, in
+    /// `activateRendererAudioSession()`. Either way, holding an active `.playback` session after playback is
+    /// over is what strands an E-AC-3/JOC Atmos BITSTREAM PASSTHROUGH render ring on the HDMI sink: the
+    /// receiver keeps looping the last MAT frame once the player is released (reported by Brandon Moore:
+    /// audio stutters on after leaving the video and persists off-screen). `.notifyOthersOnDeactivation` so
+    /// whatever was interrupted resumes. Best effort: a failure here costs the ring, not the teardown.
+    nonisolated static func deactivateSharedAudioSession() {
+        let started = DispatchTime.now()
+        func elapsedMs() -> Int {
+            Int((DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000)
+        }
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            EngineLog.emit(
+                "[AetherEngine] AVAudioSession deactivated on final teardown in \(elapsedMs())ms "
+                + "(release passthrough render ring)",
+                category: .engine)
+        } catch {
+            // `.isBusy` is NOT a failure and must not be retried. Per AVAudioSession.h: since iOS 8,
+            // deactivating with running I/O still DEACTIVATES the session and returns this code purely
+            // "to indicate the misuse of the API" -- and since iOS/tvOS 26 it is not returned at all.
+            // The ring is released either way; the only actionable part is that we were asked to
+            // deactivate before the render path finished releasing its I/O. Retrying would be worse than
+            // useless: a retry landing after a subsequent load() would deactivate the NEW session.
+            let nsError = error as NSError
+            if nsError.code == AVAudioSession.ErrorCode.isBusy.rawValue {
+                EngineLog.emit(
+                    "[AetherEngine] AVAudioSession deactivated on final teardown in \(elapsedMs())ms "
+                    + "(session released; I/O was still running)",
+                    category: .engine)
+            } else {
+                EngineLog.emit(
+                    "[AetherEngine] AVAudioSession deactivate on teardown failed after \(elapsedMs())ms: "
+                    + "\(error) (passthrough ring may keep looping)",
+                    category: .engine)
+            }
+        }
+    }
+
+    /// Run the #215 deactivation off the main actor.
+    ///
+    /// `setActive(false)` is an XPC round trip to mediaserverd, and on an E-AC-3 / Atmos MAT passthrough
+    /// route the sink renegotiates the HDMI link inside that call: measured at roughly half a second on an
+    /// Apple TV 4K feeding an AVR, against a few milliseconds for the same call on a 5.1 route. Inline in
+    /// the teardown that is half a second of frozen UI, because the host's dismiss cannot start until
+    /// `stop()` returns. Same reasoning that moved `setCategory` off-main in #114; the difference is that
+    /// this one has to stay ordered against a following `load()`, hence the generation guard.
+    ///
+    /// `loadGeneration` was bumped by the `stopInternal` that scheduled this, so any `load()` starting in
+    /// the meantime bumps it again and the pending deactivation drops rather than releasing the session
+    /// out from under the new item. `stopInternal` also cancels a pending task before scheduling a new one.
+    private func scheduleAudioSessionDeactivation() {
+        let generation = loadGeneration
+        audioSessionDeactivationTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            guard !Task.isCancelled, await self.loadGeneration == generation else { return }
+            AetherEngine.deactivateSharedAudioSession()
+        }
+    }
+    #endif
+
     /// - Parameter resetDisplayCriteria: When `true` (default), release
     ///   the `AVDisplayManager.preferredDisplayCriteria` so the panel
     ///   returns to its default mode. Used by `load()` and the public
@@ -3236,10 +3638,15 @@ public final class AetherEngine: ObservableObject {
     ///   never settles and burns the full settle timeout (~12 s of
     ///   black-screen latency per audio switch on the old fixed 5 s
     ///   poll; capped at ~2 s since #117, but still worth skipping).
-    func stopInternal(resetDisplayCriteria: Bool = true, keepNativeHost: Bool = false, keepCustomReader: Bool = false, keepCurrentItem: Bool = false) {
+    func stopInternal(resetDisplayCriteria: Bool = true, keepNativeHost: Bool = false, keepCustomReader: Bool = false, keepCurrentItem: Bool = false, finalTeardown: Bool = false) {
         // Bump generation to invalidate in-flight load() checkpoints.
         loadGeneration &+= 1
         resumeAfterInterruption = false
+        #if os(iOS) || os(tvOS)
+        // A deactivation still queued from a previous teardown must not land on this session (#215).
+        audioSessionDeactivationTask?.cancel()
+        audioSessionDeactivationTask = nil
+        #endif
         // tearDown() unloads the AVPlayer item before the loopback server is torn down to avoid noisy races.
         // keepNativeHost preserves NativeAVPlayerHost + currentAVPlayer across native->native reloads:
         // AVKit binds its MediaRemote registration to the AVPlayer instance once and never re-registers
@@ -3252,6 +3659,10 @@ public final class AetherEngine: ObservableObject {
         // #95: stop the tap reader before the session (and its SegmentCache) goes away.
         audioTapController?.teardown()
         audioTapController = nil
+        // #214 follow-up: the confirmation ledger is NOT cleared here. It is keyed to loadedURL and a
+        // session-preserving reload runs through stopInternal too; clearing would re-pay the pass on
+        // every audio switch. A new item invalidates it in startAtmosConfirmation().
+        cancelAtmosConfirmation()
         // markClosed() aborts a probe blocked in avformat_open_input/find_stream_info (lock-free, idempotent).
         inFlightProbeDemuxer?.markClosed()
         liveTelemetrySampler?.stop()
@@ -3301,6 +3712,19 @@ public final class AetherEngine: ObservableObject {
         audioNativeCancellables.removeAll()
         audioAVPlayerActive = false
         audioAVPlayerHost?.stop()
+
+        // #215: release the shared AVAudioSession once every render path above is quiesced. Scheduled
+        // last so the item is unloaded, the AVPlayer released and the software/audio outputs stopped
+        // before the session goes away, and scheduled rather than called because the release itself can
+        // block for ~0.5 s on a MAT passthrough route. Opt-in twice over: the caller must declare an
+        // actual final teardown, AND the host must have set deactivatesAudioSessionOnStop.
+        #if os(iOS) || os(tvOS)
+        if Self.shouldDeactivateAudioSessionOnTeardown(finalTeardown: finalTeardown,
+                                                       keepNativeHost: keepNativeHost,
+                                                       hostOptedIn: deactivatesAudioSessionOnStop) {
+            scheduleAudioSessionDeactivation()
+        }
+        #endif
 
         // Close custom reader on final teardown. Internal reloads pass keepCustomReader=true to survive for reuse.
         if !keepCustomReader {

@@ -384,9 +384,9 @@ extension AetherEngine {
             audioBridgeMode: audioBridgeMode,
             isLiveSession: isLive,
             dvrWindowSeconds: dvrWindowSeconds,
-            // AE#195: resolve the host's live-join profile to the live segment cut target; TARGETDURATION
-            // and the AE#189 startup-cushion holdback shrink with it on short-GOP sources.
-            liveCutTargetSeconds: HLSVideoEngine.liveCutTargetSeconds(for: loadedOptions.liveJoinProfile),
+            // AE#195/#208: the session resolves the cut target and enables the bounded first-manifest
+            // path only for the host's explicit fastZap profile.
+            liveJoinProfile: loadedOptions.liveJoinProfile,
             blockingReloadOverride: loadedOptions.liveBlockingReload,
             liveCadenceObservation: liveCadenceObservation,
             initialTargetDurationFloor: initialTargetDurationFloor,
@@ -778,12 +778,17 @@ extension AetherEngine {
                 // reaches its neighbourhood) or goes stale (organic progress far from it, i.e.
                 // AVPlayer abandoned the seek and playback runs elsewhere).
                 if let pending = self.pendingRecoverySeekClockTarget {
-                    if !self.settleRecoveryClockIfRenderedTargetLanded(
+                    if self.settleRecoveryClockIfRenderedTargetLanded(
                         rendered: value,
                         shift: shift,
                         completionRenderedTimePublished:
                             self.nativeHost?.latestSeekRenderedTimePublished ?? false
                     ) {
+                        // A late landing settled the clock onto the target; if the deadline loop held the
+                        // clock at the target and returned without finalizing (slow-source spinner path),
+                        // leave `.seeking` now that the frame is presented.
+                        self.finalizeLateRecoverySeekLanding()
+                    } else {
                         let prev = self.lastRenderedForPendingSeek
                         if value > prev, value - prev < 1.0 {
                             self.pendingSeekProgressAccum += (value - prev)
@@ -795,6 +800,14 @@ extension AetherEngine {
                                     category: .engine
                                 )
                                 self.setPendingRecoverySeekTarget(nil)
+                                // Deliberately does NOT finalize the programmatic seek here. This branch
+                                // only proves "organic playback moved on", which is also true while a seek
+                                // is legitimately still suspended in its initial budget or an extension
+                                // window (a slow source drains the old-position buffer for seconds while
+                                // the seek is pending). Clearing `programmaticSeekInFlight` from here would
+                                // drop `isSeeking` and the host's spinner mid-recovery, and the loop's own
+                                // idempotent clear means it would never come back. The deadline loop owns
+                                // that state on every one of its exits, including the parked give-up.
                             }
                         }
                         self.lastRenderedForPendingSeek = value
@@ -1021,6 +1034,25 @@ extension AetherEngine {
         preopenedDemuxer: Demuxer?,
         generation: UInt64
     ) async throws {
+        let deinterlaceMode = loadedOptions.deinterlaceMode
+        let waitStarted = DispatchTime.now()
+        if let outcome = await DeinterlaceHardwareWarmup.shared.waitIfNeeded(
+            for: deinterlaceMode
+        ) {
+            try checkLoadCurrent(generation)
+            let elapsed = Double(
+                DispatchTime.now().uptimeNanoseconds - waitStarted.uptimeNanoseconds
+            ) / 1_000_000_000
+            if elapsed >= 0.05 {
+                EngineLog.emit(
+                    "[AetherEngine] software load waited "
+                    + "\(String(format: "%.3f", elapsed))s for hardware "
+                    + "deinterlace warm-up (\(outcome.rawValue))",
+                    category: .swPlayback
+                )
+            }
+        }
+
         activateRendererAudioSession(audioSourceStreamIndex: audioSourceStreamIndex)
         let host = SoftwarePlaybackHost()
         host.deinterlaceConfig = DeinterlaceConfig(
@@ -1257,6 +1289,7 @@ extension AetherEngine {
         let sideTracks = session.companionAudioTracks
         if !sideTracks.isEmpty {
             audioTracks = sideTracks
+            applyConfirmedAtmos()   // #214 follow-up: a whole-list swap must not drop confirmed JOC
         }
         let active = session.activeAudioSourceStreamIndex
         let resolved: Int? = active >= 0 ? Int(active) : nil
@@ -1528,6 +1561,7 @@ extension AetherEngine {
             // not reconcile tracks post-load, needs the probe-derived lists re-applied here.
             if wasOnSoftwarePath {
                 audioTracks = reopenedAudioTracks
+                applyConfirmedAtmos()   // #214 follow-up: a title switch re-applies probe lists
                 subtitleTracks = reopenedSubtitleTracks
             }
         } else {

@@ -10,6 +10,113 @@ the public-API contract.
 
 ## [Unreleased]
 
+## [5.23.2] - 2026-07-25
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.23.2))
+
+### Fixed
+
+- **A VOD seek on a slow source no longer reverts the clock to the pre-seek position and flaps the transport.** On a high-latency source (Dolby Vision over SMB) a seek can miss its deadline while the producer is still genuinely working. The deadline recovery then reverted the reported clock to the frozen pre-seek position and reconciled the transport, which on the device is the reported failure: the scrubber visibly jumps back to the old spot and the session parks flapping paused↔playing for ~40 s while the orphaned old-position segment drains. Four changes: (1) the deadline now extends while the producer is demonstrably serving the target — measured as media buffered *at the seek target*, which the old-playhead buffer metric structurally cannot see, and required to be both above a floor and still **growing** between windows so a producer that served a few seconds and then died cannot buy the whole budget. A target the producer's march cannot reach (AE#141) is never granted an extension; (2) the fallthrough holds the clock at the target, re-anchors the producer there once, re-issues the seek so AVPlayer abandons the old-position buffer, and waits a bounded number of windows, reconciling *forward* to the target and never back; (3) a landing that overshoots forward past the target is accepted as complete instead of triggering a backward-yank re-seek on an already-playing item; (4) the wait path edge-detects the landing at AVPlayer's own ~100 ms observer cadence, so the host's loading state clears when playback actually resumes rather than up to a full window later (which left a spinner over already-playing video). Budget is bounded throughout: at most 4 deadline extensions, one re-anchor, and 4 post-re-anchor waits — so `await seek(to:)` stays suspended for at most ~44 s on a source that keeps progressing and never lands — before a terminal give-up that holds the clock at the target rather than reverting, and reports `.rebuffering`/`.stalled` rather than remaining `.seeking`. Live, software and audio-host paths are untouched. Contributed by Brandon Moore (#216), with follow-up hardening on three edges the new wait windows opened: the loop now stands down when the `$renderedTime` sink finalized the same seek underneath it (the sink accepts a landing within ±5 s of the target, the loop's poll wants ±0.75 s, so a landing a few seconds short would otherwise have been re-anchored and re-seeked backward onto an item already reported as playing); a *near* backward seek no longer counts the abandoned playhead's own forward buffer as media served at the target, which the 30 s measurement window alone only kept clear of a far one; and a cancelled calling task terminates on the give-up contract instead of spending all ten windows in a single runloop turn and restarting the producer on the way through. Covered by `RecoverySeekTargetTests`.
+
+## [5.23.1] - 2026-07-25
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.23.1))
+
+### Fixed
+
+- **The `deactivatesAudioSessionOnStop` release no longer blocks the teardown.** `setActive(false)` is an XPC round trip to mediaserverd, and on an E-AC-3 / Atmos MAT passthrough route the sink renegotiates the HDMI link inside that call: measured at roughly half a second on an Apple TV 4K feeding an AVR, against a few milliseconds for the same call on a 5.1 route. Called inline from `stopInternal` that was half a second of frozen UI on every stop, because the host's dismiss cannot start until `stop()` returns (5.1 content dismissed instantly, Atmos content hung). The release now runs off the main actor just after the teardown, the same treatment `setCategory` got in #114, guarded by the load generation so a `load()` that follows a stop cancels a release that has not run yet rather than losing its session to it. Hosts that leave the flag at its default `false` are unaffected.
+
+## [5.23.0] - 2026-07-25
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.23.0))
+
+### Added
+
+- **`AetherEngine.deactivatesAudioSessionOnStop` (default `false`): optionally release the shared `AVAudioSession` on final teardown.** On an E-AC-3 / Atmos BITSTREAM PASSTHROUGH route the HDMI sink keeps its own decode ring, and while the session stays active it can keep looping the last MAT frame after the player is released — audio stutters on after leaving playback, and persists even off-screen. Opting in deactivates the session (with `.notifyOthersOnDeactivation`) once playback is torn down for good, which closes that ring. It is off by default because the native path deliberately never *activates* the session (AVKit does, per playback, #24), so deactivating one the host app owns must be the host's decision — an app playing its own audio (UI sounds, TTS, `AVAudioEngine`, a background music player) would otherwise have its session torn out from under it. Only a genuine final teardown honours it: `stop(resetDisplayCriteria: true)`, never a native→native reload, a native→audio/software handoff, or a live retune. `stop(resetDisplayCriteria:finalTeardown:)` lets a host that keeps display criteria across a stop/load pair still declare a genuine final teardown. An `AVAudioSessionErrorCodeIsBusy` result is logged as the informational diagnostic it is, not retried: per `AVAudioSession.h` the session is deactivated regardless and the code only flags that I/O was still running (and iOS/tvOS 26 stopped returning it altogether). The release applies to every backend and runs as the last step of the teardown, once the item is unloaded, the `AVPlayer` released and the software / audio outputs stopped: for the renderer paths, which bypass AVKit and activate the session themselves, it is the engine releasing what the engine took. Contributed by Brandon Moore (#215), with follow-up hardening moving the release from the native host to the engine's own teardown so the software and audio paths are covered too. Covered by `AudioSessionTeardownPolicyTests`.
+
+## [5.22.1] - 2026-07-25
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.22.1))
+
+### Fixed
+
+- **`probeDetectingAtmos` now confirms JOC on sources whose audio does not sit at the head of the container.** The pass sets `AVDISCARD_ALL` on every non-target stream so its caps budget the audio rather than the interleave, but it ran straight after the base probe, and `avformat_find_stream_info` leaves its own packets queued inside libavformat. Those come back from `av_read_frame` regardless of the discard hint, so on a remux whose audio starts well past the head the foreign-packet fuse was spent on that queue before a single audio byte arrived and a genuinely Atmos track reported as not-Atmos. The queue is now discarded with a bounded seek to the start before the decode pass, so the discard takes effect from the first read. Measured on Dolby's own Online Delivery Kit JOC signal remuxed with its audio 70 s in: not confirmed before, confirmed off the first audio packet in 3 ms after. A source that cannot seek is no worse off than before. Covered by `AtmosConfirmationJOCTests`, which skips unless the local fixtures are present.
+
+  Worth recording alongside it: with the audio at the head, `find_stream_info` decodes an E-AC-3 frame on its own and `probe(url:)` already reports `isAtmos` correctly, on both MP4 and MKV and even at a 50 KB probe budget. The pre-decode flag is therefore not the coin flip 5.21.0's notes implied. It is reliable exactly until `find_stream_info` stops reaching the audio, which is what a coarse interleave over a slow link does, and that is the case both this fix and `LoadOptions.confirmAtmos` exist for.
+
+## [5.22.0] - 2026-07-25
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.22.0))
+
+### Added
+
+- **`LoadOptions.confirmAtmos`: the session confirms E-AC-3 JOC on its own audio tracks, so `TrackInfo.isAtmos` is an answer rather than a guess.** 5.21.0 made an authoritative check available as `probeDetectingAtmos`, but only as a static one-shot probe: a host wanting an honest Atmos badge during playback had to open the source a second time itself and patch its own copy of the track list. With the flag set, the engine runs the same bounded decode pass (`AtmosDetectionOptions` caps, one E-AC-3 track at a time, on a second handle to the source) and republishes `audioTracks` as tracks confirm, so every surface bound to the published list lights up on its own. It starts only after the session is up and runs at utility priority, so the first frame never waits on it, and it opens at most one extra handle at a time. Every E-AC-3 track is scanned rather than only the playing one, so a track picker stays consistent when the user switches. Confirmations are held in a session ledger keyed to the loaded source and re-applied after every `audioTracks` republish, because the native demuxed-audio path and a disc title switch both swap the whole list and would otherwise drop the flag on the next audio switch. Skipped for live sources, where a second connection to the origin can cost a tuner and the pass would start at the live edge rather than at the playhead, and for forward-only custom readers, which cannot hand out a second cursor. Default `false`: a session that does not opt in is unchanged. Covered by `AtmosConfirmationTests`.
+
+## [5.21.0] - 2026-07-25
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.21.0))
+
+### Added
+
+- **`AetherEngine.probeDetectingAtmos(url:/source:)`: opt-in, authoritative E-AC-3 JOC (Dolby Atmos) detection.** Nothing in libavformat ever sets `AV_PROFILE_EAC3_DDP_ATMOS` (30); even the MP4 `dec3` box reader takes only data rate, channel mode and LFE and drops the complexity index, so the profile appears on `codecpar` only when `avformat_find_stream_info` happened to decode an audio frame on its own. The lightweight `probe(url:)`/`probe(source:)` path therefore reported `TrackInfo.isAtmos` for JOC roughly by chance. The new API opens an E-AC-3 decoder and reads the authoritative post-decode profile, bounded by `AtmosDetectionOptions` (packet, byte and wall-clock caps, default 64 packets / 8 MiB / 2 s) with no video decode, no HLS server and no playback session. Non-target streams are discarded for the pass, so the caps budget the *audio* rather than the interleaved container; without that, a UHD remux's multi-MB video packets exhaust the byte cap before any audio reaches the decoder and a genuinely Atmos track reports as not-Atmos. The scan does not answer off the first decoded frame: `libavcodec/ac3dec.c` assigns the profile per frame and resets it to unknown whenever the JOC flag is absent, so it keeps decoding within the same budget until the JOC profile appears or a cap fires, and a cap reached after real decodes still reports the observation instead of a give-up. Malformed, no-audio and non-EAC3 sources degrade to "not confirmed" rather than throwing, and a track's `isAtmos` is only ever set, never cleared. Scope is E-AC-3 JOC, which is what `TrackInfo.isAtmos` has always meant; TrueHD carrying Atmos is out of scope. `probe(url:)`/`probe(source:)` themselves are unmodified: this is a separate, strictly opt-in entry point for hosts (a details screen, say) that need an authoritative Atmos badge, not a flag on the default probe. Contributed by Brandon Moore (#214), with follow-up hardening in the scan, the option-range handling and the probe enrichment. Covered by `AtmosDetectionOptionsTests` and `AtmosDetectionProbeIntegrationTests`.
+
+## [5.20.8] - 2026-07-25
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.20.8))
+
+### Fixed
+
+- **Long-running SoftwarePlaybackHost live sessions no longer leak memory into eventual Jetsam termination.** Each of the four dispatch-block loops (demux, reader, feeder, pumpAudio) now drains its autorelease pool on every iteration instead of only at session end, and inner wait/poll loops (paused condition-wait, back-pressure `isReadyForMoreMediaData` spin, live-edge wait) drain their own pools per spin so that temporaries from `Date` bridging and ObjC runtime calls do not accumulate during extended pauses or renderer back-pressure. Each loop ran inside a single GCD work item that never returned for the lifetime of the session, so the thread's autorelease pool was never drained and per-iteration temporaries accrued unbounded while every pool the engine tracks itself (packet ring, segment cache, audio FIFO) stayed flat. On an Apple TV 4K (3rd gen) live session the physical footprint climbed from 174 MB to 451 MB over ten minutes before the fix and holds flat at ~163 MB over thirteen minutes after it. The same drain is applied to `AudioPlaybackHost.runDemuxLoop` for parity, where no leak was measurable. Reported, diagnosed and fixed by Nathan Piper (#205).
+
+## [5.20.7] - 2026-07-24
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.20.7))
+
+### Added
+
+- **`LoadOptions.forwardBufferSegments` now reaches a whole-source pre-buffer, bounded in bytes instead of segments.** The 150-segment ceiling (~10 min at 4 s) silently capped a host's "buffer without limit" option, so a user who deliberately opted into pre-buffering a film for a flaky WAN still stalled after ~10 min of content. The ceiling is now 2700 (~3 h), a sanity bound that covers a feature film, so hosts can pass `Int.max`; the floor (4) and the nil default (10) are unchanged and 150 still passes through, leaving sessions that do not opt in untouched. Raising the constant alone would have been unsafe: the segment cache never evicts its hard window, so the retention budget bounds only the entries outside it and a whole-film window would have put ~18 GB of 4K HEVC on the volume unchecked, where a failed segment write degrades to a stall. Windows past 150 now count as an explicit opt-in, dropping the budget's 2 GiB default cap while keeping the quarter-of-free-space clamp, and the producer parks once its race-ahead has filled that budget, resuming as the playhead advances. An opt-in prefetch therefore buffers as much of the source as safely fits and then tracks playback. Reported with a ceiling-raise patch by fxndxs (#207, follow-up to #102). Covered by `PrefetchDiskBudgetTests` and the updated `ForwardBufferWindowTests`.
+
+## [5.20.6] - 2026-07-24
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.20.6))
+
+### Fixed
+
+- **PGS seek landings now publish when the landing line's own zero-object `CLEAR` is the only stored successor in the drain lead window.** The 5.15.2 reconstruction finalizer correctly handled open-ended and far-clear landings, but treated every stored packet after the playhead as a pass-ending successor. A normal authored `CLEAR` trimmed the held landing candidate to its correct end while carrying no cues that could end `admitDuringReconstruction`, so the bounded candidate remained silently withheld. Reconstruction finalization now uses the decoded gate state: a renderable successor already ends the pass while decoding, while a clear-only successor leaves the correctly trimmed candidate ready to publish. Forced cues and end-of-file landings follow the same path. Reported with a controlled clear-position matrix by cmcpherson274 (#204, residual from #143). Covered by `Issue204PGSClearLandingTests` and the existing #143/#146 reconstruction suites.
+
+## [5.20.5] - 2026-07-24
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.20.5))
+
+### Fixed
+
+- **Live loopback playlists now keep one stable `TARGETDURATION` and matching `HOLD-BACK` for the complete provider lifetime.** The first-manifest gate captured the observed cadence floor once before waiting, while each playlist refresh independently recomputed timing from the latest cadence and visible segment duration. A session could therefore begin with `TARGETDURATION:1` and `HOLD-BACK=3`, then change to `TARGETDURATION:2` and `HOLD-BACK=6` after AVPlayer was already ready with buffered segments, violating the HLS requirement that `TARGETDURATION` remain constant. The provider now owns one timing seal shared by the startup gate and every playlist build. The gate re-reads cadence after each wake until it releases, then seals that decision; later cadence still controls blocking-reload eligibility but cannot mutate the timing tags. Reported with first-versus-later playlist captures by Simpendaal (#209). Covered by `Issue209LiveTargetDurationStabilityTests`.
+- **Explicit `.fastZap` sessions now have a bounded first-manifest wait on strict-realtime origins.** The low-latency profile shortened segments and holdback, but the first playlist still waited for the complete `3 x TARGETDURATION` cushion or the 30-second outer fallback. A source arriving at wall-clock speed could therefore exceed the host's video-presence watchdog before AVPlayer received any media playlist. Full holdback remains preferred. Once at least two finalized segments exist, `.fastZap` waits one observed-segment grace clamped to 0.5...2.0 seconds, then may serve a shallow first window. `.standard` retains the full-holdback guarantee. The bounded trade-off can produce one early `-16832` or a short rebuffer while the window deepens. Reported with strict-realtime startup measurements by kskchaitanya1993 (#208). Covered by `Issue208FastZapDegradedStartTests`.
+
+## [5.20.4] - 2026-07-24
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.20.4))
+
+### Fixed
+
+- **VOD playback now reaches the real end of media when the final Cues-derived segment boundary has no matching runtime keyframe.** The natural forward producer correctly carried the remaining EOF media in the preceding segment, but the playlist still advertised a short final slot that no producer or restart anchor could create. AVPlayer waited forever at that impossible segment seam and eventually failed with -12889. A final plan slot shorter than the ordinary cut target now folds into its predecessor while preserving the complete duration and terminal PTS. The collapsed plan is also the single plan used by engine state, provider construction, initial seek mapping, and producer startup. Isolated across four rounds of exceptionally detailed device traces by rrgomes (#169). Covered by `PlanCollapseShortSegmentsTests`.
+
+## [5.20.3] - 2026-07-24
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.20.3))
+
+### Fixed
+
+- **The first automatically deinterlaced software session after a process launch now warms the Metal deinterlace pipeline before playback reaches its first video frame.** FFmpeg created the `yadif_videotoolbox` Metal compute pipeline synchronously while processing the first interlaced frame. On a cold process this could delay video for roughly ten seconds while audio had already started; the same-URL reload was fast because the pipeline was then cached. A process-wide detached task now builds and destroys a small real hardware-deinterlace graph when `AetherEngine` initializes. Automatic deinterlacing awaits that shared warm-up before renderer audio activation and software-host creation, while forced software deinterlacing bypasses the wait. Warm-up failure remains nonfatal, so the real session still attempts hardware and retains its CPU fallback. Reported with precise cold-vs-warm timing by Simpendaal (#203). Covered by `Issue203SoftwareColdStartTests` and `DeinterlaceHardwareTests`.
+
+## [5.20.2] - 2026-07-23
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.20.2))
+
+### Fixed
+
+- **Mid-stream VOD resume and producer restarts now seek directly to the target segment's indexed video IRAP instead of landing at an earlier global sync point.** The segment plan already carried the exact video-stream timestamp, but the restart path converted it to seconds and asked libavformat for an unconstrained global seek. On multi-stream MP4 files that can select a much earlier sync point, forcing the producer to scan and discard a whole GOP before it can write the first segment. On a slow HTTP origin that scan took long enough for startup to fail with zero packets written. For non-disc VOD, the demuxer now seeks on the video stream's native timestamp axis with the target as the lower bound; containers that do not support the precise seek retain the previous global-time fallback. Disc sources also keep the fallback because their segment plans use folded multi-clip timestamps. Reported with decisive slow-origin diagnostics by kskchaitanya1993 (#191). Covered by `Issue191IRAPSeekTests`.
+
 ## [5.20.1] - 2026-07-23
 
 ([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/5.20.1))
