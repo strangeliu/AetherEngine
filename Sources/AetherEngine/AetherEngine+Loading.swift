@@ -399,6 +399,9 @@ extension AetherEngine {
             maxAnalyzeDuration: loadedOptions.maxAnalyzeDuration,
             forwardBufferSegments: loadedOptions.forwardBufferSegments
         )
+        // #240: the pump claims the source link through this gate while it is fetching, so the
+        // subtitle side readers can stay out of its way. Set before start().
+        session.sideReaderLinkGate = sideReaderLinkGate
         session.onFirstHDR10PlusDetected = { [weak self] in
             Task { @MainActor in self?.handleHDR10PlusDetected() }
         }
@@ -686,23 +689,19 @@ extension AetherEngine {
         var playbackURL = try await Task.detached(priority: .userInitiated) { [session] in
             try session.start()
         }.value
-        #if os(iOS)
-        // AirPlay (#86): while external playback is active, serve the loopback over the device's LAN IP and
-        // force the media playlist, so the receiver reaches the engine-processed stream (DV/Atmos/subtitles
-        // preserved) and isn't handed a DV/HDR master it rejects on an SDR panel (DrHurt). Reverts on the
-        // reload when AirPlay ends.
-        if airPlayActive, let lanURL = airPlayPlaybackURL(base: playbackURL) {
-            EngineLog.emit("[AirPlay] loadNative serving via \(lanURL.absoluteString)", category: .engine)
-            playbackURL = lanURL
-        }
-        #endif
+        // AirPlay (#86): while external playback is active, serve the loopback over the device's LAN IP so
+        // the receiver reaches the engine-processed stream (DV/Atmos/subtitles preserved). An HDR/DV master
+        // is downgraded to the media playlist there (an SDR receiver rejects it, DrHurt); an SDR master is
+        // kept so its subtitle renditions survive the trip (#227). Reverts on the reload when AirPlay ends.
+        let served = airPlayAdjustedPlayback(url: playbackURL, session: session)
+        playbackURL = served.url
         // Superseded while starting: stop and unwind before touching shared state.
         if loadGeneration != generation {
             session.stop()
             try checkLoadCurrent(generation)
         }
         self.nativeVideoSession = session
-        nativeSubtitleRenditionsServed = session.servingMasterPlaylist
+        nativeSubtitleRenditionsServed = served.subtitleRenditionsServed
         extractorYieldState.activate(session: session)
 
         // #15: the stores were created before start() (above) so the VideoSegmentProvider got the references at
@@ -816,13 +815,15 @@ extension AetherEngine {
                 // #65: mirror AVPlayer's rendered (playlist-axis) position for off-main wedge re-anchoring.
                 self.renderedPositionMirror.set(value)
                 self.clock.sourceTime = value + shift
-                // bufferedPosition = the disk SegmentCache read-ahead frontier (origin -> disk), which is
-                // what the Network Buffer setting controls, expressed on the display axis as the playhead
-                // plus the seconds of contiguously cached-ahead content. Replaces AVPlayer's shallow ~4 s
+                // bufferedPosition = the end of the contiguous safe range (origin -> disk), expressed on
+                // the display axis as the playhead plus contiguously available seconds ahead of it: the
+                // segments AVPlayer already fetched, plus the disk SegmentCache band above them, which is
+                // what the Network Buffer setting controls. Replaces AVPlayer's shallow ~4 s
                 // loadedTimeRanges end (pinned by preferredForwardBufferDuration), which did not move with
                 // the setting. readAhead >= 0 keeps the #54 contract that bufferedPosition never trails the
                 // rendered frame. Drawn against the 0-based duration, so map onto the display axis to keep
-                // the buffer bar aligned with currentTime (0 off disc). AE#105. See docs issue #33 follow-up.
+                // the buffer bar aligned with currentTime (0 off disc). AE#105, #207 follow-up.
+                // See docs issue #33 follow-up.
                 let renderedDisplay = PresentationAxis.display(
                     sourcePTS: value + shift, origin: self.sourcePresentationOrigin)
                 let readAhead = self.nativeVideoSession?
