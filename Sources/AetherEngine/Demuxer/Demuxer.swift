@@ -435,6 +435,10 @@ public final class Demuxer: @unchecked Sendable {
         formatContext = ctxPtr  // avformat_open_input may reallocate
 
         try probeStreams(ctxPtr!)
+        // #281: every parse seek this open performs has happened by now, so the provider can drop
+        // the cold-start state that only exists to serve them. Deliberately after probeStreams:
+        // find_stream_info is where the trailing-index ping-pong lives, not avformat_open_input.
+        avioProvider?.markOpenPhaseFinished()
     }
 
     /// Default 5 MB/5s budgets miss sparse PGS/DVB tracks on 10-20 GB Blu-ray rips.
@@ -549,6 +553,11 @@ public final class Demuxer: @unchecked Sendable {
     }
 
     var duration: Double {
+        if let duration = (avioProvider as? CustomIOReaderBridge)?
+            .timeSeekableReader?.mediaDuration,
+           duration > 0 {
+            return duration
+        }
         let container: Double = {
             guard let ctx = formatContext else { return 0 }
             let dur = ctx.pointee.duration
@@ -719,6 +728,75 @@ public final class Demuxer: @unchecked Sendable {
             albumArtist: metadataValue(dict, key: "album_artist"),
             artworkData: attachedPictureData()
         )
+    }
+
+    /// One container chapter as read off `AVChapter`, decoupled from the C struct so the mapping
+    /// below is a pure function.
+    struct RawContainerChapter: Equatable {
+        let start: Double
+        let end: Double
+        let title: String?
+    }
+
+    /// Map raw container chapters onto the public model: sorted by start, re-ided sequentially so ids
+    /// stay stable list indices for hosts, untitled entries numbered "Chapter N" (matching the disc
+    /// naming).
+    ///
+    /// A chapter's declared end is never trusted for its duration when a successor exists, because
+    /// real-world MKV muxes routinely write `end == start`; the duration runs to the next chapter's
+    /// start instead. The last entry has no successor, so it falls back to its declared end, and
+    /// then to the container duration when that end is degenerate too, which is the same mux bug
+    /// landing on the one chapter the next-start rule cannot cover.
+    static func chapterInfos(from raw: [RawContainerChapter], containerDuration: Double?) -> [ChapterInfo] {
+        let sorted = raw.sorted { $0.start < $1.start }
+        return sorted.enumerated().map { i, ch in
+            let end: Double
+            if i + 1 < sorted.count {
+                end = sorted[i + 1].start
+            } else if ch.end > ch.start {
+                end = ch.end
+            } else if let duration = containerDuration, duration > ch.start {
+                end = duration
+            } else {
+                end = ch.start
+            }
+            let trimmed = ch.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (trimmed?.isEmpty == false) ? trimmed! : "Chapter \(i + 1)"
+            return ChapterInfo(id: i, name: name,
+                               startSeconds: ch.start,
+                               durationSeconds: Swift.max(0, end - ch.start))
+        }
+    }
+
+    /// Container (Matroska/MP4) chapters mapped to the public model. Empty when the container declares
+    /// none. Disc sources keep their playlist/IFO chapters via `discChapterInfos`; both can coexist and
+    /// the engine picks. See `chapterInfos(from:containerDuration:)` for the id, naming and duration rules.
+    func mediaChapterInfos() -> [ChapterInfo] {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext,
+              ctx.pointee.nb_chapters > 0,
+              let chapterList = ctx.pointee.chapters else { return [] }
+
+        var raw: [RawContainerChapter] = []
+        raw.reserveCapacity(Int(ctx.pointee.nb_chapters))
+        for i in 0..<Int(ctx.pointee.nb_chapters) {
+            guard let chapter = chapterList[i]?.pointee else { continue }
+            let tb = chapter.time_base
+            // num == 0 would scale every timestamp to zero, collapsing the whole list onto 0 s.
+            guard tb.den > 0, tb.num > 0, chapter.start != Int64.min else { continue }
+            let scale = Double(tb.num) / Double(tb.den)
+            let start = Swift.max(0, Double(chapter.start) * scale)
+            let end = chapter.end != Int64.min ? Double(chapter.end) * scale : start
+            raw.append(RawContainerChapter(
+                start: start,
+                end: end,
+                title: metadataValue(chapter.metadata, key: "title")
+            ))
+        }
+        let declared = ctx.pointee.duration
+        let containerDuration = declared > 0 ? Double(declared) / Double(AV_TIME_BASE) : nil
+        return Self.chapterInfos(from: raw, containerDuration: containerDuration)
     }
 
     private func attachedPictureData() -> Data? {
@@ -1002,6 +1080,11 @@ public final class Demuxer: @unchecked Sendable {
         accessLock.lock()
         defer { accessLock.unlock() }
         guard let ctx = formatContext else { return }
+        if let reader = timeSeekableReader {
+            guard repositionTimeSeekable(reader, toSourceSeconds: seconds, streamIndex: -1) else { return }
+            resetAfterTimeSeek(ctx)
+            return
+        }
         let timestamp = Int64(seconds * Double(AV_TIME_BASE))
         let ret = avformat_seek_file(ctx, -1, Int64.min, timestamp, Int64.max, 0)
         if ret < 0 {
@@ -1021,6 +1104,18 @@ public final class Demuxer: @unchecked Sendable {
         guard let ctx = formatContext,
               streamIndex >= 0,
               streamIndex < Int32(ctx.pointee.nb_streams) else { return false }
+        if let reader = timeSeekableReader,
+           let stream = ctx.pointee.streams[Int(streamIndex)] {
+            let timeBase = stream.pointee.time_base
+            guard timeBase.num > 0, timeBase.den > 0 else { return false }
+            let seconds = Double(timestamp) * Double(timeBase.num)
+                / Double(timeBase.den)
+            guard repositionTimeSeekable(reader, toSourceSeconds: seconds, streamIndex: streamIndex) else {
+                return false
+            }
+            resetAfterTimeSeek(ctx)
+            return true
+        }
         let ret = avformat_seek_file(
             ctx,
             streamIndex,
@@ -1038,6 +1133,53 @@ public final class Demuxer: @unchecked Sendable {
         avformat_flush(ctx)
         lastReadClipIdx = -1
         return ret >= 0
+    }
+
+    private func resetAfterTimeSeek(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
+        if let pb = ctx.pointee.pb {
+            avio_flush(pb)
+            pb.pointee.eof_reached = 0
+            pb.pointee.error = 0
+        }
+        avformat_flush(ctx)
+        lastReadClipIdx = -1
+    }
+
+    /// #268: the source reader repositions itself on segmented sources whose natural axis is time.
+    var timeSeekableReader: TimeSeekableIOReader? {
+        (avioProvider as? CustomIOReaderBridge)?.timeSeekableReader
+    }
+
+    /// Every engine seek target is an ABSOLUTE source PTS, while a `TimeSeekableIOReader` addresses
+    /// elapsed media time (for HLS: the EXTINF sum in front of a segment). MPEG-TS carries an
+    /// arbitrary PTS origin, so the two axes differ by that origin: ffmpeg writes 1.4 s by default and
+    /// broadcast-derived VOD routinely starts hours in. Handing the raw target to the reader sent a
+    /// seek to item second 5 of a 1000 s-origin source to the LAST segment of its playlist, and the
+    /// session clock left the item's own duration (measured on `hls-hevc-vod-long-offset`).
+    private func repositionTimeSeekable(
+        _ reader: TimeSeekableIOReader,
+        toSourceSeconds seconds: Double,
+        streamIndex: Int32
+    ) -> Bool {
+        reader.seek(to: max(0, seconds - sourcePTSOriginSeconds(streamIndex: streamIndex)))
+    }
+
+    /// PTS origin of the source axis in seconds: the anchoring stream's own `start_time` when it has
+    /// one (a stream-anchored seek is measured against exactly that stream), else the container's.
+    /// Unknown origins resolve to 0, which keeps the mapping identical to the pre-#268 behaviour.
+    private func sourcePTSOriginSeconds(streamIndex: Int32) -> Double {
+        guard let ctx = formatContext else { return 0 }
+        if streamIndex >= 0, streamIndex < Int32(ctx.pointee.nb_streams),
+           let stream = ctx.pointee.streams[Int(streamIndex)] {
+            let start = stream.pointee.start_time
+            let timeBase = stream.pointee.time_base
+            if start != Int64.min, timeBase.num > 0, timeBase.den > 0 {
+                return Double(start) * Double(timeBase.num) / Double(timeBase.den)
+            }
+        }
+        let start = ctx.pointee.start_time
+        guard start != Int64.min else { return 0 }
+        return Double(start) / Double(AV_TIME_BASE)
     }
 
     /// #112 round 10: latched by the side reader once a timestamp positioning seek timed out or failed on this
@@ -1082,6 +1224,17 @@ public final class Demuxer: @unchecked Sendable {
         accessLock.lock()
         defer { accessLock.unlock() }
         guard let ctx = formatContext else { return false }
+        // #268: a time-seekable source repositions itself instead of paying libavformat's byte-space
+        // binary search, which on an index-less MPEG-TS is either wedged or broken (round 10 below) and
+        // over HTTP would additionally be a request storm. No read deadline is armed: the reader's
+        // reposition is a bookkeeping operation, the refetch happens behind the FIFO.
+        if let reader = timeSeekableReader {
+            guard repositionTimeSeekable(reader, toSourceSeconds: seconds, streamIndex: anchorStreamIndex) else {
+                return false
+            }
+            resetAfterTimeSeek(ctx)
+            return true
+        }
         // #112 round 9: the deadline lives on the provider protocol. Casting to AVIOReader here left a
         // disc-adapter source (CustomIOReaderBridge over HTTPDiscIOReader) unbounded: one positioning
         // seek on a remote ISO sat wedged ~230 s and every later re-arm queued behind it.
@@ -1104,6 +1257,47 @@ public final class Demuxer: @unchecked Sendable {
         // is authoritative, not ret.
         let capped = avioProvider?.readDeadlineFired ?? false
         return ret >= 0 && !capped
+    }
+
+    /// How an off-actor reposition ended (#254). Named to mirror `SeekEvent.Outcome` so the engine's
+    /// mapping onto the public seek-event stream is one line.
+    enum RepositionOutcome: Sendable, Equatable {
+        /// `avformat_seek_file` completed inside the budget; the read position is at the target.
+        case landed
+        /// The reposition did not complete: the read deadline fired, `avformat_seek_file` failed, or
+        /// there was no open format context. The read position is undefined.
+        case stalled
+        /// A newer seek arrived before this one reached the demuxer, so it never ran.
+        case superseded
+    }
+
+    /// `seekBounded` off the caller's actor (#254).
+    ///
+    /// `readPacket` holds `accessLock` for the whole of `av_read_frame`, so the `accessLock.lock()`
+    /// inside every seek first waits out whatever read is in flight, up to `AVIOReader.connStallTimeout`
+    /// (20 s), BEFORE the deadline armed inside `seekBounded` starts counting. A `@MainActor` host that
+    /// calls the synchronous form therefore blocks the main thread for the length of one remote read;
+    /// the field saw 4.4 s and 5.2 s "Fully Blocked" App Hangs on a WAN source that way. The deadline
+    /// on its own does not fix that class, because it is armed on the far side of the lock.
+    ///
+    /// `queue` must be serial, so repositions stay in issue order, and must not be the queue the
+    /// caller's demux loop occupies (that block never returns, so the seek would never run).
+    /// `isSuperseded` is evaluated ON that queue, immediately before the FFmpeg call: a scrub burst
+    /// then collapses onto its last target instead of paying one lock wait per seek.
+    func seekBounded(to seconds: Double, anchorStreamIndex: Int32 = -1, timeout: TimeInterval,
+                     on queue: DispatchQueue,
+                     isSuperseded: (@Sendable () -> Bool)? = nil) async -> RepositionOutcome {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                guard isSuperseded?() != true else {
+                    continuation.resume(returning: .superseded)
+                    return
+                }
+                let completed = seekBounded(to: seconds, anchorStreamIndex: anchorStreamIndex,
+                                            timeout: timeout)
+                continuation.resume(returning: completed ? .landed : .stalled)
+            }
+        }
     }
 
     /// #112 round 8/10: byte-position seek for an index-less container. On a remote MPEG-TS with no index, a
@@ -1340,8 +1534,21 @@ public final class Demuxer: @unchecked Sendable {
     }
 }
 
-enum DemuxerError: Error {
+enum DemuxerError: Error, CustomStringConvertible, LocalizedError {
     case openFailed(code: Int32)
     case streamInfoFailed(code: Int32)
     case readFailed(code: Int32)
+
+    /// AE#283: this is the most common error at the load boundary, and the AVERROR code is the whole
+    /// diagnosis (INVALIDDATA vs a POSIX errno vs EOF). Rendering it keeps a refused transcode
+    /// distinguishable from a corrupt file.
+    var description: String {
+        switch self {
+        case .openFailed(let code): "Demuxer: open failed (\(FFmpegErr.text(for: code)))"
+        case .streamInfoFailed(let code): "Demuxer: stream info failed (\(FFmpegErr.text(for: code)))"
+        case .readFailed(let code): "Demuxer: read failed (\(FFmpegErr.text(for: code)))"
+        }
+    }
+
+    var errorDescription: String? { description }
 }

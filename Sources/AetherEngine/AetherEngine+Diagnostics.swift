@@ -53,6 +53,9 @@ extension AetherEngine {
     func startMemoryProbe() {
         memoryProbeTask?.cancel()
         let sessionStart = Date()
+        // #243: the disc pull path's byte tally is session-scoped like `elapsed`, so it can be read
+        // as a rate off two probe lines.
+        HTTPDiscIOReader.resetLifetimeFetchedBytes()
         // #134: currentTime()/loadedTimeRanges are sync XPC reads; hop them off the main actor.
         let probeReadQueue = DispatchQueue(label: "engine.memprobe.avfread", qos: .utility)
         memoryProbeTask = Task { @MainActor [weak self] in
@@ -88,6 +91,7 @@ extension AetherEngine {
                 // Zero on SW path or pre-start; 30 s cadence makes non-atomic field drift irrelevant.
                 let stats = self.nativeVideoSession?.diagnosticStats()
                 let avioMB = (stats?.avioBytesFetched ?? 0) / 1024 / 1024
+                let discFetchedMB = HTTPDiscIOReader.lifetimeFetchedBytes / 1024 / 1024
                 let cacheMB = (stats?.segmentCacheBytes ?? 0) / 1024 / 1024
                 let cacheCount = stats?.segmentCacheCount ?? 0
                 let packetsWritten = stats?.producerPacketsWritten ?? 0
@@ -153,6 +157,11 @@ extension AetherEngine {
                     + MallocBlockCensus.probeFragment()
                     + (MallocBlockCensus.isEnabled ? "peakMB=\(MallocBlockCensus.peakSizeInUseMB) " : "")
                     + "avioFetchedMB=\(avioMB) "
+                    // #243: only the disc pull path fills this, and only then is it printed. On a
+                    // remote ISO every reader fork pulls through HTTPDiscIOReader, which
+                    // `avioFetchedMB` does not see at all, so without it the one path doing the
+                    // reading is the one path with no counter.
+                    + (discFetchedMB > 0 ? "discFetchedMB=\(discFetchedMB) " : "")
                     + "cacheCount=\(cacheCount) cacheMB=\(cacheMB) "
                     + "packetsWritten=\(packetsWritten) "
                     + "audioFifo=\(audioFifo) "
@@ -171,15 +180,23 @@ extension AetherEngine {
                     + "subActive=\(self.isSubtitleActive) "
                     + "avBufAhead=\(String(format: "%.1f", bufferAheadSec))s "
                     + "avBufBehind=\(String(format: "%.1f", bufferBehindSec))s "
-                    // #65 shift-coherence: frameAhead/prodShift/hostShift all 0 while avBufAhead holds
-                    // multiple seconds is the bidirectional-seek-burst signature (presented frame ahead of
-                    // the folded clock). seams=1 is the degenerate VOD seam history (no positional fold).
+                    // Shift coherence: prodShift is the producer edge, hostShift the shift the clock folds
+                    // with, and frameAhead their difference. Since #260 a VOD restart records a seam instead
+                    // of collapsing the history, so a non-zero frameAhead now means the producer has moved to
+                    // a new epoch while AVPlayer still presents the previous one, which is a real state and
+                    // not a defect on its own; seams counts the epochs still on record.
                     + "frameAhead=\(String(format: "%.2f", self.frameAhead))s "
                     + "prodShift=\(String(format: "%.2f", self.activeProducerShiftSeconds))s "
                     + "hostShift=\(String(format: "%.2f", self.playlistShiftSeconds))s "
-                    + "seams=\(self.liveShiftSeams.count)"
+                    + "seams=\(self.presentationAxis.seams.count)"
 
                 EngineLog.emit(line, category: .engine)
+
+                // #250: the steady-state cadence for the subtitle-resolution statement. It rides
+                // the memprobe rather than the 2 Hz drain tick because it states a span, and a
+                // span restated four times a second per channel buries the transitions that carry
+                // the information. Silent when no subtitle drain target is active.
+                self.emitSubtitleResolutionStatements(reason: .tick)
             }
         }
     }
@@ -300,7 +317,17 @@ extension AetherEngine {
     }
 
     /// Frames the SW host enqueued into AVSampleBufferDisplayLayer. Zero on native path or pre-start.
-    var softwareHostFramesEnqueued: Int {
+    ///
+    /// #288: the software-path answer to "is there a picture, or is this audio into a black view".
+    /// `AVPlayerItemVideoOutput.hasNewPixelBuffer` answers it on the native path, but a software
+    /// session has no AVPlayer at all, so a host watchdog built on that probe alone reads every
+    /// dav1d/libavcodec session as picture-less and kills healthy playback. Pair it with
+    /// `currentAVPlayer == nil` to pick the backend, then watch this counter for movement.
+    ///
+    /// Monotonic within a session only: it belongs to the current SW host, and a `load()` that
+    /// builds a new one restarts it at zero. A watchdog measuring deltas must treat a decrease as
+    /// a new session, not as a stall.
+    public var softwareHostFramesEnqueued: Int {
         softwareHost?.framesEnqueued ?? 0
     }
 
