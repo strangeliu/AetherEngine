@@ -39,7 +39,7 @@ let package = Package(
         // rebuilds still reach existing tags, which is where a pure rebuild
         // belongs; anything that adds slices or enables a component is a minor
         // and reaches consumers through an engine release.
-        //.package(url: "https://github.com/superuser404notfound/FFmpegBuild", .upToNextMinor(from: "2.4.0")),  // 2.4.0: visionOS (xros) device + simulator slices; 2.3.0: webvtt demuxer (standalone .vtt sidecars, plus the cue settings as packet side data); 2.2.0: matroska TTS warn-only per RFC 9559 (#145 rework); 2.1.3: sup demuxer (raw PGS sidecars); 2.1.2: matroska TrackTimestampScale clamp (#145, dropped in 2.2.0); 2.1.1: pgssubdec Epoch-Continue retain (#142); 2.1.0: yadif_videotoolbox + hwupload (Metal GPU deinterlace); 2.0.0: dynamic frameworks (LGPL), zvbi GPL excision
+        //.package(url: "https://github.com/superuser404notfound/FFmpegBuild", .upToNextMinor(from: "2.4.3")),  // 2.4.3: the legacy Microsoft video decoders (msmpeg4v1/v2/v3, wmv1/wmv2/wmv3; FFmpegBuild#3); 2.4.2: pgssubdec missing-palette recovery, replaces the 2.1.1 Epoch-Continue retain (#142); 2.4.1: qtrle decoder; 2.4.0: visionOS (xros) device + simulator slices; 2.3.0: webvtt demuxer (standalone .vtt sidecars, plus the cue settings as packet side data); 2.2.0: matroska TTS warn-only per RFC 9559 (#145 rework); 2.1.3: sup demuxer (raw PGS sidecars); 2.1.2: matroska TrackTimestampScale clamp (#145, dropped in 2.2.0); 2.1.1: pgssubdec Epoch-Continue retain (#142); 2.1.0: yadif_videotoolbox + hwupload (Metal GPU deinterlace); 2.0.0: dynamic frameworks (LGPL), zvbi GPL excision
         // Pure-Swift SMB2 client (MIT) that speaks the protocol over
         // NWConnection. Replaces AMSMB2/libsmb2, which EPERMs on tvOS/iOS.
         // Pinned to the 0.3.x minor: SMBClient is pre-1.0 with an actively
@@ -82,6 +82,17 @@ let package = Package(
             name: "aetherctl",
             dependencies: ["AetherEngine", "AetherEngineSMB"],
             path: "Sources/aetherctl"
+        ),
+        // The samples in Examples/ are drop-in files rather than apps, so nothing used to
+        // compile them and they could rot the way prose rots, except a reader trusts them
+        // more. Compiling them as a target (never a product, so no consumer builds it)
+        // makes `swift build` and CI the guard. DemoPlayerMac is its own package and
+        // excluded here; it builds with `swift build --package-path Examples/DemoPlayerMac`.
+        .target(
+            name: "ExampleSources",
+            dependencies: ["AetherEngine"],
+            path: "Examples",
+            exclude: ["README.md", "DemoPlayerMac"]
         ),
         .testTarget(
             name: "AetherEngineTests",

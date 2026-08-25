@@ -158,15 +158,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
         return _nativeVideoFrameTimeObserver
     }
 
-    /// Monotonic producer generation handed to each producer (#260). Own lock: `makeProducer` runs both
-    /// under `restartLock` (live reopen) and outside it (initial bring-up).
-    private let producerEpochLock = NSLock()
-    private var producerEpochCounter: UInt64 = 0
+    /// Monotonic producer generation handed to each producer (#260). Process-wide rather than per
+    /// session (#314): a `load()` builds a new HLSVideoEngine, and a per-instance counter would restart
+    /// under a host that is still holding the outgoing session's reports. Its own allocator, with its
+    /// own lock, because `makeProducer` runs both under `restartLock` (live reopen) and outside it
+    /// (initial bring-up), and because two sessions overlap while the outgoing one unwinds.
+    private static let producerEpochs = FrameTimeSequence()
 
     private func nextProducerEpoch() -> UInt64 {
-        producerEpochLock.lock(); defer { producerEpochLock.unlock() }
-        producerEpochCounter &+= 1
-        return producerEpochCounter
+        HLSVideoEngine.producerEpochs.next()
     }
 
     /// Sodalite#32: ordinal-aligned source stream indices for the native subtitle cue stores (nil entry =
@@ -291,6 +291,20 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 category: .session
             )
         }
+    }
+
+    /// #364: re-seed the tap decoders after a session decode option changed under them (the teletext
+    /// page). Same rebuild `attachNativeSubtitleStores` performs, minus the store swap, so the routes
+    /// keep their cue stores and only the decoders are new. Cues already harvested keep the page they
+    /// were decoded with: they are in the rendition the host is serving and are not ours to rewrite.
+    func refreshSubtitleTapDecoders() {
+        restartLock.lock()
+        let hasRoutes = !nativeSubtitleSourceStreamIndicesForSession.isEmpty
+        let prod = producer
+        restartLock.unlock()
+        guard hasRoutes else { return }
+        rebuildSubtitleTapRoutes()
+        armSubtitleTap(on: prod)
     }
 
     /// Wire the tap onto a producer (initial + every restart).
@@ -456,11 +470,38 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// #126: fires when a VOD pump dies on a read error having produced nothing (zero packets
     /// written, empty cache). The playlist exists but no segment will ever land, so AVPlayer
     /// would sit in waitingToPlay forever; the engine surfaces a fatal error instead.
-    var onVODSourceFailed: (@Sendable (Int32) -> Void)?
+    ///
+    /// Never call this directly; go through `surfaceVODSourceFailure` so the sequential startup
+    /// gate is released with it (#370 follow-up).
+    /// #377: the third parameter classifies the failure. A source that is being metered is not a
+    /// source that is gone, and the reader's `-1` cannot say which, so the kind is decided here
+    /// and published rather than inferred from the code downstream.
+    var onVODSourceFailed: (@Sendable (Int32, String, PlaybackErrorKind) -> Void)?
+
+    /// The one way a VOD session surfaces a terminal source failure (#370 follow-up).
+    ///
+    /// #370 released a held startup-playlist GET at the two surfaces its own trace ran through, but
+    /// a sequential origin reaches three more: `.muxerFailed` revives into `requestRestart`, which a
+    /// sequential origin refuses, and the AE#366 moov-prime exhaustion and AE#169 read-error
+    /// exhaustion end on their own surfaces. Each of those can fire before the first duration is
+    /// published (an E-AC-3 archive whose first segment carries no audio packet is the field shape),
+    /// and the server thread then sat out the remaining ~30 s of a session that had already failed.
+    /// Pairing the release with the surface makes that structural instead of a call site to remember.
+    func surfaceVODSourceFailure(_ code: Int32, _ reason: String,
+                                 kind: PlaybackErrorKind = .vodSourceFailed) {
+        provider?.abortSequentialStartupWait()
+        onVODSourceFailed?(code, reason, kind)
+    }
     /// Session-long FLAC bridge for codecs illegal in fMP4. Engine-owned (not producer-owned) so
     /// encoder state survives producer restarts; `startSegment()` rebases PTS on each restart.
     var audioBridge: AudioBridge?
     var segmentPlan: [Segment] = []
+
+    /// AE#408: true only while `segmentPlan` is the keyframe-aligned plan, whose boundaries are
+    /// container index entries and therefore CLAIM to be random-access points. The producer re-aims
+    /// below a boundary that breaks that claim; it must not do so for the uniform grid (which never
+    /// claimed it) or a source-declared plan (which aims below its IRAP by design, AE#268).
+    var planBoundariesClaimRandomAccess = false
 
     /// Guards subsystem refs + `sessionEpoch`. Never held across waits or network I/O so
     /// `stop()` on the main thread is never blocked behind a restart's 5 s waitForFinish.
@@ -480,6 +521,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
     var consecutiveWedgeReanchors = 0
     var lastWedgeReanchorPosition = -Double.greatestFiniteMagnitude
     static let maxConsecutiveWedgeReanchors = 5
+    /// How many pumps must have folded the index the consumer waits on before the wedge handler
+    /// treats the gap as unrecoverable rather than re-anchoring into it again (#358). One fold can
+    /// still be filled by a rebase; two is the recovery reproducing its own trigger.
+    static let foldsProvingUnrecoverableGap = 2
 
     /// #99: bounded revive for a VOD pump that died with muxerFailed (under `restartLock`).
     /// performRestart rebuilds muxer AND re-arms the audio bridge, so transient causes heal;
@@ -492,6 +537,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// producer's front reached neither (rrgomes: seg719 miss x11 into -12889), so the exit gets
     /// its own event-driven arm. Same gate shape as #99.
     var readErrorReviveGate = MuxerFailureReviveGate(maxAttempts: 2)
+    /// #377: a separate, larger budget for read errors caused by an origin REFUSING us rather than
+    /// failing. Separate because the two must not spend each other: two attempts is right for a
+    /// source that may be gone, and wrong for one that is merely refusing for a while, where each
+    /// attempt is spaced by a growing backoff and is expected to succeed eventually.
+    ///
+    /// Round 6 made it a wall clock per refusal window rather than an attempt count per session.
+    /// See `RefusingSourceReviveBudget` for why: the old figure was the emergent product of two
+    /// constants that did not know about each other, and it was never reset.
+    var rateLimitReviveGate = RefusingSourceReviveBudget()
 
     /// AE#169 round 2 (under `restartLock`): the demuxer's last read threw, so the next
     /// performRestart replaces it via the #79 fresh-demuxer path instead of seeking a connection
@@ -504,6 +558,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// arrives, which no probe can predict: movenc rejects an immediate moov for E-AC-3 regardless of
     /// extradata, so a pre-flight cannot tell a video-first interleave apart from a healthy source.
     var sessionAudioMoovPrimeFrame: [UInt8]?
+    /// AE#366: a producer searched the whole source for a frame that can build the audio sample
+    /// entry and found none. Structural (never set from a read failure), so the session stops paying
+    /// for the search on every later revive attempt.
+    var sessionAudioMoovPrimeUnobtainable = false
 
     /// AE#222 (under `restartLock`): bounded rebuild for a pump that deferred its first cut. One attempt is
     /// enough by construction (the prime is captured before the restart and reused for the session's whole
@@ -638,14 +696,19 @@ public final class HLSVideoEngine: @unchecked Sendable {
         companionAudioReader: IOReader? = nil,
         probesize: Int64? = nil,
         maxAnalyzeDuration: Int64? = nil,
+        sequentialOrigin: Bool = false,
+        declaredDurationSeconds: Double? = nil,
         forwardBufferSegments: Int? = nil
     ) {
         self.sourceURL = url
         self.sourceHTTPHeaders = sourceHTTPHeaders
+        self.sequentialOrigin = sequentialOrigin
+        self.declaredDurationSeconds = declaredDurationSeconds
         // Caller-bounded find_stream_info budget (#68); nil keeps the .playback default. Applied only to the
         // fallback open / live reopen here; the happy path reuses the already-budgeted preopenedDemuxer.
         self.openProfile = DemuxerOpenProfile.playback.withProbeBudget(
             probesize: probesize, maxAnalyzeDuration: maxAnalyzeDuration)
+            .withSequentialOrigin(sequentialOrigin, declaredDuration: declaredDurationSeconds)
         self.dvModeAvailable = dvModeAvailable
         self.displaySupportsHDR = displaySupportsHDR
         self.keepDvh1TagWithoutDV = keepDvh1TagWithoutDV
@@ -757,6 +820,24 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// `+LiveReopen` extension, so it cannot be file-private.
     let openProfile: DemuxerOpenProfile
 
+    /// `LoadOptions.sequentialOrigin` for this session. Gates the VOD readError revive
+    /// (`+LiveReopen`): a revive's fresh demuxer can only reopen from byte 0 and then fails its
+    /// anchor seek on the non-seekable pb, burning a connection slot on origins that are typically
+    /// connection-capped, so the session surfaces `onVODSourceFailed` directly instead.
+    let sequentialOrigin: Bool
+
+    /// `LoadOptions.declaredDurationSeconds`, threaded into every fresh-demuxer profile this
+    /// session builds (wedge restart) so a reopened demuxer reports the same trusted duration.
+    let declaredDurationSeconds: Double?
+
+    /// Every site that would set the producer down somewhere other than byte 0 asks this first:
+    /// the readError revive (`+LiveReopen`), the restart coalescer (`requestRestart`), and the
+    /// resume anchor for the first producer. A sequential origin answers only from byte 0, and
+    /// the demuxer seek that would move the cursor fails silently on a non-seekable pb, so a
+    /// reposition does not fail loudly, it mislabels content. Live sessions are untouched: their
+    /// reopen path re-requests the feed by URL and never seeks.
+    var sequentialOriginPinsProducerToZero: Bool { sequentialOrigin && !isLiveSession }
+
 
     // MARK: - Public API
 
@@ -767,12 +848,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// the source body, so it is the one that produces the reader's HLS classification. Interpolating
     /// that typed error into `openFailed(reason:)` erased its domain and made a reroutable remote-HLS
     /// source terminal; the classification is rethrown verbatim so `load()` can still reach the AE#154
-    /// reroute (`hlsPlaylistOnVODPath`) or the AE#140 fail-closed rejection (`hlsPlaylistOnRawLivePath`).
-    /// Every other failure keeps the historical wrapped shape.
+    /// reroute (`hlsPlaylistOnVODPath`) or the live-path classification (`hlsPlaylistOnRawLivePath`,
+    /// which AE#363 routes onto the live ingest for a URL source and rejects for a custom reader).
+    /// A refused source (`httpStatus`) keeps its status the same way, so `load()` can publish it as
+    /// `PlaybackErrorKind.sourceRefused` instead of a wrapped "invalid data". Every other failure
+    /// keeps the historical wrapped shape.
     static func openFailure(from error: Error) -> Error {
         if let readerError = error as? AVIOReaderError {
             switch readerError {
-            case .hlsPlaylistOnVODPath, .hlsPlaylistOnRawLivePath:
+            case .hlsPlaylistOnVODPath, .hlsPlaylistOnRawLivePath, .httpStatus:
                 return readerError
             default:
                 break
@@ -863,6 +947,13 @@ public final class HLSVideoEngine: @unchecked Sendable {
             }
             sourceBitrate = dem.bitRate
 
+            // #409: settle the composition-offset repair while the demuxer still stands at the head.
+            // It reads a short sample and holds those packets, so nothing is consumed; doing it later
+            // would sample wherever the prewarm left the source, and hand the producer a head that is
+            // six seconds into the file. The segment plan below needs the verdict either way, because
+            // a repaired stream and the container's own index have to describe one ladder.
+            dem.decideCompositionOffsetRepair()
+
             // 2. Prewarm MKV Cues so libavformat's keyframe index is populated (1-2 byte-range reads).
             //    Bounded: a missing/out-of-bounds Cues index degrades into a multi-GB linear scan;
             //    abort past the deadline and fall back to the uniform-stride plan.
@@ -923,6 +1014,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
                     videoTimeBase: videoTimeBase,
                     sourceDurationSeconds: durationSeconds
                 )
+                planBoundariesClaimRandomAccess = true
                 let firstKeyframePts = keyframes.sorted().first ?? 0
                 self.firstKeyframePts = firstKeyframePts
                 let firstKeyframeSeconds = Double(firstKeyframePts) * Double(videoTimeBase.num) / Double(videoTimeBase.den)
@@ -943,10 +1035,35 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 let sorted = keyframes.sorted()
                 let streamStart = videoStream.pointee.start_time
                 let anchorPts = sorted.first ?? (streamStart != Int64.min ? max(0, streamStart) : 0)
+                // #358: a grid finer than the GOP advertises boundaries no keyframe sits on, and the
+                // keyframe-gated cutter leaves every one of them without a segment while the playlist
+                // still offers it. Measure the spacing instead of assuming the target fits it.
+                let anchorSeconds = Double(anchorPts) * Double(videoTimeBase.num) / Double(videoTimeBase.den)
+                let spacing: KeyframeSpacing
+                let stride: Double
+                if sequentialOriginPinsProducerToZero {
+                    // #370: the spacing scan starts with a seek (a silent no-op on the non-seekable
+                    // sequential pb) and then consumes up to 30 s of the single byte-0-only
+                    // connection; those packets never reach the pump, so the session starts late and
+                    // silently drops the archive's first GOP(s). The #358 holes the scan exists to
+                    // soften don't bite this path: the append playlist gives zero-duration holes no
+                    // URI and its EXTINF is real by construction.
+                    spacing = .unknown
+                    stride = Self.targetSegmentDuration
+                } else {
+                    spacing = measureKeyframeSpacing(
+                        demuxer: dem,
+                        videoStreamIndex: videoIndex,
+                        videoTimeBase: videoTimeBase,
+                        fromSeconds: anchorSeconds
+                    )
+                    stride = Self.uniformStrideSeconds(spacing: spacing)
+                }
                 plan = Self.buildUniformSegmentPlan(
                     videoTimeBase: videoTimeBase,
                     sourceDurationSeconds: durationSeconds,
-                    startPts0: anchorPts
+                    startPts0: anchorPts,
+                    strideSeconds: stride
                 )
                 self.firstKeyframePts = anchorPts
                 self.firstKeyframeSeconds = Double(anchorPts) * Double(videoTimeBase.num) / Double(videoTimeBase.den)
@@ -969,8 +1086,20 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 let reason = keyframes.count < 2
                     ? "\(keyframes.count) IRAPs in index, need >=2"
                     : "index unusable (\(keyframes.count) IRAPs, coverage=\(String(format: "%.1f", coverageSeconds))s, largestGap=\(String(format: "%.1f", largestGapSeconds))s)"
+                let spacingText: String
+                if sequentialOriginPinsProducerToZero {
+                    spacingText = "spacing scan skipped (sequential origin: the scan would consume the non-replayable prefix)"
+                } else {
+                    switch spacing {
+                    case .measured(let s): spacingText = "measured IRAP spacing \(String(format: "%.3f", s))s"
+                    case .exceedsBudget(let s): spacingText = "IRAP spacing exceeds the \(String(format: "%.0f", s))s scan budget"
+                    case .singleKeyframeInSource: spacingText = "source holds one IRAP, no second to space against"
+                    case .unknown: spacingText = "IRAP spacing unknown (no keyframe scanned)"
+                    }
+                }
                 EngineLog.emit(
-                    "[HLSVideoEngine] segment plan: uniform stride fallback (\(reason), anchorPts=\(anchorPts))",
+                    "[HLSVideoEngine] segment plan: uniform stride fallback (\(reason), anchorPts=\(anchorPts), "
+                    + "\(spacingText) → stride=\(String(format: "%.3f", stride))s, \(plan.count) segments)",
                     category: .session
                 )
             }
@@ -1005,8 +1134,23 @@ public final class HLSVideoEngine: @unchecked Sendable {
         //    b) numOfArrays>0 but carrying non-parameter-set arrays (libx265's user-data SEI_PREFIX, AE#187):
         //       strip everything but VPS/SPS/PPS. Apple TV hardware rejects an hvcC with an SEI array
         //       (tracks count=0 / -12848); macOS + the tvOS Simulator tolerate it, so it is device-only.
+        //    c) Annex-B extradata (#365): a Matroska remux whose CodecPrivate is Annex B, or one with
+        //       none at all where libavformat synthesised it from in-band parameter sets. The mp4
+        //       muxer reads that as "the bitstream is Annex B too" and rewrites every sample; when the
+        //       packets are in fact length-prefixed it empties them. Measured on packets, then the
+        //       record is converted so the muxer's own test comes out right.
+        let framingNormalization = normalizeVideoFraming(
+            demuxer: dem,
+            videoStreamIndex: videoIndex,
+            codecpar: codecpar,
+            isLive: isLiveSession
+        )
+        let measuredVideoNALFraming = framingNormalization.measuredFraming
+
         let hevcExtradataOverride: [UInt8]?
-        if let rebuilt = rebuildHEVCExtradataWithInBandParameterSets(
+        if let normalized = framingNormalization.extradataOverride {
+            hevcExtradataOverride = normalized
+        } else if let rebuilt = rebuildHEVCExtradataWithInBandParameterSets(
             demuxer: dem,
             videoStreamIndex: videoIndex,
             codecpar: codecpar,
@@ -1089,6 +1233,31 @@ public final class HLSVideoEngine: @unchecked Sendable {
             throw HLSVideoEngineError.openFailed(reason: "codecpar copy failed")
         }
         ownedCodecParams.append(ownedVideoParams)
+        // movenc writes `pasp` from the output codecpar alone, and a container-declared ratio never
+        // reaches codecpar: Matroska's DisplayWidth quotient and MP4's own `pasp` land on AVStream
+        // (matroskadec.c / mov.c), which is where a DVD remuxed to MKV carries its anamorphic ratio.
+        // Without this the loopback item presented such a source at its coded shape, 720x576 for a
+        // 1024x576 picture, and every consumer downstream of AVPlayer inherited the wrong rectangle.
+        // Resolved through the same policy the two decoders run, so a ratio the software path
+        // disbelieves (#290) is not one the native path stretches to.
+        let declaredSAR = PixelAspectPolicy.declaredPixelAspect(
+            bitstream: codecpar.pointee.sample_aspect_ratio,
+            container: videoStream.pointee.sample_aspect_ratio,
+            width: codecpar.pointee.width,
+            height: codecpar.pointee.height
+        )
+        ownedVideoParams.ptr.pointee.sample_aspect_ratio = declaredSAR ?? AVRational(num: 0, den: 1)
+        if let declaredSAR {
+            EngineLog.emit(
+                "[HLSVideoEngine] SAR \(declaredSAR.num):\(declaredSAR.den) on "
+                + "\(codecpar.pointee.width)x\(codecpar.pointee.height) into the fMP4 sample entry "
+                + "(bitstream=\(codecpar.pointee.sample_aspect_ratio.num):"
+                + "\(codecpar.pointee.sample_aspect_ratio.den) "
+                + "container=\(videoStream.pointee.sample_aspect_ratio.num):"
+                + "\(videoStream.pointee.sample_aspect_ratio.den))",
+                category: .session
+            )
+        }
         let videoConfig = HLSSegmentProducer.StreamConfig(
             codecpar: UnsafePointer(ownedVideoParams.ptr),
             timeBase: videoTimeBase,
@@ -1097,7 +1266,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
             convertP7ToProfile81: convertP7ToProfile81,
             rewriteDoviConfigTo81: rewriteDoviConfigTo81,
             colorOverride: p5ColorOverride,
-            extradataOverride: hevcExtradataOverride
+            extradataOverride: hevcExtradataOverride,
+            nalFramingOverride: measuredVideoNALFraming
         )
         self.videoStreamIndex = videoIndex
         self.savedVideoConfig = videoConfig
@@ -1113,12 +1283,26 @@ public final class HLSVideoEngine: @unchecked Sendable {
         // can 404 the item into a host reload (device: double spinner). The baseIndex > 0 anchor is
         // the battle-tested restart path (gate at plan[base].startPts, tfdt continuity per 4.9.1).
         if !isLiveSession, let startSeconds = initialStartSeconds, startSeconds > 0 {
-            initialProducerBaseIndex = segmentIndexForPlaylistTime(startSeconds)
-            EngineLog.emit(
-                "[HLSVideoEngine] initial producer anchored at idx=\(initialProducerBaseIndex) "
-                + "(startPosition=\(String(format: "%.2f", startSeconds))s)",
-                category: .session
-            )
+            // A sequential origin cannot honour a resume anchor: the first producer would read
+            // from byte 0 (the only addressable offset) while labelling those bytes segment
+            // idx > 0, and the append playlist - which requires reports contiguous from 0 -
+            // would drop every one of them and serve an empty asset. Produce from 0 and say so;
+            // seeking into an archive means re-requesting it with a shifted start timestamp.
+            if sequentialOriginPinsProducerToZero {
+                EngineLog.emit(
+                    "[HLSVideoEngine] sequential origin ignores startPosition="
+                    + "\(String(format: "%.2f", startSeconds))s: only byte 0 is addressable, "
+                    + "producing from the beginning",
+                    category: .session
+                )
+            } else {
+                initialProducerBaseIndex = segmentIndexForPlaylistTime(startSeconds)
+                EngineLog.emit(
+                    "[HLSVideoEngine] initial producer anchored at idx=\(initialProducerBaseIndex) "
+                    + "(startPosition=\(String(format: "%.2f", startSeconds))s)",
+                    category: .session
+                )
+            }
         }
 
         // Fallback duration from avg_frame_rate for MKVs that drop TrackEntry DefaultDuration
@@ -1271,7 +1455,11 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 EngineLog.emit(
                     isHEAAC
                         ? "[HLSVideoEngine] audio: HE-AAC (profile=\(acpForHE.profile) frameSize=\(acpForHE.frame_size)), ADTS stream-copy would mis-signal SBR, bridging instead"
-                        : "[HLSVideoEngine] audio: codec=\(compat) (bridge required), decoding + \(audioBridgeMode == .surroundCompat ? "EAC3" : "FLAC") re-encode",
+                        : "[HLSVideoEngine] audio: codec=\(compat) (bridge required), decoding + "
+                          + Self.encoderLabel(AudioBridge.bridgeEncoder(
+                                for: audioBridgeMode,
+                                sourceChannels: acpForHE.ch_layout.nb_channels)).uppercased()
+                          + " re-encode",
                     category: .session
                 )
             } else if compat != .unsupported {
@@ -1399,6 +1587,11 @@ public final class HLSVideoEngine: @unchecked Sendable {
             hdcpLevel: hdcpLevel,
             sourceBitrate: sourceBitrate,
             isLive: isLiveSession,
+            // Sequential archives: playlist grows with the producer's REAL cut durations. The
+            // static plan's uniform EXTINF lies whenever the archive's GOP cadence does not
+            // divide the cut target (1.92 s GOPs vs a 4.0 s plan put every segment's media up
+            // to 1.9 s outside its advertised window; AVPlayer visibly jumped at each resync).
+            sequentialAppendPlaylist: sequentialOrigin && !isLiveSession,
             liveWindowSizing: LiveWindowSizing(
                 targetSegmentDurationSeconds: liveCutTargetSeconds,
                 dvrWindowSeconds: dvrWindowSeconds
@@ -1408,6 +1601,12 @@ public final class HLSVideoEngine: @unchecked Sendable {
             liveCadencePolicy: liveCadencePolicy,
             restartHandler: isLiveSession ? nil : { [weak self] idx in
                 self?.requestRestart(at: idx)
+            },
+            // #358: a plan index no keyframe can open, asked for twice. Nothing downstream recovers
+            // from it, so the session ends with an error the host can act on instead of a picture
+            // that never moves again while the engine still reports playing.
+            unrecoverableGapHandler: isLiveSession ? nil : { [weak self] _ in
+                self?.surfaceVODSourceFailure(FFmpegErr.eio, "Source segment could not be produced")
             },
             restartActivity: isLiveSession ? nil : { [weak self] in
                 self?.restartInFlight ?? false
@@ -1439,6 +1638,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
                                         durationSeconds: durationSeconds,
                                         discontinuous: discontinuous)
             }
+        } else if sequentialOrigin {
+            prod.onSequentialSegmentFinalized = { [weak prov] index, durationSeconds in
+                prov?.appendSequentialSegmentDuration(index: index, durationSeconds: durationSeconds)
+            }
         }
 
         EngineLog.emit(
@@ -1464,6 +1667,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 let tb = savedVideoConfig?.timeBase ?? AVRational(num: 1, den: 1000)
                 dem.seek(to: Double(targetPts) * Double(tb.num) / Double(tb.den))
             }
+        }
+        // #416: the pump harvests every subtitle packet it demuxes, so where it OPENS is where its
+        // coverage of the source begins. The subtitle drain reads "nothing between this set and the
+        // playhead" out of the same store, and below this position that answer means nothing.
+        if !plan.isEmpty {
+            let openIndex = max(0, min(initialProducerBaseIndex, plan.count - 1))
+            let tb = savedVideoConfig?.timeBase ?? AVRational(num: 1, den: 1000)
+            subtitlePacketStore.noteHarvestAnchor(
+                .pump, at: Double(plan[openIndex].startPts) * Double(tb.num) / Double(tb.den))
         }
         prod.start()
 
@@ -1903,6 +2115,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             videoFallbackDurationPts: videoFallbackDurationPts,
             audioFallbackDurationPts: audioFallbackDurationPts,
             restartTargetVideoPts: videoTarget,
+            boundaryClaimsRandomAccess: planBoundariesClaimRandomAccess,
             closedCaptionStreamIndex: closedCaptionStreamIndexForSession,
             subtitleTapStreamIndices: Set(nativeSubtitleSourceStreamIndicesForSession.compactMap { $0 }),
             subtitlePacketStreamIndices: allEmbeddedSubtitleStreamIndices,   // #112 rework
@@ -1911,6 +2124,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
             segmentBoundaries: segmentBoundaries,
             planAnchorVideoPts: firstKeyframePts,
             isLive: isLiveSession,
+            // #368: a forward-only chunked archive folds its chunk-seam PTS resets (incl. the
+            // libavformat 33-bit wrap correction) the way live folds program boundaries; without
+            // it the leap walks the cutter to the plan tail and the session deadlocks.
+            foldsSequentialTimeline: sequentialOriginPinsProducerToZero,
             packedSideAudioStartPts: packedSideAudioStartPts,
             packedSideAudioFallbackDurationPts: packedSideAudioFallbackDurationPts,
             bufferAheadSegments: forwardWindowSegments,
@@ -1918,6 +2135,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
             // AE#222: nil until a pump proved this source cuts its first segment before any audio packet
             // arrives; from then on every producer of the session muxes moov from this frame.
             audioMoovPrimeFrame: sessionAudioMoovPrimeFrame,
+            // AE#366: once one producer has searched the whole source for an audio frame and come
+            // back empty, later ones must not repeat the search per revive attempt.
+            audioMoovPrimeKnownUnobtainable: sessionAudioMoovPrimeUnobtainable,
             epoch: nextProducerEpoch()
         )
         // #240: threaded onto every producer (initial + restart), like the wedge-detector providers
@@ -1977,6 +2197,13 @@ public final class HLSVideoEngine: @unchecked Sendable {
     var barrenReopenCycles = 0
     var lastReopenSegmentCount = -1
     static let maxBarrenReopenCycles = 3
+    /// Live muxerFailed in-place rebuilds, bounded by progress like the reopen cycles above: new segments
+    /// since the last death reset the budget (an hours-long channel legitimately crosses several encoder
+    /// restarts, so a session-lifetime gate like the VOD #99 one would be wrong here); consecutive barren
+    /// deaths exhaust it and the session halts + delegates to host retune.
+    var liveMuxerRebuildCycles = 0
+    var lastMuxerRebuildSegmentCount = -1
+    static let maxLiveMuxerRebuildCycles = 3
 
     private func handleVideoShiftKnown(_ shiftPts: Int64, firstItemTfdtPts: Int64) {
         let seconds = shiftPts == Int64.min ? 0 : Double(shiftPts) * sourceVideoTbSeconds
@@ -1996,6 +2223,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// Live program-boundary rebase. Unlike `handleVideoShiftKnown`, does NOT fire `onPlaylistShiftChanged`:
     /// AVPlayer renders at ~buffer+holdback behind the producer edge, so the host must keep the OLD shift
     /// until playback crosses `seamOutputSeconds`. Internal `playlistShiftSeconds` tracks the edge immediately.
+    /// #368: sequential chunk-seam rebases arrive here too, deliberately; same deferred-shift contract.
     func handleLiveTimelineRebase(_ shiftPts: Int64, seamOutputSeconds: Double) {
         let seconds = shiftPts == Int64.min ? 0 : Double(shiftPts) * sourceVideoTbSeconds
         setPlaylistShiftSeconds(seconds)
@@ -2050,6 +2278,19 @@ public final class HLSVideoEngine: @unchecked Sendable {
         return provider?.mediaFetchCount ?? 0
     }
 
+    /// #405: segments the producer has finalized this session, the counterpart to
+    /// `mediaFetchCountSnapshot`. One counts the consumer asking, this one counts the producer
+    /// delivering, and the stall ladder needs both to tell a dead consumer from a starved origin.
+    /// nil when there is no local producer at all (a remote HLS session AVPlayer fetches directly),
+    /// which is a different situation from a producer that stopped: callers must not read the
+    /// absence as zero progress. Monotonic: the live window slides by moving `firstVisible` and
+    /// evicting cache, never by dropping entries from the segment list.
+    var liveSegmentCountSnapshot: Int? {
+        restartLock.lock()
+        defer { restartLock.unlock() }
+        return provider.map { $0.liveContinuationPoint().nextIndex }
+    }
+
     /// #178: called by the engine when a NEW user seek is dispatched. A recovery re-anchor still
     /// holding the coalescer's authoritative slot belongs to the superseded seek; left in place it
     /// would drop the new seek's segment-driven restart and land the producer on the stale
@@ -2062,6 +2303,21 @@ public final class HLSVideoEngine: @unchecked Sendable {
     }
 
     func requestRestart(at idx: Int, authoritative: Bool = false) {
+        // A sequential origin has no restart. performRestart's demuxer seek has nowhere to land
+        // on a non-seekable pb, and it ignores that failure: the new producer would keep reading
+        // wherever the stream stands (or from byte 0 after a fresh reopen) and label those bytes
+        // segment `idx`. That is the same fabricated-position content the declaration exists to
+        // keep out, only silent instead of audible. Surface the loss; the host's re-request with
+        // a shifted start timestamp is the recovery path.
+        if sequentialOriginPinsProducerToZero {
+            EngineLog.emit(
+                "[HLSVideoEngine] restart at idx=\(idx) refused: a sequential origin can only be "
+                + "read from byte 0, so the reposition would mislabel content; surfacing source failure",
+                category: .session
+            )
+            surfaceVODSourceFailure(FFmpegErr.eio, "Source cannot be repositioned")
+            return
+        }
         restartLock.lock()
         let shouldRun = restartCoalescer.begin(idx, authoritative: authoritative)
         let seekTime = segmentStartSecondsLocked(idx) // under lock; segmentPlan guarded by restartLock (#38)
@@ -2199,7 +2455,13 @@ public final class HLSVideoEngine: @unchecked Sendable {
                     // .restartReopen: bounded find_stream_info budget; the FULL playback budget was
                     // the bulk of a 44 s wedge-reopen over WAN (#93 residual). The pass itself must
                     // run so video_delay resolves, else B-frame dts arrive broken (#93 judder).
-                    try fresh.open(url: sourceURL, extraHeaders: sourceHTTPHeaders, profile: .restartReopen, isLive: false)
+                    // A sequential origin keeps its declaration on the fresh open too: a ranged
+                    // reopen would splice fabricated-position bytes into the new pump.
+                    try fresh.open(
+                        url: sourceURL, extraHeaders: sourceHTTPHeaders,
+                        profile: DemuxerOpenProfile.restartReopen
+                            .withSequentialOrigin(sequentialOrigin, declaredDuration: declaredDurationSeconds),
+                        isLive: false)
                     dem.markClosed() // abort any wedged read now that the replacement is ready
                     freshDemuxer = fresh
                     activeDem = fresh
@@ -2279,6 +2541,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
 
         let elapsedMs = msSince(restartStart)
         let absoluteTargetSeconds = Double(targetStartPts) * Double(videoTb.num) / Double(videoTb.den)
+        // #416: the outgoing pump's run ends where it got to and the new one begins here. Whatever
+        // lies between the two was skipped, and a subtitle set stranded on the near side of that
+        // gap can no longer be read as the line still on screen at the landing.
+        subtitlePacketStore.noteHarvestAnchor(.pump, at: absoluteTargetSeconds)
         // build = everything after the seek (re-validation, muxer/producer construction, start).
         let buildMs = max(0, elapsedMs - stopWaitMs - (reopenMs ?? 0) - seekMs)
         EngineLog.emit(

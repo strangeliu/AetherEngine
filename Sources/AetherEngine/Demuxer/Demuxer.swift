@@ -4,6 +4,20 @@ import Libavcodec
 import Libavutil
 
 
+/// The stages an `open()` passes through, reported as each one finishes (#361). Deliberately the
+/// three boundaries the open really has: the source coming up (connection, redirects, first bytes),
+/// the container being identified, and the stream analysis that follows it. There is nothing
+/// finer-grained to report without reaching inside `avformat_find_stream_info`, which is exactly the
+/// stretch a host most wants to see move, and exactly the one FFmpeg does not narrate.
+enum DemuxerOpenStage: Sendable {
+    /// The AVIO provider is open: the connection stands and its first bytes have arrived.
+    case sourceOpened
+    /// `avformat_open_input` returned.
+    case containerOpened
+    /// The stream-info pass returned (or was skipped by profile).
+    case streamsProbed
+}
+
 /// Open-time tuning for the demuxer + its AVIO reader. `.playback` is
 /// the default everywhere; `.stillExtraction` switches AVIO to a
 /// random-access profile (no read-ahead prefetch, small seek chunk) and
@@ -40,6 +54,17 @@ struct DemuxerOpenProfile: Sendable {
     /// one offset=0 read, stallWaits=14/20.5 s, next to a bounded sibling range that answered in
     /// ~300 ms). nil keeps the open-ended behaviour for every other path (playback streams from 0).
     var boundedInitialFetch: Int64? = nil
+
+    /// `LoadOptions.sequentialOrigin`: the origin fabricates range answers, so the AVIO reader must
+    /// run its forward-only streaming mode (one unranged GET from byte 0) and never issue a ranged
+    /// request. Lives in the profile so the probe demuxer, the session demuxer, and every fresh
+    /// reopen (wedge restart, revive) inherit it together.
+    var avioSequentialOnly: Bool = false
+
+    /// `LoadOptions.declaredDurationSeconds`: caller-trusted duration override consumed by
+    /// `Demuxer.duration`. Rides in the profile next to `avioSequentialOnly` because the two are a
+    /// pair: without the ranged tail read the container resolves no duration of its own.
+    var declaredDurationSeconds: Double? = nil
 
     /// #240: what to call this demuxer's network reader in the log. Several readers run against the
     /// same origin at once (the pump, the subtitle forward prefetcher, the native subtitle readers),
@@ -86,6 +111,16 @@ struct DemuxerOpenProfile: Sendable {
         var copy = self
         if let probesize { copy.probesize = probesize }
         if let maxAnalyzeDuration { copy.maxAnalyzeDuration = maxAnalyzeDuration }
+        return copy
+    }
+
+    /// A copy of `self` carrying the sequential-origin declaration and its paired trusted
+    /// duration (no-op when `sequential` is false and `declaredDuration` is nil), in the style
+    /// of `withProbeBudget` so call sites can chain it onto their existing profile.
+    func withSequentialOrigin(_ sequential: Bool, declaredDuration: Double?) -> DemuxerOpenProfile {
+        var copy = self
+        copy.avioSequentialOnly = sequential
+        if let declaredDuration { copy.declaredDurationSeconds = declaredDuration }
         return copy
     }
 
@@ -161,6 +196,14 @@ public final class Demuxer: @unchecked Sendable {
     private var avioProvider: AVIOProvider?
     private var openProfile: DemuxerOpenProfile = .playback
 
+    /// #409: rewrites the timestamps of an MP4 whose writer dropped the composition-offset table.
+    /// Lives here rather than in a playback host so that every consumer of this demuxer (the fMP4
+    /// producer, the segment plan, the software decoder, the still extractor) reads the same axis;
+    /// a repair applied per host would have them disagree by the reorder delay. nil for every stream
+    /// that is not the exact defect shape, which is decided once, on the first read.
+    private var compositionRepair: H264CompositionOffsetRepairSession?
+    private var compositionRepairEvaluated = false
+
     /// #112 round 11: whether `seekByteEstimate` has what it needs (a resolved byte size and a positive
     /// duration). The side reader caps the timestamp-seek attempt tight when this is true, because the
     /// verified estimate is a cheaper, bounded way to position on an index-less source.
@@ -191,7 +234,7 @@ public final class Demuxer: @unchecked Sendable {
     /// #220: sliding-window snapshot of this demuxer's network reader, nil for disc / custom /
     /// file providers that have no window. Surfaced per demuxer (pump and subtitle side reader
     /// are separate readers against the same origin) in the periodic memprobe.
-    var ioWindowDiagnostics: (windowBytes: Int, aheadBytes: Int, suspended: Bool, postSuspendBytes: Int64)? {
+    var ioWindowDiagnostics: (windowBytes: Int, aheadBytes: Int, parked: Bool)? {
         (avioProvider as? AVIOReader)?.windowDiagnostics
     }
 
@@ -202,6 +245,13 @@ public final class Demuxer: @unchecked Sendable {
     var onNetworkPhaseChanged: (@Sendable (ReaderNetworkPhase) -> Void)? {
         didSet { (avioProvider as? AVIOReader)?.onNetworkPhaseChanged = onNetworkPhaseChanged }
     }
+
+    /// #361: emitted as each stage of `open()` finishes, so the engine can publish startup progress
+    /// through the one stretch of a load a host cannot otherwise see. Called on whatever thread the
+    /// open runs on (the playback open is detached off the main actor), never after `open()` returns.
+    /// Set only on the playback probe demuxer; every other demuxer (side readers, still extraction)
+    /// leaves it nil and emits nothing.
+    var onOpenProgress: (@Sendable (DemuxerOpenStage) -> Void)?
 
     // MARK: - Disc titles / chapters (#67)
 
@@ -298,6 +348,19 @@ public final class Demuxer: @unchecked Sendable {
         return container
     }
 
+    /// Full duration-precedence chain: a caller-declared duration
+    /// (`DemuxerOpenProfile.declaredDurationSeconds`, the sequential-origin pair) outranks
+    /// everything - the non-seekable pb ran no tail estimate, so the container value is 0 or
+    /// garbage from fabricated range data - then a custom time-seekable reader's own duration,
+    /// then the disc/container resolution above.
+    static func effectiveDurationSeconds(
+        declared: Double?, readerDuration: Double?, discTitle: Double?, container: Double
+    ) -> Double {
+        if let declared, declared > 0 { return declared }
+        if let readerDuration, readerDuration > 0 { return readerDuration }
+        return effectiveDurationSeconds(discTitle: discTitle, container: container)
+    }
+
     /// Open a media URL and probe its streams.
     /// - Parameters:
     ///   - extraHeaders: Attached to every HTTP request (ignored for file:// URLs).
@@ -341,17 +404,23 @@ public final class Demuxer: @unchecked Sendable {
             throw DemuxerError.openFailed(code: ret)
         }
         formatContext = openedCtx
+        // #361: a local file has no connection to come up, so the source stage is credited by this
+        // one rather than reported separately.
+        onOpenProgress?(.containerOpened)
 
         try probeStreams(openedCtx)
+        onOpenProgress?(.streamsProbed)
     }
 
     /// Open a custom `IOReader` source. `formatHint` disambiguates probing when
     /// no filename is available. `isLive` suppresses SEEK_END that latches EOF
     /// on forward-only readers (38ad60b). AetherEngine#36: DiscReader adapts
-    /// DVD/BD ISOs to VOB/MPEGTS concat streams.
+    /// DVD/BD ISOs to VOB/MPEGTS concat streams unless the reader opts out via
+    /// `discImageProbeEnabled`.
     func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil, discCacheKey: String? = nil) throws {
         self.openProfile = profile
-        if let discInfo = try DiscReader.wrap(reader, selectTitleID: selectTitleID, cacheKey: discCacheKey) {
+        if reader.discImageProbeEnabled,
+           let discInfo = try DiscReader.wrap(reader, selectTitleID: selectTitleID, cacheKey: discCacheKey) {
             adoptDiscInfo(discInfo)
             let bridge = CustomIOReaderBridge(reader: discInfo.reader)
             let inputFormat = av_find_input_format(discInfo.formatHint)
@@ -394,7 +463,8 @@ public final class Demuxer: @unchecked Sendable {
             isLive: isLive,
             chunkRequestTimeout: openProfile.avioRequestTimeout,
             chunkMaxRetries: openProfile.avioMaxRetries,
-            boundedInitialFetch: openProfile.boundedInitialFetch
+            boundedInitialFetch: openProfile.boundedInitialFetch,
+            sequentialOnly: openProfile.avioSequentialOnly
         )
         reader.onNetworkPhaseChanged = onNetworkPhaseChanged
         try openWithProvider(reader, isLive: isLive)
@@ -410,6 +480,7 @@ public final class Demuxer: @unchecked Sendable {
     ) throws {
         try provider.open()
         avioProvider = provider
+        onOpenProgress?(.sourceOpened)   // #361
 
         guard let ctx = avformat_alloc_context() else {
             avioProvider?.close()
@@ -423,7 +494,8 @@ public final class Demuxer: @unchecked Sendable {
         // URL is nil because pb is already set.
         var ctxPtr: UnsafeMutablePointer<AVFormatContext>? = ctx
         var opts: OpaquePointer? = nil
-        Self.applyDemuxerOptions(&opts, isLive: isLive)
+        Self.applyDemuxerOptions(&opts, isLive: isLive,
+                                 skipDurationEstimate: openProfile.avioSequentialOnly)
         let ret = avformat_open_input(&ctxPtr, nil, inputFormat, &opts)
         av_dict_free(&opts)
         guard ret == 0 else {
@@ -433,8 +505,10 @@ public final class Demuxer: @unchecked Sendable {
             throw DemuxerError.openFailed(code: ret)
         }
         formatContext = ctxPtr  // avformat_open_input may reallocate
+        onOpenProgress?(.containerOpened)   // #361
 
         try probeStreams(ctxPtr!)
+        onOpenProgress?(.streamsProbed)     // #361
         // #281: every parse seek this open performs has happened by now, so the provider can drop
         // the cold-start state that only exists to serve them. Deliberately after probeStreams:
         // find_stream_info is where the trailing-index ping-pong lives, not avformat_open_input.
@@ -454,12 +528,15 @@ public final class Demuxer: @unchecked Sendable {
     /// (3.24 MB/s -> ~1.7 MB/s). Tried+reverted: +sortdts (worse RSS), +discardcorrupt
     /// (worse RSS), +igndts (AetherEngine#5: matroska still emits dts=0 on HEVC open-GOP
     /// CRA B-frames, NOPTS repair stack stayed load-bearing).
-    private static func applyDemuxerOptions(_ opts: inout OpaquePointer?, isLive: Bool = false) {
+    private static func applyDemuxerOptions(_ opts: inout OpaquePointer?, isLive: Bool = false, skipDurationEstimate: Bool = false) {
         av_dict_set(&opts, "fflags", "+genpts", 0)
-        if isLive {
+        if isLive || skipDurationEstimate {
             // Live sources have no Content-Length; stream-info pass seeks SEEK_END,
             // which latches pb->eof_reached and collapses av_read_frame ~10s in.
             // skip_estimate_duration_from_pts avoids that SEEK_END entirely.
+            // A sequential-origin VOD skips it for the same reason from the other
+            // side: its pb is non-seekable by declaration, and the caller supplies
+            // the duration (`declaredDurationSeconds`) the estimate would have fed.
             av_dict_set(&opts, "skip_estimate_duration_from_pts", "1", 0)
         }
     }
@@ -553,18 +630,17 @@ public final class Demuxer: @unchecked Sendable {
     }
 
     var duration: Double {
-        if let duration = (avioProvider as? CustomIOReaderBridge)?
-            .timeSeekableReader?.mediaDuration,
-           duration > 0 {
-            return duration
-        }
         let container: Double = {
             guard let ctx = formatContext else { return 0 }
             let dur = ctx.pointee.duration
             return dur > 0 ? Double(dur) / Double(AV_TIME_BASE) : 0
         }()
-        // A disc title's MPLS/IFO duration overrides FFmpeg's unreliable mpegts estimate (AE#105).
-        return Self.effectiveDurationSeconds(discTitle: selectedDiscTitleDurationSeconds, container: container)
+        // Declared (sequential-origin caller trust) > custom reader > disc MPLS/IFO (AE#105) > container.
+        return Self.effectiveDurationSeconds(
+            declared: openProfile.declaredDurationSeconds,
+            readerDuration: (avioProvider as? CustomIOReaderBridge)?.timeSeekableReader?.mediaDuration,
+            discTitle: selectedDiscTitleDurationSeconds,
+            container: container)
     }
 
     /// AVFormatContext.bit_rate in bps, or 0 if unknown. Used by
@@ -698,6 +774,15 @@ public final class Demuxer: @unchecked Sendable {
             }
         }
         return audioFallback
+    }
+
+    /// Name libavformat gave the container it opened ("matroska,webm", "mpegts", "mov,mp4,m4a,3gp,3g2,mj2"),
+    /// nil before open. This is what the demuxer is actually reading, which on a remux or transcode session
+    /// is the delivered container and not the one the library holds; the two differ exactly when a host's
+    /// server-side metadata would mislead.
+    var containerFormatName: String? {
+        guard let ctx = formatContext, let name = ctx.pointee.iformat?.pointee.name else { return nil }
+        return String(cString: name)
     }
 
     func splitDisplaySetSubtitleStreamIndices() -> Set<Int32> {
@@ -974,6 +1059,7 @@ public final class Demuxer: @unchecked Sendable {
     func indexedKeyframes(streamIndex: Int32) -> [Int64] {
         accessLock.lock()
         defer { accessLock.unlock() }
+        let compositionOffset = compositionRepair?.decodeTimestampOffset
         guard let ctx = formatContext,
               streamIndex >= 0,
               streamIndex < Int32(ctx.pointee.nb_streams),
@@ -991,8 +1077,10 @@ public final class Demuxer: @unchecked Sendable {
             if entry.pointee.flags & 0x0001 != 0,
                entry.pointee.timestamp != Int64.min {
                 // Fold each entry onto the contiguous timeline (multi-clip disc) so the segment plan
-                // built from these IRAP positions matches the normalized packets (AE#105).
-                result.append(normalizedTimestamp(entry.pointee.timestamp, pos: entry.pointee.pos, timeBase: tb))
+                // built from these IRAP positions matches the normalized packets (AE#105), then onto
+                // the repaired decode ladder if #409 moved it.
+                let folded = normalizedTimestamp(entry.pointee.timestamp, pos: entry.pointee.pos, timeBase: tb)
+                result.append(compositionOffset.map { folded &+ $0 } ?? folded)
             }
         }
         return result
@@ -1001,6 +1089,91 @@ public final class Demuxer: @unchecked Sendable {
     func readPacket() throws -> UnsafeMutablePointer<AVPacket>? {
         accessLock.lock()
         defer { accessLock.unlock() }
+        while true {
+            // #409: a packet the repair held during its sampling window is handed back before any
+            // new read, so the container's own order survives the verdict. Checked every pass, not
+            // once on entry: the packet that completes the sample flips the phase, and the queue
+            // behind it has to drain before the read that follows it is emitted.
+            if let held = compositionRepair?.dequeue() { return held }
+            guard let packet = try readPacketLocked() else {
+                // EOF can arrive mid-sample on a very short source; the verdict has to be reached
+                // now or the held packets would never be delivered.
+                compositionRepair?.endOfStream()
+                if let held = compositionRepair?.dequeue() { return held }
+                return nil
+            }
+            guard let repair = armCompositionRepairIfNeeded() else { return packet }
+            if !repair.ingest(packet) { return packet }
+        }
+    }
+
+    /// #409: settles the repair verdict now rather than on the first packet read. Call it while the
+    /// source still stands where playback will start: the sample is taken from wherever the demuxer
+    /// currently is, and every consumer that reads a timestamp axis (the segment plan above all) has
+    /// to see the same ladder the packets will carry.
+    func decideCompositionOffsetRepair() {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        decideCompositionRepairLocked()
+    }
+
+    /// #409: reads far enough into the source for the verdict, holding every
+    /// packet it consumed so nothing is lost. Called before anything reads a timestamp axis off this
+    /// demuxer: the container index and the packets must describe the same ladder, and only the
+    /// verdict says which ladder that is. Caller holds `accessLock`.
+    private func decideCompositionRepairLocked() {
+        guard let repair = armCompositionRepairIfNeeded(), !repair.isDecided else { return }
+        while !repair.isDecided {
+            guard let packet = try? readPacketLocked() else {
+                repair.endOfStream()
+                return
+            }
+            if !repair.ingest(packet) {
+                // Not held: the session is done with the sample and this packet is already on the
+                // final axis, so it goes to the front of the queue rather than out of order.
+                repair.enqueueFront(packet)
+                return
+            }
+        }
+    }
+
+    /// #409: resolved once per demuxer, at the first read or at the explicit decision above,
+    /// because it needs the stream parameters `avformat_find_stream_info` fills in and costs nothing
+    /// for the streams it does not apply to.
+    private func armCompositionRepairIfNeeded() -> H264CompositionOffsetRepairSession? {
+        if compositionRepairEvaluated { return compositionRepair }
+        compositionRepairEvaluated = true
+        guard let ctx = formatContext else { return nil }
+        // Three sources pay a sample they have no use for: a still extraction decodes one keyframe
+        // per open and publishes no axis, a demuxer whose video is discarded (the subtitle side
+        // reader, #104) has no pictures to sample at all, and a non-seekable source is a live feed,
+        // where holding a dozen packets for a defect that lives in a VOD sample table is latency
+        // spent for nothing.
+        guard openProfile.readerLabel != DemuxerOpenProfile.stillExtraction.readerLabel,
+              isSourceSeekable else { return nil }
+        let index = max(-1, av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0))
+        guard index >= 0, index < Int32(ctx.pointee.nb_streams),
+              let stream = ctx.pointee.streams[Int(index)] else { return nil }
+        guard stream.pointee.discard != AVDISCARD_ALL else { return nil }
+        compositionRepair = H264CompositionOffsetRepairSession(
+            containerFormatName: containerFormatName,
+            stream: stream,
+            streamIndex: index,
+            ladderStart: firstIndexedTimestamp(of: stream)
+        )
+        return compositionRepair
+    }
+
+    /// First entry of the container's own sample index, which is where the decode ladder starts even
+    /// when this demuxer opened mid-file. Int64.min when the container has no index yet.
+    private func firstIndexedTimestamp(of stream: UnsafeMutablePointer<AVStream>) -> Int64 {
+        guard avformat_index_get_entries_count(stream) > 0,
+              let entry = avformat_index_get_entry(stream, 0) else { return Int64.min }
+        return entry.pointee.timestamp
+    }
+
+    /// The read itself. Caller holds `accessLock`.
+    private func readPacketLocked() throws -> UnsafeMutablePointer<AVPacket>? {
         guard let ctx = formatContext else { return nil }
         var packet: UnsafeMutablePointer<AVPacket>? = trackedPacketAlloc()
         guard packet != nil else { return nil }
@@ -1076,14 +1249,22 @@ public final class Demuxer: @unchecked Sendable {
 
     /// Seek via avformat_seek_file (not av_seek_frame: assertion failures
     /// in matroskadec.c with nested elements).
-    func seek(to seconds: Double) {
+    ///
+    /// Returns whether the reposition took. Nearly every caller seeks somewhere it is about to read
+    /// from regardless, so the result is discardable; a caller that would otherwise read the wrong
+    /// region on a forward-only source (AE#366's prime hunt) has to be able to ask.
+    @discardableResult
+    func seek(to seconds: Double) -> Bool {
         accessLock.lock()
         defer { accessLock.unlock() }
-        guard let ctx = formatContext else { return }
+        guard let ctx = formatContext else { return false }
+        // #409: the read position moves, so the repair drops its picture-order anchor and
+        // re-anchors on the next keyframe (a seek always lands on one).
+        compositionRepair?.noteSeek()
         if let reader = timeSeekableReader {
-            guard repositionTimeSeekable(reader, toSourceSeconds: seconds, streamIndex: -1) else { return }
+            guard repositionTimeSeekable(reader, toSourceSeconds: seconds, streamIndex: -1) else { return false }
             resetAfterTimeSeek(ctx)
-            return
+            return true
         }
         let timestamp = Int64(seconds * Double(AV_TIME_BASE))
         let ret = avformat_seek_file(ctx, -1, Int64.min, timestamp, Int64.max, 0)
@@ -1094,6 +1275,7 @@ public final class Demuxer: @unchecked Sendable {
         }
         avformat_flush(ctx)  // prevents assertion failures in matroskadec.c
         lastReadClipIdx = -1  // AE#105: post-seek reads may land mid-clip; require a fresh clean crossing
+        return ret >= 0
     }
 
     /// Seek on one stream's native timestamp axis, never before `timestamp`.
@@ -1104,6 +1286,9 @@ public final class Demuxer: @unchecked Sendable {
         guard let ctx = formatContext,
               streamIndex >= 0,
               streamIndex < Int32(ctx.pointee.nb_streams) else { return false }
+        // #409: the read position moves, so the repair drops its picture-order anchor and
+        // re-anchors on the next keyframe (a seek always lands on one).
+        compositionRepair?.noteSeek()
         if let reader = timeSeekableReader,
            let stream = ctx.pointee.streams[Int(streamIndex)] {
             let timeBase = stream.pointee.time_base
@@ -1224,6 +1409,9 @@ public final class Demuxer: @unchecked Sendable {
         accessLock.lock()
         defer { accessLock.unlock() }
         guard let ctx = formatContext else { return false }
+        // #409: the read position moves, so the repair drops its picture-order anchor and
+        // re-anchors on the next keyframe (a seek always lands on one).
+        compositionRepair?.noteSeek()
         // #268: a time-seekable source repositions itself instead of paying libavformat's byte-space
         // binary search, which on an index-less MPEG-TS is either wedged or broken (round 10 below) and
         // over HTTP would additionally be a request storm. No read deadline is armed: the reader's
@@ -1437,6 +1625,7 @@ public final class Demuxer: @unchecked Sendable {
         accessLock.lock()
         defer { accessLock.unlock() }
         guard let ctx = formatContext else { return false }
+        compositionRepair?.noteSeek()  // #409: re-anchor on the next keyframe
         let ret = avformat_seek_file(ctx, -1, Int64.min, byteTarget, Int64.max, AVSEEK_FLAG_BYTE)
         avformat_flush(ctx)
         lastReadClipIdx = -1  // AE#105: post-seek reads may land mid-clip; require a fresh clean crossing
@@ -1523,6 +1712,8 @@ public final class Demuxer: @unchecked Sendable {
             avformat_close_input(&formatContext)
         }
         formatContext = nil
+        compositionRepair = nil
+        compositionRepairEvaluated = false
         accessLock.unlock()
 
         avioProvider?.close()

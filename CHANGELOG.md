@@ -12,6 +12,2021 @@ the public-API contract.
 
 _Nothing yet._
 
+## [6.42.0] - 2026-08-25
+
+### Fixed
+
+- **A PGS set stranded on the near side of ground no reader passed over was published as the line
+  still on screen at a seek landing (AE#416).** A display set has no end of its own, so the
+  reconstruction pass reads "no packet stored between this set and the playhead" as "this set is
+  still up". Where a run was re-aimed just after it harvested a set, that set's own clear sits in
+  the stretch the re-aim skipped, so it decodes at the landing looking unclosed, becomes the
+  landing's active line and takes its end from the next stored packet, which is the far side of the
+  authored silence rather than its own successor (reported: a two-second sound-effect caption
+  standing over a scene ten seconds later, on an Apple TV 4K and on an M4 Pro). #362 round 2
+  measured that the packets alone cannot show this, since a reader re-anchored forward hangs its
+  packets in ascending order behind the stretch it skipped, and named the coverage ledger as the
+  signal. It is now built: `SubtitleHarvestCoverage` keeps one span per harvest run in the packet
+  store, the forward prefetcher reports its anchor, every in-place re-anchor and its read position,
+  and the pump's run begins where the producer opens or restarts and reaches at least the playhead,
+  since playback is rendering there. A set whose ground up to the playhead is not covered can no
+  longer be the landing's active line, and the same rule closes the #100 hold's door onto the
+  identical claim. A store nobody reports coverage to answers every span with yes, so a harvest path
+  without notes behaves exactly as before. Refusals are counted as `landingWithheld=` on the #357
+  delivery line.
+
+## [6.41.0] - 2026-08-25
+
+### Fixed
+
+- **A source that stopped delivering disappeared from `playbackPhase` for as long as any seek was
+  alive, including the engine's own recovery scrubs (AE#410).** The fold ranked `isSeeking` above the
+  reader network axis, and over a dead origin no seek can land, so the level stands for the whole
+  outage: the reporting host measured 29 s and 41 s of a killed LAN origin, two exhausted reconnect
+  ladders and a failed reopen among them, all reported as `.seeking`. The seek holding it is not
+  necessarily the host's either, since the producer's restart coalescer issues its own `nativeScrub`
+  seeks while recovering, so the engine hid the outage it was recovering from with no host seek
+  involved at all. Precedence is now `error > ended > idle > loading > stalled > seeking >
+  rebuffering > playing/paused`: a seek stays fully observable through `isSeeking` and `seekEvents`
+  (which carries the outcome a level signal cannot), while the reader axis is observable nowhere
+  else. Over a delivering source nothing changes, and a seek that lands from cache over a
+  reconnecting reader still clears itself in milliseconds. `.stalled(reconnecting: false)` now has a
+  meaning: the ladder is spent and recovery has passed to the producer's reopen, where the reader
+  used to claim delivery on its way out and the whole reopen window read as a healthy source. Only
+  bytes that crossed the network move the axis back to healthy, the same definition of progress the
+  reconnect ladders have used since AE#380, so a serve out of the resident window, the retained
+  head/tail spans or a resident detour block no longer erases a stall with read-ahead the origin
+  paid for before it died; and a metered detour fetch (429 / 503 / 509 on the arm built for
+  throttling origins) reports the stall it was already charging its ladder for. Reported by
+  @rrgomes.
+
+- **An MP4 whose writer dropped the composition-offset table juddered from the first picture, and
+  no seek was needed to provoke it (AE#409).** With `ctts` absent from a bitstream that still
+  reorders pictures, every sample reports `PTS == DTS`, so the container hands decode order out as
+  presentation order and the native stream-copy carries it into fMP4 unchanged. Measured on a twin
+  pair (one encode, muxed twice, composition offsets removed from one) through AVFoundation's own
+  decoder: 45 of 66 pictures were presented at a time belonging to a different picture and the
+  content order stepped backwards 30 times, in a repeating +67 ms / -100 ms shuffle per B-group.
+  The information the container lost is still in the bitstream, so the demuxer now rebuilds it:
+  libavcodec's H.264 parser reads each access unit's picture order count without decoding a pixel
+  (it takes MP4's length-prefixed payload directly), and the packet's timestamps are rewritten to
+  what the muxer should have written, presentation by display rank and decode pulled back by the
+  reorder delay. The repaired stream is byte-for-byte the healthy twin's timeline: 432 packets
+  across three fixture pairs, both edit-list shapes and seven IDR boundaries, match exactly, and
+  the served output presents all 301 frames at the same times as the healthy twin's does.
+  Because the repair sits at the demuxer boundary, the fMP4 producer, the segment plan, the
+  software decoder and the still extractor all read one axis, and hardware decode is kept:
+  a container defect no longer costs the native path. Detection is fail-closed and cheap, a healthy
+  file leaves on its first composition offset, and anything unproven (variable frame timing, a
+  picture order that does not advance one rank per picture, a sample that cannot be anchored) is
+  delivered exactly as the container wrote it. Reported by @orut34iop, whose fixture pair is the
+  regression test.
+
+## [6.40.0] - 2026-08-24
+
+### Fixed
+
+- **A restart opened past the boundary it was given, so every seek into that segment landed 3 to
+  14 s off with a first picture that started mid-recovery (AE#408).** The keyframe-aligned plan's
+  boundaries are container index entries, and for Matroska every entry is a Cue point that
+  libavformat enters as `AVINDEX_KEYFRAME` regardless of the block's own keyframe flag
+  (`matroska_add_index_entries`). Cues mark seek points, not sync points, so a plan built from that
+  index advertises boundaries the producer cannot open on: on the reporting asset the boundary at
+  244.119 s carried no sync sample and the next one sat 11.2 s later, which is exactly the shift the
+  producer then applied. ffprobe settles that the gap holds no random-access point of any kind, since
+  its `K` flag comes from the elementary-stream parser, which marks an H.264 recovery point and every
+  HEVC IRAP NAL. The gate now refuses to open past a boundary that claimed random access and goes
+  back for a sync sample covering it, in widening steps (4, 8, 16, 32 s, four attempts at most),
+  escalating as soon as the scan reaches ground already proven empty and detecting the case on the
+  packet sitting on the boundary rather than after reading the whole gap, which makes the repaired
+  path cheaper than the old one. A gate that opened EARLY now keeps its own position instead of being
+  pinned to the advertised start: that publishes an overlap with the previous segment, which AVPlayer
+  absorbs, and leaves the item axis where the plan put it, so the seek lands where it was aimed. The
+  pin stays for a gate that opened late, where the alternative is a hole nothing ever fills. Scoped to
+  the keyframe-aligned plan: the uniform grid never claimed random access at its boundaries and a
+  source-declared plan aims below its IRAP on purpose (AE#268), and the tolerance for opening slightly
+  past a boundary covers the stream's own reorder depth, since an index entry is a decode timestamp
+  while the gate judges presentation time (AE#169 round 3). Reproduced headless with the new
+  `Scripts/mkv-cue-fixture.py`, which injects cue points at non-sync positions the way the reporting
+  asset carries them: resuming at 45 s went from `shift=11000` and a clock reading 57.80 s two seconds
+  in, to one re-aim, `shift=0` and 46.80 s; a backward seek to 46 s landed at 47.08 before and 46.00
+  after. Reported by @rrgomes.
+
+### Added
+
+- `Scripts/mkv-cue-fixture.py`: rewrites a Matroska's Cues table to mark positions that are not
+  random-access points, which no muxer will write for you and which is the shape behind AE#408.
+
+## [6.39.0] - 2026-08-24
+
+### Fixed
+
+- **A seek waited 12 s on a target nothing was serving, because the reading it waited on did not
+  mean what it claimed (AE#408).** `bufferedSecondsAtTarget` summed every loaded range intersecting
+  `[target - 1 s, target + 30 s]`, so a band loaded well downstream of the target counted, at full
+  weight, as media at the target. That is the only reading consistent with the report: `island=7.30s
+  at target` next to `rendered == bufferedEnd` and a seek that never landed, when 7.3 s of media
+  actually covering the target would have landed it. The first deadline extension is granted on
+  presence alone (there is no earlier sample to compare against), so a phantom island bought 4 s on
+  top of the 8 s budget, on every instance, deterministically. Coverage of the target is now a gate
+  on the reading; the window keeps its width, because measuring how deep the served region runs is
+  what separates a producer still filling from one that served a little and stopped. In the reported
+  shape the island reads 0, below `nativeSeekProgressIslandFloorSeconds`, so no extension is granted
+  and the deadline goes straight to the re-anchor.
+- **A backward seek into cache-resident content left the producer aimed somewhere else (AE#408).**
+  The proactive re-anchor on a backward target jump is skipped when the target segment is still
+  resident, a gate that exists for the Continuous-Audio handover refetch, where an unconditional
+  restart re-arms the FLAC bridge and glitches the audio. Residency of the target segment alone does
+  not carry that: a scrub band left by an earlier pump is resident too, and it ends. Nothing else
+  aimed the pump at the new target, so the band running out was what finally did, which pays the
+  whole re-anchor at the one moment the buffer is empty. Reproduced headless (`aetherctl play`,
+  backward seek to seg38 into a three-segment band while the pump was anchored at seg99): the ask
+  for seg41 arrived 4 s later with 5 s of buffer left; on a longer band the pump instead sat parked
+  for 24 s until the #65 backpressure wedge breaker moved it. The gate now holds only while the
+  resident run reaches the active march front (no gap to fall into, the handover case) or is at
+  least a prefetch window deep (the gap is asked for with a full cushion, and re-anchoring early
+  would re-produce content already on disk). On the same repro the pump now restarts at seg38 while
+  the band is still serving. Reported by @rrgomes.
+
+## [6.38.0] - 2026-08-24
+
+### Fixed
+
+- **A decoded frame with no timestamp of its own was refused rather than repaired (AE#407).** The
+  software path had a drop for an untimed frame at two layers (the deinterlacer discards its own
+  untimestamped output, `SampleBufferRenderer.enqueue` refuses a sample the render synchronizer
+  cannot pace and whose NaN would reorder its neighbours) and no repair between them, so the only
+  thing standing between an untimed picture and a dropped one was the demuxer's `+genpts`, one flag
+  on one open. The direct path now reads `best_effort_timestamp` when the decoder set no PTS, which
+  is libavcodec's own `guess_correct_pts(pts, pkt_dts)` and the reconstruction every other
+  FFmpeg-based player consumes. It is placed directly after `avcodec_receive_frame`, so captions,
+  the filter graph and the emit path all see one repaired timestamp rather than each reading the raw
+  field separately, and a frame carrying neither value still falls through to the gate, because
+  inventing a position is worse than losing a picture. Two shapes reach the decoder untimed on their
+  own: Matroska `V_MS/VFW/FOURCC` tracks, where `matroskadec.c` writes the block time to DTS and
+  leaves `pkt->pts` unset (which is how VC-1 and the legacy Microsoft codecs are stored), and live
+  MPEG-TS, which delivers untimed pictures outright. Measured on a VC-1 Matroska fixture with
+  `+genpts` suppressed: before, every frame was refused at the enqueue gate, no picture appeared and
+  the demux loop ran a 58 s file dry in 2.5 s because nothing paced it; after, 25 enqueues per second
+  on a 25 fps source and a clock that advances. With `+genpts` on, the repair never fires and nothing
+  changes. Reported by @classicjazz.
+
+## [6.37.0] - 2026-08-23
+
+### Fixed
+
+- **The live no-cut stall watchdog was inline in the read loop it watches (AE#406).** It ticked
+  between `av_read_frame` calls, and `av_read_frame` does not return before a whole packet is
+  assembled; the format context carries no `interrupt_callback`, so that call has no upper bound at
+  all. An origin too slow to complete one packet inside the watchdog window therefore did not make
+  the watchdog late, it made it unable to run, which is structurally the defect #309 fixed on the
+  reader side (where the precondition that had to go was "a consumer must be blocked on it").
+  Measured against a loopback origin that delivers 100 bytes once a second for 45 s on the
+  connection it already holds: 6.36.0 classified the stall at 46 s and emitted the line 0 ms after a
+  46642 ms read returned, so the 11 s of overrun on its 35 s window were exactly the time the read
+  was blocked. The window state now lives in `NoCutStallWatchdog`, which the read thread reports
+  into and a 1 s timer evaluates, and the verdict aborts the parked read through the same
+  `markClosed()` the reopen path already uses on a wedged read. Same origin, same run: the stall is
+  classified at 35 s while the read is still parked, and the host retune arrives 11.4 s earlier. The
+  classifier, the thresholds and the log vocabulary are unchanged, and a deliberately parked pump
+  (the live headroom park) is not judged, so a consumer that stopped polling is never reported as a
+  source that stopped delivering. Live sessions only. Reported by @tschuegy.
+
+## [6.36.0] - 2026-08-23
+
+### Fixed
+
+- **The live stall ladder replaced the consumer's item without ever asking the producer (AE#405).**
+  Stage 2 of the `#65` ladder gated on consumer fetches and on the position budget, and both are
+  silent in the two cases it has to tell apart. On a field trace from a one-slot Xtream host it
+  reloaded an unchanged local playlist while the source was still re-resolving: AVPlayer rejoined a
+  frozen playlist at edge-minus-holdback, five seconds behind the frozen position, replayed the tail
+  it had already shown and parked again, and the retune the host needed waited out two more grace
+  windows (~12 s). The count of segments the producer has finalized is the one fact that separates
+  "the consumer died under a healthy producer", where a fresh item is exactly right, from "the
+  producer is starved", where it replays the tail; it was available and unconsulted. Stage 2 now
+  skips straight to `liveSourceReset` when nothing has been finalized since the stall. A session
+  with no local producer at all (a remote HLS route AVPlayer fetches itself) reports nil rather than
+  zero and keeps its old behaviour, since the absence of a producer to ask is not an answer from one.
+- **A 407 from a pinned redirect target was an untyped refusal (AE#405).** It fell through the
+  expiry, rate-limit and hard-error classifiers alike: no pin drop from the status, charged against
+  the full mid-stream reconnect cap, and the pin dropped only later by the unproductive-streak rule,
+  so the attempt right after the refusal went back to the address that had just refused. On a
+  redirect chain 407 cannot mean "authenticate to your proxy", because the request went out direct
+  (which is why CFNetwork logs it as an unexpected proxy response) and a configured proxy is answered
+  by URLSession's own auth challenge long before a status reaches the reader. It means the lease is
+  gone or an interception answered in its place, and one re-resolve through the source is the move
+  that works. 402 and 451 join it as the same shape. Rate-limit statuses stay out: there the origin
+  is metering us and the pin is fine.
+- **A source that renumbered its clock from zero was absorbed as a programme boundary (AE#405).**
+  When a live origin restarts its stream from its ring buffer with raw dts back at zero, FFmpeg's
+  33-bit wrap correction turns that into a dts of exactly 2^33, so it arrives as a large FORWARD
+  jump. `isSourceReplay` opened with `guard jumpTicks < 0` and never looked at it: the restart was
+  absorbed behind an `EXT-X-DISCONTINUITY` and the session re-served eleven seconds it had already
+  played (segments byte-identical in size to the ones five earlier). The anchor is the subtle part.
+  A rewind lands near the first dts this session saw, because the server restarted the programme; an
+  axis reset lands near zero no matter where the session joined the ring, and in the trace those are
+  1121 s apart. The classifier now recognizes both shapes and ends the pump for a host retune on
+  either. The axis reset requires no recent reconnect (the origin renumbers on the connection it
+  already holds; measured `gen=1->1`, `reconnects=0`) and is live-only, since a sequential origin's
+  archive chunks legitimately open their own axis at zero.
+
+All three reported by tschuegy from a Syravo device trace on tvOS 26.6.
+
+## [6.35.0] - 2026-08-23
+
+### Added
+
+- **The session publishes which codec and container it opened.** A host could ask what is decoding
+  (`activeVideoDecoder`) but not what was opened: the codec name existed at load and in `SourceProbe`,
+  and the live session published neither, so a stats panel had to fall back on the host's own catalogue
+  metadata. That metadata describes the file a library holds, which under a remux or a transcode is not
+  what arrived, and a host whose item payload happens to be slim has nothing to show at all.
+  `sourceVideoCodecName` carries the libavcodec spelling ("hevc", "h264", "av1"); the probe path takes it
+  from `avcodec_get_name` and the probe-free remote-HLS bypass maps the item's video sample type back to
+  the same word, so one field means one thing on every route. `sourceContainerFormat` carries what
+  libavformat opened ("matroska,webm", "mpegts"), nil on the bypass where there is no libav context to
+  ask. Verified against h264/mp4, h264/mkv, hevc/mp4 and h264/mpegts.
+- **`aetherctl play` prints a `SOURCE` line** with those fields plus dimensions, frame rate, bitrate and
+  dynamic range, read from the session rather than from a separate probe, because the session is what a
+  host panel binds to and the two can disagree.
+
+### Changed
+
+- **`sourceVideoWidth` / `sourceVideoHeight` are `@Published`.** They were readable but silent, so a
+  SwiftUI panel bound to them never refreshed, including across the audio-switch reload that can change
+  them.
+
+## [6.34.1] - 2026-08-22
+
+### Added
+
+- **A startup witness for which FFmpeg the engine is actually executing against (AE#396).** The engine
+  calls `avcodec_*` as ordinary external symbols, so which binary serves them is decided by the host
+  executable's link, not by the package graph: a static FFmpeg pulled in with `-force_load` becomes a
+  definition inside the executable and beats every dylib, and a dependency exporting the same symbols
+  (libVLC does) wins whenever the build system sorts it ahead of a vendored framework. AE#396 was
+  reported as a bridged-audio defect across five fixtures, three codecs and two containers, and was a
+  second libavcodec one major behind. Every session now opens with the four loaded versions, and a
+  major that does not match the headers the engine compiled against turns that line into an `ERROR:`
+  naming the mismatch, the two shapes that cause it, the `nm -m` / `otool -L` probes, and the configure
+  line of the libavcodec that answered. All four linked libraries are checked; libavutil matters most,
+  since a major shift there moves struct layouts. Reported and diagnosed by @kskchaitanya1993.
+
+### Changed
+
+- **The bridge-encoder cascade names the libavcodec that answered instead of "this FFmpeg build"
+  (AE#396).** The old sentence was true and pointed away from the cause: the build missing
+  `--enable-encoder=flac` was the host's second FFmpeg, not the engine's.
+
+### Documentation
+
+- **A linking contract in `docs/api.md`**, plus the README's static-linking and diagnostics sections.
+  Being dynamically embedded is not the same as being reached.
+
+## [6.34.0] - 2026-08-21
+
+### Fixed
+
+- **The software-path audio tap trapped on the FIRST buffer of every multichannel track (AE#400).**
+  `AudioTapPCMConverter` rebuilt its input format from the channel count alone and force-unwrapped the
+  result, but `AVAudioFormat(commonFormat:sampleRate:channels:interleaved:)` returns nil for every count
+  above 2 (measured 3 through 8; this is AVFAudio behaviour on every platform, not a macOS specialty).
+  `AudioDecoder` emits the source layout up to 7.1 without downmixing, so this was not a race: any
+  multichannel track on the software path with a tap installed trapped on its first audio buffer. The
+  layout the converter needed was already attached to the sample buffer's format description by the
+  decoder, so it is read back from there now instead of being re-derived, with the engine's own mapping
+  as a fallback for a description that carries none. Reported by dlev02 from a Prism TestFlight crash.
+- **Some channel layouts convert to digital silence without reporting an error, which the crash had been
+  hiding (AE#400).** Measured: 4-channel Quadraphonic and every DiscreteInOrder layout produce a buffer
+  of zeroes with no `NSError` set, which at a tap consumer is indistinguishable from a muted source. The
+  converter now pushes one full-scale buffer through each new converter and folds the channels itself
+  when the answer is silence. The check sits on the measured behaviour rather than on a table of the
+  layouts Apple currently mixes, because such a table goes stale without saying so.
+- **The channel layout stamped on software-path audio now names the order the resampler actually wrote
+  (AE#401).** `AudioDecoder` resamples into `av_channel_layout_default(channels)` and stamped a layout
+  from a second, independent table; the two agreed only for 5.0 and 5.1. Measured per channel through a
+  real downmix: on 7.1 every channel moved and the LFE, a bass-only channel, was placed hard left at full
+  gain; on 4.0 the centre, which carries dialogue, went hard left; on 2.1 the LFE was mixed into both
+  channels instead of being dropped. 5.1 being the common multichannel case is most likely why it went
+  unseen. 7.1 is also where the mistake came from: the old comment called `AAC_7_1` "MPEG_7_1_C,
+  Hollywood L R C LFE Ls Rs Lsr Rsr", but those are two different layouts. Fixed by naming what is
+  already in the buffer (`WAVE_2_1`, `MPEG_4_0_A`, `MPEG_7_1_C`) rather than by moving the audio; 6.1 is
+  the one count no CoreAudio tag matches, so there the resampler is pointed at `6.1(back)` instead.
+  Covered by `ChannelLayoutOrderTests`, which compares placement through a real downmix and not names.
+
+### Added
+
+- **`aetherctl audiotap --software`, a headless driver for the tap path that had none.** The two existing
+  modes drive their readers directly, so the software sink, which only exists inside a real session, could
+  not be run from the CLI at all. That is how AE#400 shipped and survived: every path around it had a
+  harness. The new mode loads the source through the whole engine, refuses it if it did not route to the
+  software host, installs the tap through the public `installAudioTap()` and plays. It reports `peak` next
+  to the buffer count, and exit 3 covers both no buffers and buffers of digital silence, because both look
+  like a healthy run otherwise. `AudioTapProbe.runSoftware` backs it.
+
+## [6.33.0] - 2026-08-20
+
+### Changed
+
+- **A source that is REFUSING a session gets a stated wall-clock budget per refusal window, instead of
+  a lifetime that emerged from two constants that did not know about each other (AE#377).** The reporter
+  measured his origin with curl and 35 KB of traffic: it serves for about six minutes, refuses every NEW
+  request for about four, and recovers on its own. Seven 1 KB requests a minute apart are enough to reach
+  it, so the trigger is time, not volume, concurrency or request count, and re-resolving through the
+  source does not clear it because the source hands back the same edge host. His recovery arrived at
+  243 s. The engine gave up at 212 s, and no constant said 212: it was four paced revive attempts
+  (3, 8, 20, 45 s) each followed by a reopen that walks the reader's own seven-rung reconnect ladder
+  against the refusing origin, roughly 34 s, unpaced and uncounted on that side. `RefusingSourceReviveBudget`
+  states the figure instead (600 s), and the attempt count now follows from the pacing rather than
+  deciding the outcome. Also removes the trap in the old shape: making the reopen cheaper would have
+  silently cut a session's life by two thirds. Covered by `Issue377RefusingSourceBudgetTests`.
+- **`playbackPhase` reports `.stalled(reconnecting:)` for as long as that budget runs.** The reader emits
+  `.flowing` as it EXITS, deliberately, so the terminal outcome carries the state; between that exit and
+  the rebuilt reader's first byte there is no reader at all, so the phase read `playing` through minutes
+  in which nothing was being delivered. A host no longer has to infer the stall from silence.
+
+### Fixed
+
+- **The refusing-source budget is reset per refusal window, so a session that recovers is not penalised
+  for having recovered (AE#377).** The gate it replaces was never reset, which made its four attempts a
+  SESSION budget: a session that survived one window began the next with part of it spent and the third
+  with none. On a long title against an origin with this shape, the later windows were given up on for
+  arithmetic reasons rather than measured ones. Windows are separated by a gap longer than any that can
+  occur inside one (a ladder rung plus a reopen).
+- **The record of which redirect targets a source has dropped lives on the origin's books rather than on
+  the reader, so a rebuilt reader is not blind to it (AE#377).** A metered revive builds a fresh demuxer,
+  so the reader that meets a re-minted target is routinely not the one that dropped it: no pin, no dropped
+  slot, empty ledger, and the verdict fell through to "a target the source resolved freshly", the single
+  answer that puts origin metering back on the table. In the reporter's capture that was 32 of the refusals
+  of one host in one window, against 8 correct ones from the reader that had done the dropping. The ledger
+  is now kept on the source's chain head, merged when a chain folds, and cleared when a target answers
+  again. The give-up line reports the books it can back up (peak requests in flight, refusals, dropped
+  targets) instead of asserting that the origin is metering us. Covered by `Issue377RefusingTargetTests`
+  and `OriginRequestBudgetTests`.
+
+## [6.32.0] - 2026-08-18
+
+### Changed
+
+- **The audio bridge picks its encoder from the SOURCE, not from the mode alone: a source with two
+  channels or fewer no longer becomes an E-AC-3 bitstream (AE#395).** `.surroundCompat` exists to carry
+  SURROUND across a route that cannot take multichannel LPCM, and it was applying its E-AC-3 encoder to
+  every bridged source regardless of channel count. On a source of two channels or fewer there is no
+  surround to carry, so that encoder bought nothing and cost twice: 256 kbps lossy where the FLAC
+  encoder in the same build is lossless, and a Dolby bitstream handed to every output route, including
+  the ones that can only pass one through rather than decode it. Measured on a rebuilt MPEG-TS program
+  (H.264 + MP2 stereo + AC-3 5.1 + a second MP2 stereo), all three selectable tracks reached AVPlayer as
+  Dolby: the AC-3 5.1 stream-copied as `ac-3`, and each MP2 "stereo" track came out of the bridge as
+  `ec-3`, so "the stereo track was silent too" ruled nothing out. `.surroundCompat` now resolves to
+  E-AC-3 only above two channels and to FLAC at or below it; `.lossless` is unchanged, a surround source
+  is unchanged (5.1 PCM still bridges to `ec-3` at 768 kbps), and stream-copy is untouched. The caps and
+  the per-channel rate now key on the encoder rather than the mode, and the master playlist's `CODECS`
+  attribute and the pipeline label follow the encoder the bridge actually opened. The #165 cascade
+  became an ENCODER cascade for the same reason: a mode list would now name the same encoder twice on a
+  stereo source and land on exactly the silent video-only fallback #165 exists to prevent.
+  Route-blind by construction, the input is the source's channel count and never the current output
+  route (#34 measured route-dependent bridging wrong and it was removed). Reported by Simpendaal, whose
+  A/B on an AirPlay 2 optical adapter is what separated the two: the stream-copied AC-3 5.1 played and
+  the bridged E-AC-3 stereo of the same program did not. Covered by `Issue395StereoBridgeEncoderTests`.
+
+## [6.31.0] - 2026-08-18
+
+### Added
+
+- **`PlaybackErrorKind.audioBridgeProducedNoOutput`.** A source whose audio has to be transcoded into
+  fMP4 (MP3, MP2, DTS, TrueHD, Vorbis, PCM) produced no encoded audio at all, so the mp4 muxer could
+  not build the sample entry it derives from a written packet. It used to arrive as `.vodSourceFailed`,
+  which reads as "the source is gone" and is a reason for a host to end a fallback ladder; the source is
+  neither gone nor unreadable here, and a second player that decodes the track itself plays the file, so
+  this one is a demote.
+
+### Fixed
+
+- **A transcoding audio bridge that produces nothing now says so, instead of dying as a muxer error two
+  subsystems downstream (AE#396).** A plain SD MKV with mono MP3 audio failed on the native route at
+  nine of nine start positions, ending on `Source audio cannot be muxed (code -22)` after three
+  identical revive attempts. The muxer was right and innocent: FFmpeg's mp4 muxer can only build an
+  AC-3/E-AC-3 sample entry from a packet that has been written, and for a bridged source those packets
+  come from the bridge's encoder, which had emitted none. Nothing anywhere in the session said that.
+  Every step between a source packet and an encoded frame ends in a `return` or in a loop that stops on
+  a negative code (a packet the decoder rejects, a decoder that answers nothing, a resample that
+  converts to zero samples, an encoder that keeps its output), which is correct per packet and silent in
+  aggregate, so a bridge that emitted nothing for a whole first segment was indistinguishable from one
+  that had simply not been asked yet. `AudioBridge` now counts each of those arms and keeps the
+  decoder's own error code, reports once (`AE#396 the bridge has produced no encoded audio at all`) as
+  soon as enough source has gone in for the silence to be structural, and the deferred first cut prints
+  the bridge's account instead of announcing a prime scan it does not run on this path.
+- **A bridged session whose audio decoded to nothing fails immediately and truthfully, rather than
+  spending its revive budget re-reading the same bytes.** A producer restart rebuilds the muxer and
+  re-opens the encoder, both downstream of a failing decoder, so the same bytes were read three times
+  for the same answer. Zero decoded frames now ends the session at once; frames decoded with no packets
+  emitted is the encoder side, which a rebuild does heal, and keeps its revive.
+
+## [6.30.2] - 2026-08-18
+
+### Fixed
+
+- **The bare-AVPlayer audio host now publishes a rebuffer, so `playbackPhase` reads `.rebuffering` on the
+  audio-only path.** `AudioAVPlayerHost` fed the engine no buffering axis at all: a starved progressive
+  stream (an internet-radio origin whose connection died) sat in `waitingToPlayAtSpecifiedRate` while
+  `playbackPhase` stayed `.playing` with a frozen clock, and the phase fold could not tell a host anything
+  the clock did not already say. The host now folds AVPlayer's own signals, `timeControlStatus ==
+  .waitingToPlayAtSpecifiedRate` and `AVPlayerItemPlaybackStalled`, into an `isRebuffering` flag the engine
+  wires into `isBuffering` under its existing `.playing` gate. A wait counts only once the item has
+  played (the pre-roll of a fresh track is startup, not a rebuffer), never while the player is paused,
+  and a stall notification that lands ahead of the status change is latched until the next `.playing`
+  rather than lost. Transport reconciliation stays off on this path (the transient background `.paused`
+  that once mis-latched Now-Playing is untouched); only the buffering axis moves. The item's error log
+  entries and stall notifications are logged under `sw.playback` so a field failure on this path leaves
+  a trace. Diagnosed on tvOS 26.6 (Apple TV 4K) with an MP3/ICY station where the reload watchdog in the
+  host app was the only recovery. A starve that begins inside a seek window is re-read when the seek
+  lands, so it cannot slip past the `.seeking` gate and leave a frozen `.playing` behind. Covered by
+  `AudioAVPlayerHostRebufferingTests`. Thanks to @tschuegy for the report and the fix.
+
+## [6.30.1] - 2026-08-17
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.30.1))
+
+### Fixed
+
+- **A redirect pin that has gone idle is dropped by its FIRST refusal, not by the keep-pin grace
+  (#392).** The grace answers one shape, the lingering slot of #307: a connection-capped panel
+  answers 509 while the slot of the connection the reader has just replaced is still occupied
+  server-side, and that shape requires a byte of ours to have been in flight moments ago. A pin
+  that has carried nothing for a minute cannot be producing it, since the pump ends its connection
+  at the window high water and an idle reader holds nothing at the origin (#310), so what refuses
+  there is the expired lease of #380 and the grace only delays finding out: three paced attempts
+  against an address that will refuse every one of them, 12.5 s of media time in the field retest,
+  free only because 16 MB of read-ahead absorbed it. Past the idle gap the first rate-limited
+  refusal now drops the pin, and the re-resolve is not paced behind a backoff charged to the
+  address it is no longer using (a server-sent `Retry-After` still applies, since the source is the
+  same origin). A pin that is still alive pays nothing: only what happens after a refusal changes,
+  never how a healthy request is issued. The detour cache's rate-limit arm gets the same rungs; it
+  fetches through the same pinned target and carried none, so a dead lease discovered there could
+  only be given up on (a failed read), never re-resolved, and it is the arm a backward read after a
+  long pause lands on. Reported by tschuegy in the 6.30.0 retest of #380, whose trace also settled
+  what dies across an idle: the re-resolved target is the SAME edge host, so it is the
+  authorization behind the address, not the address.
+
+### Changed
+
+- **A refused response names the host that refused it (#377).** A pin is only ever recorded from a
+  2xx, so a re-resolve that lands on a refusing target was written down nowhere, and three shapes
+  that need three different fixes collapsed into one silence: the source refused the re-resolve
+  itself, the source handed back the target just dropped, or a genuinely fresh target refused. Only
+  the last means the origin is metering us. The rejection line now says which, compared on the
+  origin key rather than the whole URL, because a re-minted link carries a fresh signature for the
+  same edge host. A connection opened while a dropped pin is outstanding says it is re-resolving
+  through the source, for the target that never answers at all. The refusal is charged and stamped
+  against the host that answered rather than the one asked; chain folding (#388) lands both in one
+  bucket, so no budget moves differently.
+- **`refusals=` on a slow read says it is cumulative.** Every other number on that line belongs to
+  the one read, so a bare count read as this read's: three windows reporting 7, 14 and 28 look like
+  a meter tightening its grip, where the same numbers as increments of 7, 7 and 14 are three whole
+  reconnect ladders each hitting their give-up cap. Same trace, opposite diagnosis.
+- **Connection reuse is reported from a sample, not from a first connection.** `isReusedConnection`
+  was taken from the first metrics callback for an origin, where a connection is nearly always new,
+  so every http/1.1 origin reported "connection new" whether the session went on to reuse that
+  socket a hundred times or none, and a reader taking it at face value concludes a fresh handshake
+  per range. It is tallied across an origin's reader connections and reported once there is a
+  sample behind it.
+
+## [6.30.0] - 2026-08-17
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.30.0))
+
+### Added
+
+- `sourceVideoPixelAspectRatio`: the multiplier that turns the coded source size into the presented
+  one (`sourceVideoWidth * this`), for a host sizing its own overlay before a layer is laid out. It
+  is the ratio the engine itself resolved, so it stays 1 on square-pixel sources and on a declared
+  ratio the display-aspect gate refuses (#290), never a number the picture contradicts. On the paths
+  that draw, what is on screen is still the better answer: `softwareDisplaySize`,
+  `AVPlayerLayer.videoRect`. Contributed by Rasmusmart57 (#385).
+- `TrackInfo.isNativelyRenderedSubtitle`: true where the playback backend draws the track itself (a
+  remote-HLS subtitle rendition AVFoundation renders), so no cue reaches `subtitleCues` and a host's
+  overlay controls (position, delay, styling) have nothing to act on. False everywhere else.
+  Contributed by Rasmusmart57 (#385).
+
+### Fixed
+
+- **A container-declared pixel aspect reaches the picture, on every path (#385 follow-up).**
+  Matroska writes its DisplayWidth quotient and MP4 its `pasp` to `AVStream` alone (matroskadec.c,
+  mov.c) while `codecpar` keeps whatever the bitstream said, and a square bitstream ratio was read
+  as a declaration, so the resolution ended one axis above the container's. A 720x576 file whose
+  H.264 VUI says 1:1 and whose header says 64:45, which is what `mkvmerge --aspect-ratio` leaves
+  behind, was drawn at its coded shape by all three consumers: the loopback fMP4 carried `pasp` 1:1
+  (movenc writes it from the output codecpar, which the muxer copies from the source), the software
+  path presented 720x576, and a thumbnail came out 320x256 instead of 320x180. The declared ratio is
+  resolved once now, in `PixelAspectPolicy`, with the container winning where it declares a real
+  correction, which is the later authoring layer and what `av_guess_sample_aspect_ratio` returns for
+  the same file. The muxer writes that result into the codecpar it owns, so `pasp` carries the same
+  ratio the decoders attach and a ratio #290 refuses is no longer one the native path stretches to.
+
+## [6.29.0] - 2026-08-17
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.29.0))
+
+### Added
+
+- `PlaybackErrorKind.sourceRefused` (#378): the origin answered the source request with an HTTP
+  status instead of media (a 401/403 refusal, a 404, a 5xx), and `underlyingCode` is that status.
+  A refused source used to arrive as `sourceOpenFailed` carrying FFmpeg's "Invalid data found when
+  processing input", indistinguishable from a corrupt file, because the forward-only streaming
+  reader accepted the origin's error page as container bytes. A 429/503/509 to the same request
+  publishes the existing `sourceRateLimited` with the status in `underlyingCode`, so the split the
+  #377 contract asks a host to branch on holds at the open too.
+
+### Fixed
+
+- **E-AC-3 from MPEG-TS stream-copies again, so Atmos (JOC) survives the loopback (#382).** The
+  mpegts demuxer stamps `codec_tag` with the PMT stream type (`0x87`) or the registration
+  descriptor (`EAC3`), and that tag reached the fMP4 muxer, which refuses a tag it does not know
+  for the codec: `Could not find tag for codec eac3 in stream #1`, `-22`. The audio cascade read
+  that as "this source cannot stream-copy" and bridged, re-encoding every Atmos object away and
+  reporting DD+ 5.1 on the receiver. libavformat's own guard would have caught the foreign tag one
+  layer earlier, but only at `FF_COMPLIANCE_NORMAL`; the muxer runs at `-2` so it can write the
+  Dolby Vision atoms. The muxer now drops a source-container audio tag the mp4 muxer rejects (the
+  rule `ffmpeg -c copy` uses), so the canonical `ec-3` sample entry is written and the emitted
+  `dec3` box is byte-identical to the source's, JOC complexity index included. AC-3 and AAC from
+  MPEG-TS fall under the same rule but were measured to escape the defect already (an `AC-3`
+  registration descriptor resolves to `ac-3` case-insensitively, and the ADTS path clears the tag
+  when it synthesises the AudioSpecificConfig), so nothing changes for them. Video was never
+  affected: every route sets its tag explicitly.
+- **A redirect chain is one origin request budget, so a declared ceiling reaches the host that
+  serves (#388).** `LoadOptions.maxConcurrentSourceRequests` was registered for the origin of the
+  URL the host loaded and stopped there, which on the shape it exists for (a portal that 302s to the
+  media host counting the provider's connections) is the wrong host: the pump followed the redirect
+  and streamed from the target while holding a slot booked against the portal, so the first backward
+  read opened a detour block against a target whose books showed nothing in flight, and the panel
+  saw two requests where the host had declared one. An observed redirect is now folded into one
+  chain kept under the source's key: the ceiling covers the chain, the pump's existing ticket is
+  already the chain's, and `requiresSerialRequests` is true at the pinned target from the first
+  byte, so the detour falls back to the reposition path it already has. Deliberate consequence, and
+  the one place this departs from #377: a refusal now lowers the whole chain, portal included,
+  because a request to the portal for this source is only ever answered with a redirect to the host
+  that refused. A target that already belongs to a chain keeps it, so two portals on one edge host
+  cannot spread a ceiling declared for one of them to the other. Reported by tschuegy.
+- The forward-only streaming reader hangs up at the response header on anything but a 200/206 and
+  fails the open typed with the status, so an origin's error page never reaches the demuxer (#378).
+  After a 401/403/404/410 on the open-time data connection the HEAD / `bytes=0-1` size probes are
+  skipped: the one request still made is the unranged GET, so an origin that refuses `Range` but
+  serves a plain GET plays forward-only, and one that refuses both fails with its status. 5xx and
+  429/503/509 keep the probe ladder.
+- The tail-prefetch "no suffix range support" latch (#281) is set only by the origin's answer to the
+  range form: a 200 that ignored it, a 416 that rejected it. A 401/403/404/429/5xx on that request
+  says nothing about suffix ranges and no longer disables the prefetch for the origin for the rest of
+  the process (#378).
+- A rate-limit status read by the streaming pump is charged against the origin request budget
+  (#377/#378). The two other places that read a status already were; a raw live source opens no
+  persistent connection at all, so its 429 was seen by nobody and the budget kept offering that
+  origin its full concurrency.
+- **The software path's clock parks at end of media instead of free-running past it (#374).**
+  `.ended` stopped the demux loops and published the state, but left the master synchronizer at
+  rate 1. So a finished session kept publishing a position that grew without bound (20.13 s on a
+  12.0 s source after 20 s, where a native session on the same file parks on 11.97 s and stays
+  there), and the 1 Hz `[SWDiag]` line kept reporting an `aLead` falling at exactly 1.00 per
+  second, which is the shape of a session drifting rather than of one that finished. Two readers,
+  a downstream host and this repo, spent a round treating that as a suspected deinterlacer clock
+  defect. The clock now parks on the last sample, deferred by the audio still queued ahead of the
+  playhead so the tail plays out instead of being cut, and the diagnostic line names the
+  exhaustion (`eof=y`) then falls silent on the tick that shows the clock parked on it.
+- **A rate-limited streak that outlives the lingering-slot grace drops the pinned redirect target
+  for one re-resolve through the source (#380).** 509 has two field shapes. The one the keep-pin
+  rule was built for (#307 follow-up): a connection-capped panel refusing while the slot of the
+  connection being replaced lingers, and it frees in seconds so the pin is fine. The one it broke:
+  a resume after minutes of pause, where the reader held no connection (#310) and the pinned edge
+  target's session expired server-side, so it answers 509 forever while a fresh redirect through
+  the source connects on the first try (field trace: 20 generations of 509 across ~85 s at one
+  offset, then a source-resolved reader delivered first data in 452 ms). The pin now survives
+  `rateLimitRepinStreak` (3) paced attempts and is then dropped for exactly one re-resolve; the
+  fresh target's 200/206 re-pins, and a permanently metering origin pays the same bounded
+  give-up as before, with the re-resolve spent inside the same seven attempts.
+- **Window-served reads no longer reset the reconnect streaks (#380).** Draining read-ahead is
+  not network progress: the reset ran in the same read iteration as the faulted-refill decision,
+  so a refused replacement was charged streak=1 for as long as the runway lasted, and neither
+  the re-resolve rung nor the bounded give-up was reachable until the window was empty, and one
+  served byte after an exhaustion restarted the whole ladder. The streaks now reset only when
+  the current generation has delivered data.
+- **The faulted-refill pacing survives the reconnect it authorises (#380).**
+  `startPersistentConnection` reset the next-attempt timestamp the ladder had just set, so
+  "next attempt in Ns" fired as fast as the consumer could read, and the give-up latch was
+  erased by the next reconnect from any path. The timestamp is now released by first data or an
+  intentional reposition, the two events that genuinely end a faulted lineage.
+- **The other two served-from-memory branches stopped resetting the ladders too (#380
+  follow-up).** The read loop serves without touching the network in three places, and only the
+  window serve was fixed. The retained head/tail spans (#281) run FIRST, before every network
+  path, and their own log line says "no reconnect for it", yet the parse's return to the head
+  cleared both streaks, and unlike the detour that branch is not taken out of service on a
+  metered origin, so it is the one that reaches the field shape #380 described as "one served
+  byte reset the whole ladder and it started over". The detour cache's resident-block hit (#69)
+  did the same; it now distinguishes a block it fetched from a block it already had, which also
+  replaces the `>2 ms` heuristic the slow-read line used to count detour fetches with the
+  ground truth.
+- **The pinned redirect target is release-visible (#380 follow-up).** Which target is pinned,
+  and when the reader drops it, is half of every field trace about a redirecting origin (#307,
+  #377, #380), and with the bounded keep-pin grace, dropping it is now a decision the ladder
+  makes rather than a reaction to an expiry status. Both lines were behind `#if DEBUG`, so a
+  rung that only fires in the field was readable only by reporters building the engine
+  themselves. Both are rare by construction: a pin that does not change logs nothing.
+
+## [6.28.0] - 2026-08-17
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.28.0))
+
+### Fixed
+
+- **A rate-limited source is no longer declared dead.** The reader classifies a 429 / 503 / 509 as
+  metering rather than failure, and then threw that away on the way up: its give-up arm returns a bare
+  `-1`, so the session's revive arm saw exactly what a genuinely dead source produces. It spent both
+  of its two attempts inside a minute, each one reopening from byte 0 against an origin refusing
+  precisely that, and ended on "source not readable in this session" while the same stream played
+  instantly on a fresh press of play. A metered read error now gets its own larger budget with a
+  growing backoff (3 s, 8 s, 20 s, 45 s) instead of an immediate reopen, and the terminal surface is a
+  new `PlaybackErrorKind.sourceRateLimited`: the source is being metered, not lost, so a host that
+  reacts to a dead source by handing off to a second engine only has that engine refused by the same
+  origin. Raised by Rasmusmart57 (AetherEngine#377).
+
+### Added
+
+- **One request budget per origin, shared by every path the reader fetches on.**
+  `httpMaximumConnectionsPerHost` is a per-`URLSession` cap and `AVIOReader` fetches over four pools
+  (pump ranges, detour blocks, size probes, a per-call streaming session), so against one signed CDN
+  URL a pump range, a detour block and a probe could all be open at once, with a second reader (the
+  subtitle side demuxer) sharing the same static pools. Those caps never composed into anything. The
+  budget counts requests per origin, which is what an origin metering us counts, and unlike a
+  connection cap it is equally true over HTTP/2, where a session multiplexes every request onto one
+  connection. Counting is unconditional and capping is not: with no limit set nothing waits, and a
+  limit arrives either from the host (`LoadOptions.maxConcurrentSourceRequests`) or from the origin
+  itself, halving from the concurrency actually reached on each refusal. At one request at a time the
+  speculative parallel paths (detour blocks, tail prefetch) switch off rather than queue, each falling
+  back to the serial path it already had. Raised by Rasmusmart57 (AetherEngine#377).
+- **The negotiated transport is named once per origin, and a slow read reports the concurrency it ran
+  at.** Whether a per-session connection cap can do anything against a given CDN is unanswerable from
+  outside the engine, since over HTTP/2 it bounds nothing while the origin still counts every request.
+  `URLSessionTaskMetrics.networkProtocolName` was read nowhere; it now logs one line per origin saying
+  which case that origin is. The `slow read:` summary gains `origin=<n>inflight/<peak>peak`, the number
+  a metered origin was reacting to (AetherEngine#377).
+
+## [6.27.1] - 2026-08-16
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.27.1))
+
+### Added
+
+- **The first live manifest now reports the interval it was held for.** A loopback live session's whole
+  join latency is one withheld `/media.m3u8` response: the first serve waits until the window carries
+  the live-edge holdback (`3 x TARGETDURATION`, AetherEngine#189) of content behind the edge, while
+  everything else the engine does for that session finishes before the gate is even entered. Only a
+  FAILED gate used to log, so a successful hold of eighteen seconds left no trace and a host had to
+  measure it from the outside. Every exit now names what it held, the window it served and the holdback
+  it was measured against, including the exit where no segment was ever cut, which used to return in
+  silence. The bounded `.fastZap` start reported its grace alone, which is the last leg of the wait
+  rather than the wait: a start measured here at 10.284 s reported itself as 2.000 s. `docs/api.md`
+  gains the paragraph that says where a live start's seconds go, and how `startupProgress` separates
+  this wait from the probe and the display handshake. Raised by ksktech-dev (AetherEngine#374).
+
+## [6.27.0] - 2026-08-16
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.27.0))
+
+### Added
+
+- **The legacy Microsoft video tail decodes: MS-MPEG4 v1 / v2 / v3 (DivX 3.x) and WMV1 / WMV2 /
+  WMV3 (WMV9).** Routing already sent them to the software path, which is where they belong, and
+  they then failed the load with `unsupportedCodec` because the FFmpeg build compiled no decoder
+  for them: a pre-2005 AVI rip carrying MS-MPEG4 v3 stopped at `unsupportedCodec(id: 16)`, a WMV9
+  remux at `unsupportedCodec(id: 71)`. Both now open and play. The `avi` demuxer was already in the
+  build, so the AVI case needed nothing else; WMV3 covers WMV9 inside Matroska and MPEG-TS, where
+  the container's own demuxer supplies the stream. A native `.wmv` / `.asf` file still fails at
+  open: it also needs the `asf` demuxer and a WMA decoder, and half that set is worse than none,
+  since with the demuxer alone the file would play video with silent audio rather than fail
+  honestly. Costs 32 KB on an arm64 device slice. Reported by cmcpherson274 (FFmpegBuild#3).
+
+### Dependencies
+
+- FFmpegBuild 2.4.3 (the six legacy Microsoft video decoders; decoder count 40 to 46, only
+  `Libavcodec` changed).
+
+## [6.26.0] - 2026-08-15
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.26.0))
+
+### Added
+
+- `$errorInfo`, the machine-readable half of a `.error` state (#376). A `PlaybackErrorInfo`
+  carrying a stable `PlaybackErrorKind` token, the underlying `NSError` domain and code where a
+  Foundation / AVFoundation failure is involved, and the same message the state carries. The text
+  alone could not classify a failure: on the native paths it is
+  `AVPlayerItem.error.localizedDescription` forwarded verbatim, so it arrives in the device's
+  language and the domain and code behind it are gone, which put every non-English device into a
+  host's unknown bucket. `PlaybackErrorKind` is a string-backed struct rather than an enum, so a
+  kind added in a later minor release cannot break a host's switch, and its raw values are API.
+
+### Changed
+
+- Every failure now publishes through one funnel, so a `.error` state can no longer reach a host
+  without its classification. `errorInfo` is assigned before `state`, so a `$state` sink reads
+  this failure's own, and it is cleared by the state's move away from `.error`, so the two cannot
+  drift. A test fails the build if a new `state = .error(...)` appears outside the funnel.
+- `docs/api.md` had claimed the message inside `.error` is the engine's own sentence. True for the
+  half that names a cause, false for the half most failing sessions produce, and a downstream host
+  was building an analytics classifier on the strength of it.
+- The live-host sample and the README's API tour classify on `errorInfo` and keep the message for
+  the log.
+
+## [6.25.4] - 2026-08-14
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.25.4))
+
+### Fixed
+
+- A forwarded Annex-B config record no longer carries its prefix SEI into the `hvcC` the mp4
+  muxer builds (#365). When the record and the packets are both Annex B the record has to be
+  forwarded as it is, because movenc reads it to decide whether to convert the samples, and it
+  then builds the `hvcC` itself. `ff_isom_write_hvcc` collects five NAL types, not three (VPS,
+  SPS, PPS, SEI_PREFIX, SEI_SUFFIX), so a prefix SEI in a Matroska CodecPrivate becomes a fourth
+  array in the init sample description. That is the record Apple TV's HEVC track builder rejects
+  (AE#187: `asset.tracks count=0`, no format description), and the AE#187 defense cannot reach
+  this door: it guards on `configurationVersion == 1`, which an Annex-B buffer fails by
+  construction, and the muxer-built record never passes through the engine. The
+  non-parameter-set NALs are now dropped before the muxer runs and the record stays Annex B, so
+  the decision movenc makes about the samples is unchanged.
+
+### Changed
+
+- The `#365` forward branch logs what the config record is made of (`VPS×1 (28 B), SPS×1
+  (112 B), PPS×1 (10 B), SEI_PREFIX×1 (570 B)`) and what it dropped. A record's size alone does
+  not say whether the excess is a large SPS or an SEI, and only the latter reaches the `hvcC`.
+
+## [6.25.3] - 2026-08-14
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.25.3))
+
+### Fixed
+
+- A bitmap subtitle set no longer keeps an end it took from the far side of a stretch nobody
+  read (#362). A PGS set has no end of its own, so 6.23.1 gives an open one the PTS of the
+  next packet the store holds, which is the end the author put there. After a seek burst the
+  store also holds islands an earlier run harvested, and the first packet after a set can then
+  be a real packet that is not this set's successor (report: a set at 75.117 s closed at
+  144.978 s, its own clear at 78.579 s; a second one closed at the next SET, 78 s out). Two
+  changes. A bitmap cue's end is now re-derived on every drain tick and can only ever shorten,
+  so the clear that lands a second later trims the set even though the drain cursor has moved
+  past it and will never decode it; previously any end short of the open-ended placeholder was
+  final, and that was the whole permanence. And the derivation stops at the drain window plus
+  the forward prefetch's park margin, which is exactly as far as the harvest is designed to
+  lead, instead of reaching to whatever the store happens to hold beyond it.
+- Ends withheld for that reason are counted in the delivery statement (`endsWithheld=N`).
+  `harvestGapAt` reports where DELIVERY stopped and says nothing about an end derived from the
+  same store on a different horizon, so a window carrying a wrong end with no `gapAt` beside it
+  had no diagnostic at all.
+
+## [6.25.2] - 2026-08-14
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.25.2))
+
+### Fixed
+
+- A sequential-origin VOD session now folds a timeline discontinuity the way live folds a
+  program boundary (#368). IPTV timeshift archives are chunked recordings whose every chunk
+  restarts near PTS 0; libavformat's 33-bit wrap correction turns that backward seam into a
+  +2^33 leap (device: dts delta 8226410192 ticks, 363524400 + 8226410192 = 2^33 exactly),
+  which reached the keyframe-gated cutter unmodified and walked its monotonic index to the
+  plan tail. After that the session was structurally dead: the playlist froze, the
+  backpressure park waited on a segment the playlist can never advertise, and the wedge
+  recovery's reposition is exactly what a sequential origin refuses. The existing live
+  rebase (both streams, same thresholds) now also runs for sequential-origin VOD; cutter,
+  ledger and append playlist need no change because they already operate on post-shift
+  output time. No `EXT-X-DISCONTINUITY` is added at the seam: the archive is
+  content-continuous and the output timeline stays continuous after the rebase.
+- A sequential-origin session publishes the item axis, so the rebase above no longer moves
+  its playhead (#368 follow-up). The rebase keeps the item axis continuous by moving the
+  producer's shift, but `currentTime` was folded as `item + shift - origin` against an origin
+  latched once at session start, so the whole wrap landed on the scrubber: measured 250 s ->
+  63378 s on an archive whose declared duration is one hour, with `bufferedPosition` and
+  `sourceTime` following it. A sequential archive has no source axis to anchor a display
+  origin on (every chunk restarts near PTS 0), while its item axis starts at 0 by
+  construction and is exactly what `declaredDurationSeconds` measures. Every other source
+  keeps AE#270's latched origin and true source PTS.
+- A timestamp leap that escapes the timeline rebase no longer turns a VOD session into a
+  long-lived zombie (#369). Three containment gaps, one field trace: the look-behind sample
+  duration is now capped at the discontinuity threshold instead of handing movenc the wrap
+  itself as a duration (device: 8226410192 ticks, rejected as invalid, packet silently lost;
+  the write rc is now logged on first failure too); discontinuity-scale fold runs now reach
+  the fold counters instead of being discarded above 64 indices, so the #358 recovery arms
+  actually arm for exactly the folds most certain to trigger them; and the advance-path
+  backpressure park skips a release target beyond the sequential playlist's advertisable
+  frontier, which only this pump's own finalize reports can move, so parking on it was waiting
+  for oneself. Deliberately unchanged: `OutputTimestampSanitizer` keeps latching, because
+  movenc latches monotonicity on its own once a wrapped packet is accepted, and a sanitizer
+  reset would only convert garbage timestamps into rejected writes.
+- The duration cap above also covers the duration a container DECLARES, and the skipped park
+  hands its wedge detection on instead of dropping it (#369 follow-up). The cap only guarded
+  the inferred delta, but the branch that runs when no forward delta exists (the EOF tail of
+  exactly the wrapped stream the cap is for) passed the source's own number through untouched,
+  and movenc rejects a sample on the number, not on where it came from. The skipped park is
+  the more consequential one: the #207 disk park deliberately has no wedge breaker because the
+  advance park catches a frozen consumer first, so skipping the advance park left a pump that
+  races to the retention budget and then holds there forever on a consumer that will never
+  move again. It now carries the same #65 detector, whose one-second cadence this park already
+  polls at, and a trip ends the pump onto the existing re-anchor surface, which a sequential
+  origin refuses into `onVODSourceFailed` within seconds.
+- A sequential-origin session now serves its EVENT playlist from the first finalized
+  segment and no longer spends the origin's prefix on the keyframe-spacing scan (#370).
+  The startup gate reused a live sliding-window constant and demanded 2 published
+  durations, and because a duration is only final when the NEXT segment's ledger opens,
+  that meant 3 segment opens (~12-18 s of media) before AVPlayer's held playlist GET was
+  answered; on a stalling origin the GET sat out the full 30 s and the asset load died on
+  -12884 with ~12 s of media already on disk. A one-segment EVENT playlist is legal HLS
+  and the refresh counter already defeats the -12888 patience the live constant guards
+  against. The spacing scan's seek is a silent no-op on the non-seekable sequential pb, so
+  it consumed up to 30 s of the single byte-0-only connection without the pump ever seeing
+  those packets; sequential plans now go straight to the target stride (the #358 holes the
+  scan softens don't bite the append playlist, whose zero-duration holes get no URI), which
+  also stops the archive's first GOPs from being read past before the pump starts. A pump
+  that dies before publishing anything now also releases a held startup GET immediately
+  instead of letting it sit out the rest of its timeout.
+- The startup-GET release above is now tied to the failure surface rather than to two call sites,
+  and the gate counts what the playlist can advertise (#370 follow-up). A sequential origin reaches
+  three further terminal surfaces: `.muxerFailed` revives through `requestRestart`, which a
+  sequential origin refuses, and the AE#366 moov-prime and AE#169 read-error arms end on their own
+  exhaustion. Each of those can fire before the first duration is published (an E-AC-3 archive whose
+  first segment carries no audio packet is the field shape), and the held GET then still sat out its
+  full 30 s on a session that had already failed; every VOD failure now surfaces through one method
+  that releases the wait with it. The gate also counted raw appended entries, while the renderer
+  gives a zero-duration entry (a plan index a long GOP skipped) no URI, so it could have answered
+  the held GET with a playlist that renders empty, which is the -12888 the gate exists to prevent.
+  With the cushion down to one entry there is no second entry left to mask that, so the gate now
+  counts advertisable entries.
+
+## [6.25.1] - 2026-08-13
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.25.1))
+
+### Fixed
+
+- A VOD source that produces nothing at all now reports it instead of leaving the
+  host on a playlist that will never gain a segment. The decision for that
+  (`isFatalVODPumpExit`, #126) is about what the pump produced, not about how it
+  died, but it only fired on a read error, so a source that runs to EOF without
+  ever writing a packet fell through every arm: measured on such a file, the host
+  sat at `state=playing phase=rebuffering` for the whole session while the
+  provider answered `404 init.mp4 empty`. It now also covers `.eof`, and the
+  gate-starvation re-anchor reports whether it actually re-anchored so a spent
+  arm reaches the same surface rather than ending on a bare return. An ordinary
+  EOF after real playback is untouched: what keeps this safe is the
+  produced-nothing condition, which such a session does not meet.
+
+## [6.25.0] - 2026-08-13
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.25.0))
+
+### Added
+
+- `VideoNALFraming`, the framing of a packet payload (Annex B or length-prefixed).
+  `DoviRpuConverter.convertPacketToProfile81` and `enhancementLayerType` take it as a
+  defaulted parameter, so existing calls are unchanged; a caller that hands them Annex-B
+  packets now has a way to say so.
+
+### Fixed
+
+- A source whose selected audio track is sparsely interleaved no longer ends in
+  a permanent black screen (#366). The first segment of an AC-3 / E-AC-3 source
+  cannot be cut until one parsed audio packet has reached the muxer, and the
+  search for that packet read forward from where the pump stopped, bounded at
+  128 MiB. That bound is a byte bound, so what it buys shrinks as the bitrate
+  grows: five minutes of a 3 Mbps encode, ten seconds of a 97 Mbps UHD remux,
+  and a legacy dub track can have its first packet hundreds of MiB in. When the
+  forward scan comes back empty the engine now seeks to a handful of positions
+  and takes any frame the track yields there, which is enough because AC-3 and
+  E-AC-3 are one complete syncframe per packet and the prime frame's timestamp
+  is discarded anyway. Measured on a fixture whose first audio packet sits at
+  211 MiB: the forward scan and the midpoint probe find nothing, the 90 % probe
+  finds a frame after two packets, and the session plays with the audio landing
+  exactly at its source timestamp. Nothing in the container points at the track:
+  `AVStream.start_time` for that track reads 0.
+- A VOD session that exhausts its muxer-failure revive budget now reports the
+  failure to the host (#366). The arm was a bare `return`: no producer, no
+  restart and no error, so the provider answered `404 init.mp4 empty` forever
+  while AVPlayer sat in `waitingToPlay`, which reaches the viewer as a black
+  screen with nothing in it to act on. Its sibling arm for read errors has
+  surfaced its own exhaustion since AE#169. The terminal failure now carries a
+  reason as well as a code, so a source that could not be muxed no longer
+  reports itself as a failed read (three of the existing call sites, the #358
+  unproducible segment and the sequential-origin reposition among them, were
+  reporting the same wrong cause).
+
+- A HEVC source whose config record is Annex B while its packets are
+  length-prefixed no longer produces a session with no picture (#365). The mp4
+  muxer decides whether to convert samples by looking at the extradata
+  ("extradata is Annex B, assume the bitstream is too"), so on such a source it
+  ran its Annex-B converter over MP4-framed samples and emptied them: measured
+  on a 1080p fixture, a 2,158,448 B segment came out at 61,912 B while the
+  init.mp4 stayed perfectly valid and AVPlayer reached `readyToPlay` without
+  ever producing a frame. The engine now measures the framing on real packets at
+  open and converts the record to an hvcC when the two disagree, so the muxer's
+  own test comes out right. This is the shape a Matroska remux has when its
+  CodecPrivate is Annex B or missing entirely, in which case libavformat
+  synthesises Annex-B extradata from the first in-band parameter sets. The
+  predicate mirrors movenc for H.264 as well (there it reformats on anything
+  that is not an `avcC`), though an H.264 source of that shape usually fails
+  further upstream: its parser cannot split the packets either.
+- The DV Profile 7 to 8.1 rewrite is no longer a silent no-op on an Annex-B
+  source (#365). Its NAL walk assumed length prefixes, so on start-code framing
+  it read `00 00 01 40` as a 320-byte NAL, found no RPU, and shipped the P7 RPU
+  and the enhancement layer inside a container the muxer had already rewritten
+  to 8.1. It now takes the measured framing and emits the packet in the framing
+  it received.
+- The in-band parameter-set rebuild (#19) no longer runs on Annex-B extradata.
+  Bytes 21 and 22 of an Annex-B HEVC record pass its two checks by construction
+  rather than by luck (the `00 00 03` emulation-prevention pattern in a Main10
+  VPS sits exactly there), so it scanned a buffer that is not a config record at
+  all. `canonicalizeHEVCConfigRecord` has always had the `configurationVersion`
+  guard; this path never did.
+
+## [6.24.0] - 2026-08-13
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.24.0))
+
+### Changed
+
+- A live `.m3u8` on the raw live path is now routed onto the live ingest
+  instead of failing closed (#363). The AE#140 detection stays (an `#EXTM3U`
+  body where a container's first byte belongs), only its destination changes:
+  the engine builds the `HLSLiveIngestReader` it used to name in the error, and
+  that reader puts `LoadOptions.httpHeaders` on the playlist, on every segment
+  and on every AES key, which is what a tokenized IPTV origin enforces per
+  request. `AetherEngineError.hlsPlaylistOnRawLivePath` still exists and still
+  throws for a custom `IOReader`, which has no playlist URL to ingest from.
+
+### Fixed
+
+- A live remote-HLS session that the origin refuses outright no longer dies at
+  the mount (#363). HTTP 401 and 403 reach the item as `NSURLError` -1013 and
+  -1102, and the engine now hands such a session to the live ingest, whose
+  fetcher is a different client at that origin: configured headers on every
+  request, at most four concurrent fetches, no AVFoundation user agent. Gated
+  by `LoadOptions.nativeRemoteHLSIngestFallback` like the #168 carriage
+  recovery, fires once per session, and is deliberately not remembered for the
+  next load, because a refusal can be an expired token or a full connection
+  cap rather than a property of the master.
+- `aetherctl` can drive a header-enforcing origin at last: `play --header
+  "Name: Value"` (repeatable) fills `LoadOptions.httpHeaders` and rides into
+  the ingest reader, and `hlsfixture` grew `--require-header`,
+  `--deny-status`, `--deny-user-agent`, `--deny-segments-only`,
+  `--redirect-entry` / `--redirect-host` / `--redirect-port`, `--media-origin`
+  and `--segments-dir`. The last one serves pre-cut, GOP-aligned segments, so a
+  live run can be asked whether it PLAYS rather than only whether it routed.
+
+## [6.23.1] - 2026-08-13
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.23.1))
+
+### Fixed
+
+- A bitmap subtitle now ends where its author ended it, not where the next
+  landing happened to decode (#362). A PGS set has no end of its own; whatever
+  packet follows on the stream closes it. The drain decodes a window bounded at
+  the playhead plus its lead, and that forward edge falls wherever it falls:
+  where it landed between a set and its clear, the set was published open, the
+  cursor moved on, and the next thing to touch it was a composition at the next
+  seek landing, tens or hundreds of seconds later. The packet store already
+  held that clear, so an open set now takes its end from there, and the forward
+  prefetch parks a margin beyond the drain window so the answer is stored
+  before the set publishes.
+- A stretch of a title no longer loses its subtitles after a seek burst (#362).
+  A seek restarts the pump behind the landing while the store still holds an
+  island the previous run harvested further ahead, and the drain decoded across
+  that hole and carried its cursor past it, so the packets arriving a second
+  later were never read. A tick now stops where the harvest ORDER breaks rather
+  than where the gaps are widest, which is what separates a hole nobody has
+  read from a silence the author left. The wait ends when the harvest closes
+  the hole, when the playhead reaches it, or on a tick budget, so a silence can
+  never stall delivery, and a tick that waited states itself in the delivery
+  line.
+
+## [6.23.0] - 2026-08-13
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.23.0))
+
+### Added
+
+- `startupProgress` publishes how far a load has come, for hosts drawing a
+  determinate loading bar instead of an indeterminate spinner (#361). It is a
+  fixed ladder of nine checkpoints, each recorded by the code that finishes the
+  work it names, so the number never runs on a timer and never advances on an
+  estimate: a slow stretch holds and a skipped one jumps. Two of those
+  checkpoints cover stretches a host previously had no visibility into at all,
+  and they are the two that dominate a slow start: the source open, split into
+  connection, container and stream analysis, and the display-criteria
+  handshake. The value is scoped to a startup generation that counts the waits
+  a user actually sat through rather than teardowns, so an engine-initiated
+  reroute (an HLS playlist discovered on the loopback path) continues the bar
+  instead of dropping it back to zero mid-load. Monotonic and deduped; a load
+  that fails or is stopped never reaches the last checkpoint.
+
+## [6.22.1] - 2026-08-13
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.22.1))
+
+### Fixed
+
+- A seek no longer carries a pre-seek subtitle into the new position (#357).
+  A PGS composition has no end of its own: it is published with FFmpeg's
+  open-ended placeholder end and closed when its successor arrives. A jump
+  outruns that successor, and the retention prune filters on the end time,
+  which a placeholder can never age out of, so the old cue stayed in the
+  published window covering the new playhead and every host that asks which
+  cue is active rendered it. A reset tick now retires the unconfirmed end at
+  the start of its reconstruction window, on the store and on the #100 hold
+  alike. An authored duration is untouched.
+
+## [6.22.0] - 2026-08-13
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.22.0))
+
+### Added
+
+- `systemCaptionRequest` publishes a caption request the system made on its
+  own (Sodalite#65). iOS 26 turns captions on by itself when playback is
+  muted, when the user skips back, or when the audio language differs from the
+  system language, and none of those three toggles has a read API. What the
+  system does have is an effect: it selects a legible option in the item. The
+  engine keeps deselecting that option, because its renditions exist for PiP,
+  AirPlay and external screens and rendering one in fullscreen draws a caption
+  box over a host's own subtitles, and it now reports the request instead of
+  swallowing it. The payload is the option's language tag rather than a track
+  id, because rendition ordinals are matched by language rank and not
+  positionally.
+- `setTeletextPage(_:)` changes the teletext caption page while a channel
+  plays (#364). The page used to reach `EmbeddedSubtitleDecoder` only at
+  construction, so it was fixed for the life of a selection and a channel
+  whose caption page libzvbi does not flag as a subtitle page could only be
+  corrected by leaving it, changing a setting and coming back. It now travels
+  with the decoder rebuild the drain path already performs, and only the
+  channels actually showing a teletext track are re-decoded. `teletextPage`
+  reads the page in force; the value lands in the session's load options, so
+  the internal reopens (audio switch, background reload) replay it.
+- `aetherctl play --teletext-page N` fixes the page at load and
+  `--switch-teletext-page <page|auto>[@ms]` changes it on the playing channel,
+  which is what makes the runtime path measurable from the CLI at all.
+
+### Fixed
+
+- The native legible rendition stays deselected for the whole session rather
+  than for its first two seconds (Sodalite#65). The pin covered AVKit's
+  ready-time auto-select and nothing after it, so iOS 26's automatic captions,
+  which fire minutes into a session, had nothing holding them back and AVKit
+  rendered the rendition over the frame as an empty caption box. A
+  media-selection observer now holds the deselect for the item's whole life,
+  bounded against a selection fight it cannot win: several re-asserts inside
+  one second stand down and log instead of spinning.
+
+## [6.21.1] - 2026-08-12
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.21.1))
+
+### Fixed
+
+- A live subtitle rendition re-anchors when the source axis moves under it
+  (#359). The placement pairs a segment's wall time with the session's shift,
+  and a producer seam republishes that shift, which left every cue already
+  placed referring to an axis that no longer existed. Unfixed this reads as
+  subtitles drifting further out the longer a channel runs, and it never
+  appears in a short session, which is exactly the shape that survives a
+  test.
+
+### Added
+
+- `[LiveSubs]` states its anchor once and its running relation about every
+  30 s: the lead of the newest cue over the picture, the cue count and the
+  current shift. A viewer reporting late subtitles cannot tell a misplaced
+  anchor from a stalled fetch, and those two numbers separate them.
+
+## [6.21.0] - 2026-08-11
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.21.0))
+
+### Added
+
+- Live HLS subtitle renditions reach the host (#359). The live ingest modelled
+  variants, the audio group and its renditions, and dropped
+  `EXT-X-MEDIA:TYPE=SUBTITLES` on the floor, so a channel offering WebVTT
+  subtitles had no subtitle track at all: `subtitleTracks` stayed empty, and a
+  host's Teletext preference had no decoder to apply to, because a decoder is
+  only built once a track is selected. The group's renditions now surface as
+  `TrackInfo` entries under `liveSubtitleRenditionTrackIDBase` (300_000), and
+  selecting one starts a poll of that rendition's playlist. Nothing is fetched
+  before that: a channel watched without subtitles pays no second HTTP loop.
+- `aetherctl play --live-ingest` loads a URL through `HLSLiveIngestReader` as a
+  custom source, the shape a host uses for a live channel it ingests itself.
+  The live ingest had no CLI harness against a real channel, which is why the
+  gap above went unnoticed.
+
+### Fixed
+
+- Cues of a live subtitle rendition are placed by playlist geometry rather than
+  by `X-TIMESTAMP-MAP` (#359). Measured against a public broadcaster the spec's
+  own anchor does not carry: the rendition writes one constant map whose MPEGTS
+  value sits two hours off the video rendition's PTS. What renditions of a
+  program do share is identical `EXT-X-MEDIA-SEQUENCE` and identical
+  `EXT-X-PROGRAM-DATE-TIME`, so a cue is placed by its segment's wall time plus
+  its offset inside that segment, against the wall time the video ingest joined
+  at. A segment carrying no map is refused rather than placed at face value.
+- `RemoteHLSMediaSelection.ordinal` no longer claims track ids above its own
+  space. The membership test was `id >= base` with no upper bound, so every id
+  range added above it was routed into the AVMediaSelection path, where the
+  symptom is not an error but a selection that silently does nothing.
+- Media playlists carry `EXT-X-PROGRAM-DATE-TIME` through the parser, including
+  the segments that inherit it from an earlier tag, and a segment rebuilt to
+  mark a discontinuity keeps it.
+
+## [6.20.2] - 2026-08-11
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.20.2))
+
+### Fixed
+
+- A background teardown hands its selection to the reload that follows it
+  (#357). Every reload path snapshots the state it restores (the #170 subtitle
+  carryover, the audio pick, the disc title) immediately before its own
+  `stopInternal`, which holds only while teardown and reload are the same call.
+  The paused-background teardown is not: it runs `stopInternal` when the app
+  sleeps, and `reloadAtCurrentPosition` runs on foreground return, so the
+  reload snapshotted a session that had already been wiped and restored
+  nothing. For subtitles that leaves the rebuilt session with no drain target,
+  so nothing is decoded, published, or logged, and the delivery, resolution and
+  per-cue instruments all fall silent at once on a session whose subtitle
+  stream is present in the reopened demuxer. Only an explicitly picked track
+  died, because `hostExplicitSubtitleAction` is the one piece of state the
+  teardown leaves standing and it suppresses the preferred-language
+  auto-selection that brought an auto-picked track back. Both teardown paths
+  now park a selection before `stopInternal` and the reload claims it once,
+  custom-source branch included (its disc title and audio pick went the same
+  way). The live read stays authoritative for what survives a teardown (the
+  external track registry, its ordinal counter, the host's subtitle authority)
+  and for a selection made after it, which is newer intent; the snapshot fills
+  only the wiped fields, and any other `load()` or `stop()` drops it. Hosts
+  need no change: a host that already calls `reloadAtCurrentPosition()` on
+  foreground return is covered. Device-verified on iOS, where a host-side cue
+  cache can mask the failure for as long as the 60 s drain lead, so a seek
+  beyond that window is what makes it visible.
+
+## [6.20.1] - 2026-08-11
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.20.1))
+
+### Fixed
+
+- The VOD cut gate reads the axis the plan is written in (#358). A
+  keyframe-aligned plan's boundaries are the container index's sync-sample
+  timestamps, and for mov/mp4 those are DECODE timestamps: the mov demuxer
+  builds its index from `current_dts`. The gate compared a packet's
+  PRESENTATION timestamp against them, so every keyframe reached boundaries
+  beyond its own by the sample's composition offset and the cutter consumed
+  them, leaving plan indices that never opened a segment while the playlist
+  kept offering them. On an ordinary encode that offset is two frames and the
+  mismatch is invisible, which is how it survived since #92; on a remux
+  carrying an edit list it is seconds (the reported file: `dts=0 pts=300000`
+  at 1/100000, exactly 3 s). Reproduced without that file by giving a normal
+  encode the same shape with `setts=pts=PTS+N:dts=DTS`: at a 5 s offset with
+  IRAPs every 4.2 s segment 0 was never opened at all and the session never
+  started, and at 3 s with wider boundaries every segment carried a constant
+  2.48 s of plan-versus-content disagreement that nothing reported. Both now
+  read `drift=0.000` throughout. Keyframe gating is unchanged, so #92 holds:
+  the IRAP is still the segment's first sample and its RASL pictures still
+  follow it in decode order (`segverify` 6/6 on a B-frame encode, 5/5 on the
+  offset fixture). Sources with no DTS fall back to the presentation timestamp.
+
+## [6.20.0] - 2026-08-10
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.20.0))
+
+### Changed
+
+- The uniform fallback segment plan is never finer than the source's real IRAP
+  spacing, which it now measures from the bitstream (#358). A grid finer than
+  the GOP advertises boundaries no keyframe sits on, and the keyframe-gated
+  cutter (#92, shipped in 4.8.0) opens a segment only at the IRAP that reaches a
+  boundary: every boundary that IRAP stepped over is a plan index that gets no
+  segment while `EXTINF` still comes from the plan, so the playlist keeps
+  offering it. Reproduced on a 120 s / 10 s-GOP MPEG-TS, which the 4 s grid left
+  with holes at two indices in three and a permanent stall on the first one the
+  player reached. The index cannot answer the spacing question: it is
+  untrustworthy by the time this path runs, and the same source indexed 1.400,
+  59.960, 60.000, 60.280, 121.360, whose smallest gap (0.04 s) and largest
+  (58.6 s) miss the real 10 s in opposite directions. The scan is bounded to 30 s
+  of content, runs only on this fallback path, and live never reaches it. The
+  comment above `buildSegmentedSourcePlan` has named this failure since #268,
+  which fixed it only for sources that declare their own boundaries.
+
+### Fixed
+
+- A plan index the cutter folded away is repaired or fails, instead of being
+  waited out forever (#358). The consumer's request for such an index rode out
+  the slow threshold, took the early chunked header, got no body and was closed
+  for a retry that met the same nothing: measured on a 40 s-GOP source against a
+  30 s grid, the clock froze at 90.00 s while the session reported `playing` for
+  the rest of the run. No recovery ran, because the pump had finished the file,
+  so nothing was parked and the backpressure wedge detector never fired; the
+  provider sees every request before the wait, so the decision sits there now.
+  The cut records the indices it jumped in the segment cache rather than on the
+  producer, since a restart rebuilds the producer and the repeat across restarts
+  is the signal. A first fold re-anchors the producer at that index, whose
+  boundary can open once the base moves (the same source then plays to the end);
+  a second fold is that repair reproducing its own trigger and raises
+  `onVODSourceFailed`. Live is excluded: its playlist is built from what was
+  finalized, so it never offers an index the pump skipped.
+
+## [6.19.4] - 2026-08-10
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.19.4))
+
+### Fixed
+
+- The demo `.dmg` job completes. 6.19.3 embedded the frameworks correctly and
+  then failed signing them with `Permission denied`: the xcframework payloads
+  are mode 555 and `cp -R` preserves that, so `codesign` could not replace
+  their existing signature. The copies are made writable. The same run showed
+  that the guard added in 6.19.3 checked presence rather than resolvability, so
+  a bundle holding every framework could still abort in dyld with no rpath
+  pointing at them; it now fails when that rpath is absent.
+
+No library changes. Consumers pinning 6.19.2 or 6.19.3 get byte-identical
+engine code.
+
+## [6.19.3] - 2026-08-10
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.19.3))
+
+### Fixed
+
+- The macOS demo `.dmg` ships the FFmpeg frameworks it links against. They were
+  statically linked once, and the packaging script recorded that as a comment
+  ending "if FFmpegBuild ever switches to dynamic frameworks, this is where
+  they'd be copied to". It since did, so the binary loads nine frameworks
+  through `@rpath` and the bundle contained none of them: the demo aborted at
+  launch with `Library not loaded: @rpath/Libavcodec.framework/...` on every
+  machine, which cost a reporter a round of testing on AetherPlayer#2. The
+  frameworks are now embedded and signed inside out, and the stale comment is
+  replaced by a check that fails the build when an `@rpath` dependency is
+  missing from the bundle.
+
+No library changes. Consumers pinning `6.19.2` get byte-identical engine code.
+
+## [6.19.2] - 2026-08-10
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.19.2))
+
+### Changed
+
+- A damaged PGS display set closes its predecessor instead of being dropped. PGS
+  carries no end time, a cue is closed by the start of its successor, so a set
+  whose referenced palette is missing used to take that successor with it and the
+  previous subtitle stayed on screen past its authored end (#142). The bundled
+  FFmpeg now returns the empty subtitle at that branch, which
+  `EmbeddedSubtitleDecoder` already treats as a clear event. This replaces the
+  cache retention across composition state 3 that FFmpegBuild had carried since
+  2.1.1: those caches are bounded by a count, not by an id namespace, so retained
+  pre-connection objects occupied the 64 object slots a self-contained connection
+  display set needs, and a conformant set conveying a new object id was rejected
+  outright. A damaged Epoch Continue set therefore no longer re-renders the
+  previous bitmap from retained state; it ends the predecessor at the authored
+  time and shows nothing until the next intact set. Upstream as FFmpeg PR 23851.
+
+### Dependencies
+
+- FFmpegBuild 2.4.2 (pgssubdec missing-palette recovery, replacing the Epoch
+  Continue cache retention; only `Libavcodec` changed).
+
+## [6.19.1] - 2026-08-10
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.19.1))
+
+### Added
+
+- `#357 subtitle-delivery`, a diagnostic line stating what each subtitle drain
+  tick did with the packets it found: `outcome=` is one of `noDecoder`, `empty`,
+  `undecodable`, `held`, `duplicate`, `trimOnly` or `published`, printed with the
+  counts it was derived from. Emitted on a change of outcome and on every
+  post-seek reset tick, never per tick. It complements `#250
+  subtitle-resolution`, which states how far determination reached: the drain
+  cursor advances over packets that decode to nothing, so resolution can keep
+  pace with every seek landing while the overlay never changes, and the two lines
+  together tell those cases apart. A channel holding a drain target whose decoder
+  cannot be built now reports `noDecoder` instead of being skipped in silence.
+
+### Changed
+
+- The per-cue `[applySubtitleEvent]` line is budgeted per seek generation instead
+  of per `load()`, so a seek sequence stays observable to its end rather than
+  going quiet after twenty events, and it prints `sourceTime` beside
+  `currentTime`. Cue timestamps are absolute source PTS, so on a session with a
+  playlist shift those two are not on the same clock.
+
+## [6.19.0] - 2026-08-10
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.19.0))
+
+### Fixed
+
+- A live session with bridged E-AC-3 audio no longer dies with `muxerFailed`
+  when a mid-session muxer rotation (a same-PID parameter-set change after a
+  reconnect join, or an SSAI program switch) cuts its first segment before any
+  post-seam audio packet has been muxed. E-AC-3 builds its mp4 sample entry from
+  a parsed packet, so the fresh muxer started un-primed, the cut deferred, and
+  the pump exited; the AE#222 exit scan could not rescue it because a raw source
+  frame cannot prime a bridge-encoded track. The producer now retains the last
+  audio frame a muxer accepted and primes every later allocation with it.
+  Contributed by @tschuegy (#340).
+- A live pump death with `muxerFailed` no longer zombifies the session. It had
+  no recovery arm at all: the provider kept serving a frozen playlist, AVPlayer
+  parked on it waiting for buffer that never came, and nothing surfaced to the
+  host. The live arm now rebuilds the producer in place on the same connection
+  at the live continuation point (a reopen would double-connect against a
+  healthy socket), bounded by progress rather than per session, and halts
+  production plus asks the host to retune once the budget is spent. The AE#222
+  prime rebuild takes the same in-place path for live, where it used to run
+  through the VOD-only restart and rebuild nothing. Contributed by @tschuegy
+  (#341).
+- The stall re-engage watchdog no longer disarms itself for good when the player
+  fetches anything inside its grace window. It was one-shot and edge-triggered,
+  so a player that drained its remaining tail segments and then parked on a
+  frozen playlist was unreachable: `playbackStalled` does not re-fire while the
+  forward buffer is non-empty, a waiting player never posts
+  `failedToPlayToEndTime`, and the producer-side wedge detector died with the
+  pump. The watchdog now re-baselines and keeps watching for up to a minute, the
+  stage-2 reload carries a budget that spans stall events (a reload storm at one
+  frozen position no longer loops forever), and a live session whose clock has
+  not advanced after the reload publishes `liveSourceReset` so the host can
+  retune. Contributed by @tschuegy (#342).
+- A live URL source that spends its reopen budget no longer zombifies. Both
+  exhaustion sites (the barren-cycle cap and the reopen attempt cap) escalated
+  only for the custom-factory transport #199 introduced, so the far more common
+  URL session reached the same dead end with its provider left un-halted: it
+  kept advertising blocking reloads it could never answer (-15410 on any held
+  `?_HLS_msn=`, and on an item reload against it), the playlist stayed frozen,
+  and the host was never asked to retune. Every in-engine transport now halts
+  production and publishes `liveSourceReset` on exhaustion; a source with no
+  in-engine transport still delegates at the pump exit and is deliberately not
+  signalled twice. Contributed by @tschuegy (#343).
+- The software path now folds PTS discontinuities on forward-only sources, not
+  just live ones. A chunked IPTV timeshift archive restarts its timestamps at
+  PTS ~0 on every chunk, and FFmpeg's 33-bit wrap correction reads that backward
+  jump as a ~26.5 h forward one: the renderer waited 25 hours for the frame's
+  display time and the video queue died with `FigVideoQueueRemote -12080`,
+  picture and sound frozen about 90 s into every session. A non-seekable source
+  offers no seek-based recovery either, so it now folds like live. Seekable VOD
+  keeps its trusted container timeline untouched. Contributed by @tschuegy
+  (#347).
+- Software-path audio no longer chops on sources that decode near real time. The
+  combined demux loop paced everything on the video renderer's ~10-frame queue,
+  so interleaved audio could never build more than ~0.3 s of lead over the
+  synchronizer clock: any decode or deinterlace jitter beyond that starved the
+  audio renderer, the clock leapt to the next sample's PTS, and the queued video
+  was suddenly late enough for the layer to drop it (a 1080i50 archive replay
+  measured periodic +0.25 s clock leaps and 17 % renderer drops). Video packets
+  now park in a bounded FIFO drained at the renderer's pace while audio keeps
+  decoding ahead of the clock, and a genuine underrun pauses the clock for a
+  rebuffer instead of letting it free-run, the same policy the DVR feeder arm
+  uses. Live keeps its lockstep pacing. Contributed by @tschuegy (#347).
+- Hardening on the above: the read is paced by the audio lead itself rather than
+  by how many seconds of video happen to fit in the FIFO's packet cap (which
+  moved the effective lead with frame rate), one method owns every wait on the
+  renderer so none of them can wait under a rebuffer hold that only this thread
+  could lift, the #337 unarmed-clock exit reaches the parked path, parked packets
+  are seek-generation checked before decode, and the lead latch resets with the
+  seek instead of pausing the clock on the first post-seek check (follow-up to
+  #347).
+
+### Added
+
+- A 1 Hz `[SWDiag]` line for software sessions: clock and clock delta, decoded
+  audio lead, parked FIFO depth, rebuffer state, the display layer's own drop
+  counter and accumulated render delay with per-second deltas, queue-target
+  status, surface state and `isReadyForDisplay`. The native path has `[LagDiag]`;
+  software sessions had only the 30 s memprobe, which is too coarse to see the
+  clock leaps and layer-drop bursts a stuttering session is made of.
+  Contributed by @tschuegy (#347).
+
+- `LoadOptions.sequentialOrigin` and its paired `LoadOptions.declaredDurationSeconds`
+  for origins that fabricate range answers. IPTV timeshift/catch-up archives
+  answer any `Range: bytes=X-` with a plausible `206` whose body actually sits on
+  a coarse internal chunk boundary, so only byte 0 is addressable: the 32 MB
+  range rotations spliced misplaced content into every reconnect (heard as a
+  once-a-minute audio desync), the tail-read duration estimate read a 135-minute
+  window as 9.5 hours, and the static plan's uniform `EXTINF` was wrong for any
+  archive whose GOP cadence does not divide the cut target. Headers cannot expose
+  the lie, so the caller declares it: the reader runs one long-lived unranged GET
+  with no ranged probes and reports a lost connection as `EIO` rather than `EOF`,
+  the declared duration takes precedence over the container's, such a source keeps
+  the native path instead of being forced to software, and the session serves an
+  append-only EVENT playlist carrying the durations actually muxed, completed with
+  `ENDLIST` at true source EOF. Seeking is unavailable by construction; re-request
+  the archive with a shifted start timestamp instead. `aetherctl play` gains
+  `--sequential-origin` / `--declared-duration`. Contributed by @tschuegy (#346).
+
+### Changed
+
+- A sequential origin now refuses every producer reposition, not just the
+  `readError` revive. `performRestart`'s demuxer seek cannot land anywhere on a
+  non-seekable pb and does not treat that as failure, so a scrub-driven or
+  deadline-driven restart would have kept reading wherever the stream stood and
+  labelled those bytes as the target segment: the same fabricated-position
+  content the declaration exists to keep out, only silent. The restart and the
+  resume anchor for the first producer now take the same refusal the revive
+  already took (follow-up to #346).
+
+## [6.18.1] - 2026-08-09
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.18.1))
+
+### Fixed
+
+- visionOS builds again. Three availability lists named tvOS, iOS and macOS and
+  then fell through to `*`, which on visionOS resolves to the package's declared
+  floor of 1.0, so `AVSampleBufferDisplayLayer.isReadyForDisplay`, its
+  `ReadyForDisplayDidChange` notification and
+  `AVSampleBufferVideoRenderer.videoPerformanceMetrics` (all visionOS 1.1) were
+  compile errors on that platform and on no other. visionOS 1.1 is now named in
+  each list, so visionOS 1.0 takes the same documented fallbacks as tvOS/iOS
+  below 17.4; the declared floor stays `.visionOS(.v1)`, so no consumer's
+  platform minimum moves. Reported by @YangHanqing (#344).
+- CI now builds the visionOS Simulator alongside tvOS and iOS. The platform has
+  been declared since 6.0.0 with nothing compiling for it, which is why the
+  break above shipped unnoticed.
+
+## [6.18.0] - 2026-08-09
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.18.0))
+
+### Changed
+
+- Codec routing defaults to the software path. The dispatch switch used to name
+  its software codecs (AV1 without hardware, VP9, VP8, MPEG-4 Part 2, MPEG-2,
+  VC-1) and send everything else native, but the native path is an allowlist of
+  its own: `HLSVideoEngine` takes HEVC, H.264 and hardware-decodable AV1 and
+  throws `unsupportedCodec` on the rest. The two lists were not complementary,
+  they left a hole, so a codec nobody had enumerated was not routed
+  conservatively, it was routed to the one path that refuses it by contract and
+  never reached libavcodec. Surfaced by FFmpegBuild#1 (QuickTime RLE): with the
+  decoder built in, a qtrle `.mov` still failed the load. The same held for
+  ProRes, MJPEG, Theora, Cinepak and rawvideo. `AV_CODEC_ID_NONE` stays native
+  explicitly, since an audio-only source probes as NONE.
+
+### Dependencies
+
+- FFmpegBuild 2.4.1 (adds the `qtrle` decoder; 40 decoders, demuxer / filter /
+  parser lists unchanged).
+
+## [6.17.1] - 2026-08-09
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.17.1))
+
+### Fixed
+
+- Software path: a cold-start session no longer deadlocks when the selected
+  audio stream's first packet sits past the point where the video renderer
+  fills (#337). The video branch back-pressures on
+  `renderer.isReadyForMoreMediaData`, the renderer only drains while the
+  synchronizer clock runs, and the clock arms off the first decoded buffer of
+  the selected audio stream, so a park entered there with an unarmed clock was
+  terminal: every packet that could arm it sat behind the park. Reported after
+  a host applied a language preference ~20 ms after `play()`, which rebuilds
+  the session at `resumeAt = 0`; the session published `.playing` with a first
+  frame on screen and `currentTime` pinned at 0 until the viewer seeked. The
+  gate now anchors on the video the renderer is holding
+  (`SWClockAnchorPolicy.shouldArmFromParkedVideo`, keeping the load anchor
+  unless the source joined mid-stream) and logs one line naming the stream that
+  never arrived. The live feeder's gate is closed the same way, where the
+  terminal condition is its look-ahead pump having spent its pre-arm budget (an
+  audio track that never decodes a buffer).
+
+## [6.17.0] - 2026-08-09
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.17.0))
+
+### Added
+
+- `AetherEngine.softwareDisplaySize`: the size the software path's picture
+  presents at, the coded frame under the pixel aspect ratio the decoder attached
+  (#353). A host laying an overlay out over the picture had only
+  `sourceVideoWidth` / `sourceVideoHeight`, which are the CODED size, so
+  anamorphic content was laid out against the wrong rectangle (720x576 at 64:45
+  presents as 1024x576), and `AVSampleBufferDisplayLayer` carries no `videoRect`
+  to measure instead. Nor could a host compute it: the ratio is resolved per
+  frame across three sources (#177) and one whose display aspect is impossible
+  is dropped in favour of square pixels (#290). Read off the format description
+  the renderer enqueues rather than recomputed from the SAR, so it cannot
+  disagree with the screen. nil off the software path and before the first
+  frame; it follows a mid-stream format change and is cleared with the session.
+
+### Fixed
+
+- Anamorphic HEVC on the software host rendered at its coded dimensions (#354).
+  The VT-backed decoder attached no pixel aspect ratio, and the renderer builds
+  its format description from the delivered pixel buffer, so nothing carried the
+  ratio to the layer: 720x576 declaring 64:45 presented as 720x576, a 16:9
+  picture squashed into 5:4. The libavcodec decoder on the same host has
+  attached it since #177, so the gap was one decoder wide. Resolved once at open
+  from the bitstream ratio and the container's, through the same #177 and #290
+  gates, and attached next to the colour metadata that is re-applied there for
+  the same reason. Reached in production by the interlaced-content detour and by
+  forward-only sources, which is where broadcast SD lands.
+- The software load path cancelled every Combine sink it had already wired.
+  `softwareCancellables.removeAll()` stood between two groups of `.store(in:)`
+  calls, so the SW-PiP cue mirror never delivered a cue after the frame
+  compositor was armed, and subtitles in a software-path PiP window froze at
+  whatever was on screen when PiP started.
+
+## [6.16.2] - 2026-08-09
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.16.2))
+
+### Fixed
+
+- `hasFirstFrameReadyForDisplay` latches on the item's readiness while an
+  external screen holds the picture. Device-measured (iPhone to Apple TV): with
+  external playback active the local `AVPlayerLayer` never reaches
+  `isReadyForDisplay`, on any load of the session, so a flag folded from that
+  layer alone stayed false for the whole AirPlay session and a host lifting a
+  cover on it covered the session instead of the load. Audio-only sessions still
+  never arm it, and the seam rules are unchanged: this only ever adds a rise.
+  Wired HDMI takes the same latch, it flips `isExternalPlaybackActive` too and
+  keeps no local picture either.
+
+### Documentation
+
+- Corrected which seams `hasFirstFrameReadyForDisplay` survives. The AE#158
+  in-place handover was listed among them and is not one: it is a full `load()`,
+  which un-latches. The discriminator is the entry point, not the `inPlaceSwap`
+  flag a swap is made with. The media fallback, the AirPlay master swap and the
+  #93 recovery reload call `host.load(inPlaceSwap:)` themselves and are
+  unchanged.
+
+## [6.16.1] - 2026-08-09
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.16.1))
+
+### Fixed
+
+- A wireless AirPlay route change reloads the `nativeRemoteHLS` bypass when it is
+  serving its own loopback origin. The bypass was exempt from that reload on the
+  premise that remote HLS is always receiver-reachable, which stopped holding in
+  6.14.0: with text sidecars declared at load, the bypass plays a master the
+  engine serves from the loopback, and a receiver cannot reach `127.0.0.1`.
+  Engaging AirPlay mid-playback therefore handed the receiver an address it
+  could not fetch, losing the whole session rather than just its subtitles, with
+  no watchdog underneath it because that path builds no `HLSVideoEngine` session.
+  Engaging AirPlay before playback started was never affected, and neither were
+  wired displays, PiP, or tvOS.
+
+## [6.16.0] - 2026-08-09
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.16.0))
+
+### Changed
+
+- The play gate waits for a panel mode switch it observed starting, instead of
+  breaking out of it after 2 s. Device-measured: a rate switch takes ~3.55 s and
+  the panel is dark throughout, so releasing early bought no picture and played
+  1.4 s of content into a black screen. The pre-flight gate, live, and panels
+  that report no switch start keep the previous cap.
+
+### Fixed
+
+- Mode-switch notifications are observed from the manager that posts them. tvOS
+  posts `AVDisplayManagerModeSwitchStart` / `...End` from an
+  `AVSharedDisplayManager`, not from the `AVDisplayManager` that
+  `preferredDisplayCriteria` is written to, so the settle gate had never seen a
+  single one and fell back on the in-progress flag and the EDR headroom.
+- The EDR headroom no longer ends a switch that was observed to start. It peaks
+  during the transition, and had been releasing playback up to 2.5 s before the
+  panel finished.
+- The mode-switch observation is armed at the criteria write rather than at the
+  play gate, so a switch that starts and finishes during the load is knowable
+  rather than invisible, and both gates of one load read the same record.
+- Settle lines report the panel's measured switch duration when both
+  notifications were seen.
+
+## [6.15.3] - 2026-08-08
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.15.3))
+
+### Fixed
+
+- **The display-criteria gate no longer reports a switch that started inside it as one that
+  started before it.** Stage 1 read `isDisplayModeSwitchInProgress` on every poll while drawing
+  the conclusion that only holds on the first one, so a switch whose flag rose 376 ms after entry
+  was logged `start pre-gate`, the exact opposite of what it showed. A late flag with no start
+  notification now reads as its own signal, which points at where the engine starts listening
+  rather than at the panel (Sodalite#49, follow-up in #339).
+- **Stage 1 and Stage 2 spend deadlines rather than poll counts.** `n` sleeps of `m` ms is only
+  `n * m` on an idle scheduler: the same 40 x 50 ms Stage 2 was measured at 2082 ms in one run and
+  2862 ms in another on a thermally throttled Apple TV. Note that this makes Stage 1's `.full`
+  budget exactly 1000 ms where load could previously stretch it further.
+
+## [6.15.2] - 2026-08-08
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.15.2))
+
+### Fixed
+
+- **A live source is no longer stuttered on a steady cycle by the reader's own backpressure.**
+  The 16 MB high-water end (#310) had no live branch, and live connections are open-ended by
+  design, so ending at high water was the only thing that ever terminated a healthy live
+  connection. Each end drained ~8 MB to low water and re-requested "at the frontier" — a byte
+  offset that means nothing to a live origin — so everything broadcast during the drain was lost
+  and the demuxer rejoined on a corrupt TS packet. And it never happened once: IPTV panels serve
+  their ring buffer as a join burst at line rate on every (re)connect, so the burst refilled the
+  window immediately and each reconnect caused the next one, forever (a field trace against an
+  Xtream panel cycled every ~9.5 MB with a `Packet corrupt` and an h264 decode error per cycle;
+  the loopback repro accepts 17 MB of a 24 MB burst, parks at 16.9 MB and holds no connection).
+  Live readers now run a 64 MB high water (matching `streamHighWater`, the bound the engine
+  already accepts for the other reader that cannot bound by range request): the join burst is
+  absorbed once, steady state plateaus at burst size with the connection never voluntarily
+  ended, and the end-and-refill survives unchanged as the memory backstop for a "live" source
+  that sustainedly outruns realtime.
+- **A live reconnect that the origin cannot satisfy asks for the stream the way a join does.**
+  The reconnect request carried `Range: bytes=<frontier>-`, but the frontier is reader
+  bookkeeping (the window position delivered bytes are appended at), and whether it means
+  anything server-side depends on the origin. Panels that ignore the offset and serve "from now"
+  masked this; a panel that answers 416 to every offset it cannot satisfy turned each reconnect
+  into an unrecoverable rejection loop (field trace: a panel that cleanly completes every
+  response after its ~14 MB ring burst then 416'd the same frontier 35 generations in a row,
+  ~1/s, while the runway drained from 8 MB to zero and the session starved). The rejection is
+  now the signal: the first 416 on a nonzero live offset latches the join shape (`bytes=0-`,
+  what every origin serves) for the rest of the session, so the loop costs one request and never
+  repeats. A live source that IS byte-addressable (a growing stream file, a misdeclared VOD)
+  keeps resuming at the frontier, which is what it answers correctly and where asking for byte
+  zero would re-deliver its whole buffer on top of the window.
+- **HTTP 509 from a pinned redirect target is treated as metering, not as a dead pin.**
+  509 "Bandwidth Limit Exceeded" is what a connection-capped IPTV panel answers while the slot
+  the reader is replacing has not been torn down server-side yet. It classified as a hard 5xx,
+  so every attempt dropped the pinned post-redirect URL and re-resolved through the portal —
+  latency per attempt, plus the second request against the very origin that has no room for it,
+  which is the 519ae26e reasoning left incomplete (a permanent 509 ground through 13 attempts
+  with 12 portal re-resolves at zero backoff, because ~8 MB of progress per cycle reset the
+  unproductive streak every time). 509 now keeps the pin and pays the rate-limit streak and
+  backoff alongside 429/503, honouring Retry-After when sent, with the same bounded give-up
+  (#307 follow-up).
+
+## [6.15.1] - 2026-08-08
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.15.1))
+
+### Fixed
+
+- **A `nativeRemoteHLS` session that never reached `readyToPlay` had no terminal state (#334).** An
+  origin that answers every request while AVFoundation can build no track from what it serves leaves
+  AVPlayer neither failing nor becoming ready, so `state` stayed `.loading` indefinitely: no error,
+  no timeout, and a host with nothing to retune on. The carriage machinery could not help, because
+  all of it is anchored at `readyToPlay`: the #293 probe settled `hevcInMPEGTS` and the verdict was
+  then only ever read by a loop that had not started, and the deferred segment-head probe waited 20 s
+  for a readiness that was not coming and gave up without reading. Three changes: a settled carriage
+  verdict now reroutes on its own (it is read off the source and needs no grace), the deferred probe
+  reads the segment head when the readiness ceiling expires instead of abandoning the case, and the
+  bypass has a 45 s ceiling on silence that publishes a real error when nothing became ready, nothing
+  rerouted and nothing failed. Readiness at any point, a reroute, or an AVPlayer failure all disarm
+  it, so slow origins and transcode spin-ups never meet it.
+
+## [6.15.0] - 2026-08-08
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.15.0))
+
+### Added
+
+- **`AetherEngine.videoRoute`: the pipeline actually serving the session (#321).** `LoadOptions
+  .nativeRemoteHLS` is the request, not the outcome. The #168 carriage watchdog reroutes onto the
+  ingest loopback mid-session, #199 takes it straight away for a remembered master, AE#268 does the
+  same for a HEVC-in-MPEG-TS VOD, and AE#154 / AE#246 move the other way onto the bypass; none of it
+  was observable, because `loadedOptions` is internal and `playbackBackend` is `.native` for both
+  native pipelines. The new `@Published` value publishes `.remoteBypass` / `.loopback` / `.software`
+  / `.audio` / `.none` and is derived from `playbackBackend` plus the session's effective options,
+  so it cannot desync from them. Hosts can now decide who draws subtitles, and react to a reroute
+  instead of inferring it. `aetherctl play` prints `route=` next to `backend=`.
+
+## [6.14.0] - 2026-08-07
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.14.0))
+
+### Fixed
+
+- **`LoadOptions.externalSubtitles` was dropped on the `nativeRemoteHLS` bypass (#316).** The branch
+  returns from `load()` before the probe path registers the declaration, so a host that declared
+  sidecars on a remote HLS source got an empty `subtitleTracks` back, with no error and no log line
+  to tell a dropped option from a source that has no subtitles. The AE#154 reroute onto the same
+  bypass dropped them too, and the legible-group discovery would have overwritten them anyway: it
+  assigned `subtitleTracks` wholesale instead of merging.
+
+### Added
+
+- **Sidecar subtitles become real renditions on the `nativeRemoteHLS` bypass (#316).** Media
+  selection on an HLS asset comes from the playlist and nowhere else, so `addExternalSubtitleTrack`
+  could only ever drive the host overlay, which is not drawn once the picture leaves the host's view
+  hierarchy: PiP, AirPlay and a wired external display lost the subtitle, and for a Plex or Jellyfin
+  transcode told `subtitles=none` the sidecar is the only copy there is. For a VOD source the engine
+  now fetches the origin master, absolutises every variant, audio and key URI against it, adds one
+  `EXT-X-MEDIA:TYPE=SUBTITLES` per text sidecar (joining the origin's own group when it has one) and
+  serves that master from the loopback origin. The media never moves: AVPlayer still fetches all A/V
+  bytes from the origin, which is the property the bypass exists for (E-AC-3 / Atmos passthrough).
+  The tracks keep the external ids they were registered under, and selecting one drives
+  `AVMediaSelection` rather than the overlay, so the two cannot draw at once. Live playlists, bitmap
+  sidecars, an unrewritable playlist and a slow origin all keep the origin URL and overlay-only
+  subtitles; the load is never failed over this.
+- **`aetherctl play --sidecar <lang>=<path>`** declares sidecars at load, so the whole chain is
+  observable from the CLI (served master body, injected count, the `subs_N.m3u8` / `.vtt` fetches).
+  The end-of-run summary now also prints the settled subtitle track list and the active selection.
+
+## [6.13.0] - 2026-08-07
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.13.0))
+
+### Added
+
+- **`hasFirstFrameReadyForDisplay`: the running path has a picture, which readiness never said.**
+  `isSessionReady` is `AVPlayerItem.readyToPlay`, which AVFoundation reaches before the layer holds
+  a frame and which stays true across a seek, so a host approximating presentation from it lifts
+  its black cover onto black, and a load opened paused lifts it before there is anything to see.
+  The signal that can answer the question was internal: `nativeHost` is not public, and the
+  software path had no equivalent at all. The new `@Published` property folds
+  `AVPlayerLayer.isReadyForDisplay` on the native path and
+  `AVSampleBufferDisplayLayer.isReadyForDisplay` on the software one (not KVO-observable there,
+  AVFoundation posts a notification for it; below tvOS/iOS 17.4 and macOS 14.4 the property does
+  not exist and the fallback is the first frame handed to the renderer, one hop earlier).
+  It is latched for the load rather than mirrored as a level: an item swap costs the layer its
+  picture for ~40 ms even when the swap is the in-place handover that exists to be invisible, so
+  the seams that reuse a running host hold the latch, while a rebuild through `load()` resets it
+  with the item. And it states that the pipeline has a frame ready, not that a viewer sees one:
+  both layers reach `isReadyForDisplay` while in no view hierarchy at all, which is the case
+  #298 is about. For "has this seek reached the screen", `SeekEvent.landed` remains the answer,
+  since a seek keeps the previous frame up and the layer never stops being ready for display
+  (#315, reported by [@edde746](https://github.com/edde746)).
+  `aetherctl play` prints the edge (`FIRSTFRAME ... t+`) and carries `rfd=y/n` per telemetry tick.
+
+## [6.12.1] - 2026-08-07
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.12.1))
+
+### Fixed
+
+- **The software path no longer reports 0.0 Mbps of throughput on a healthy session.**
+  `networkThroughputMbps` was a wall-clock mean over a 10 s window, but the reader fetches a large
+  range and then parks on backpressure until low water, so on a fast link most ticks of that window
+  carry no bytes at all: measured over a local origin, a healthy 2.8 Mbps VP9 session pulled 16.4 MB
+  in one tick and then exactly nothing for the next 23, while its runway drained from 16.0 to 8.3 MB.
+  The field read a confident 0.00 Mbps through all of it, which is the same false-with-confidence
+  zero #306 was filed about, one field over. It is measured over the seconds bytes actually arrived
+  in now, which is the quantity the native path already reports from `observedBitrate`, and it is nil
+  rather than zero when nothing arrived in the window at all. A host that wants a held reading can
+  keep the last non-nil value; a host given a zero could not tell a parked reader from a dead link.
+  A throttled origin is unaffected: every tick carries bytes there, and a starving 2 Mbps session
+  reads a steady 2.10 Mbps before and after (#306 follow-up, found while verifying
+  [@kskchaitanya1993](https://github.com/kskchaitanya1993)'s retest).
+- **Frame-time epochs keep rising across a `load()`, so a host can tell one item's frames from the
+  next's.** `NativeVideoFrameTime.epoch` and `SoftwareVideoFrameTime.generation` both document the
+  rule that a higher value retires everything recorded under a lower one, but both were counted per
+  session: a load builds a new `HLSVideoEngine` (and a new software renderer), the counter restarted
+  at zero, and the rule inverted at exactly the seam it exists for. A report still arriving from the
+  outgoing session outranked everything the incoming one would ever emit, so a host that ordered by
+  it discarded the whole new item rather than the stale entries. Both values are now drawn from a
+  process-wide sequence, so the superseded session always ranks below the next one, and a superseded
+  session is also detached from the observer at teardown so in the ordinary case it falls silent
+  instead of racing. Successive values are strictly increasing but no longer consecutive; ordering
+  was always the contract (#314, reported by [@edde746](https://github.com/edde746)).
+- **The software renderer's metrics read builds across SDK generations again.**
+  `loadRenderMetrics()` read `displayLayer.sampleBufferRenderer` and then suspended on that
+  renderer's async accessor, and no single `await` on it satisfies both ends of the toolchain range:
+  an SDK that isolates `AVSampleBufferDisplayLayer` to the main actor refuses to hand the renderer
+  to any other domain, while a toolchain that imports the async accessor as `nonisolated` refuses to
+  take that non-Sendable renderer from the main actor. The read is main-actor isolated now and goes
+  through the completion-handler accessor, which suspends without moving the renderer anywhere.
+  Every caller was already main-actor isolated, so playback and telemetry are unchanged
+  (#313, reported and first fixed by [@jihongboo](https://github.com/jihongboo)).
+
+## [6.12.0] - 2026-08-07
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.12.0))
+
+### Fixed
+
+- **A source connection that dies silently is now noticed on wall-clock time instead of on
+  consumer cadence.** `connStallTimeout` was evaluated in exactly one place, the read loop's
+  forward wait, so a transport that died while the sliding window could still serve reads was
+  detected only once a consumer happened to block on it: `bytesFetched` sat frozen for 4.5
+  minutes across a pause in the field report, and the reconnect fired only after the window had
+  drained. A generation with an installed transfer and no delivery for `connStallTimeout` is now
+  ended by a delivery-gap watchdog, whether or not a read is waiting on it, and the gap is named
+  in the log. The watchdog only ENDS: opening connections stays with the read thread, so a paused
+  player still holds no flow and cannot be driven into a timer-paced reconnect loop (#309).
+- **A faulted connection is replaced while read-ahead remains, not once it is spent.** The
+  frontier refill fired only for planned ends (a range delivered in full, a high-water end), so a
+  generation that ended in fault was replaced only after the window hit empty. The reader spent
+  its entire read-ahead before asking for a replacement and playback rejoined the clock with a
+  burst (+17 MB in one interval, 389 dropped frames in the field trace). Any reason for having no
+  flow now refills at low water; a fault additionally pays the failure ladder (status accounting,
+  pin invalidation, bounded give-up) with its backoff expressed as a next-attempt time rather than
+  as a sleep, so the demuxer keeps being served from the window between attempts (#309).
+
+## [6.11.0] - 2026-08-07
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.11.0))
+
+### Fixed
+
+- **An origin refusing every range refill no longer spins the reader in an unbounded
+  reconnect spiral.** A connection that ended in error without delivering a byte of its
+  generation was treated as a benign reposition: `seekReconnect` cleared the unproductive
+  streak and applied no backoff, so a connection-capped origin answering 500 at a 32 MiB
+  range boundary produced ~15 reconnects/s (925 in 60 s observed) until the segment
+  provider tore the demuxer down from outside. Such connections now take the failure
+  ladder: status accounting, Retry-After, exponential backoff, a `.reconnecting` network
+  phase, and a bounded give-up. The previously silent non-200/206 response rejection is
+  now logged with its status and offset.
+- **A pinned post-redirect URL is dropped on hard 5xx answers and on repeated zero-byte
+  failures.** Redirect targets that expire per connection (Xtream-style aggregators)
+  answered every later range with 500 from the pinned URL; only auth-expiry statuses
+  (401/403/404/410) invalidated the pin. The reader now falls back to the source URL for
+  a fresh redirect (503 keeps the pin — that is rate limiting, #71).
+- **A VOD session whose readError revive cap is exhausted surfaces `onVODSourceFailed`**
+  instead of dying silently with AVPlayer parked in `waitingToPlay` forever (#169).
+
+### Changed
+
+- **The persistent reader ends its connection at the window high water instead of suspending
+  the data task** (#310). A suspended task holds a dormant established flow whose closed
+  receive window sits unread for as long as the consumer takes to drain, roughly 100 s per
+  cycle at 1 Mbps and indefinitely while paused. On tvOS and iOS, where TCP for
+  Network.framework flows runs in the app process, that dormant state correlates
+  dose-response by media bitrate with 10 to 80 s episodes in which every nw flow in the
+  process goes deaf at once: established WebSockets time out unACKed and no new handshake
+  completes, while raw BSD sockets from the same process keep working. The reader now either
+  has an actively delivering connection or none at all, and the low-water frontier refill
+  re-requests exactly where delivery stopped, so nothing is discarded and nothing is
+  re-fetched. A paused player holds no connection. The cost is one extra range request per
+  drain cycle. The `winHardCap` escape hatch and the suspend machinery are gone with it, and
+  the memprobe reports `Parked=` (backpressure-ended, refill pending) in place of `Susp=` and
+  `PostMB=`. Reported and field-verified over 71 minutes on two Apple TV 4K by @rrgomes.
+
+## [6.10.0] - 2026-08-07
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.10.0))
+
+### Added
+
+- **The software path hands out its presentation timebase and reports its frame times.**
+  `softwarePresentationTimebase` exposes the render synchronizer's clock, the master clock for both
+  the audio renderer and the display layer, created unconditionally so it exists even on a source
+  with no audio track. `setSoftwareVideoFrameTimeObserver` reports every enqueued frame as a
+  `SoftwareVideoFrameTime` (`presentation`, `generation`). Both read the source axis, the axis the
+  engine's subtitle cues already live on, so a host pacing a bitmap overlay (libass) against them
+  converts nothing. Reports arrive at the handover to the compositor, past the reorder buffer, which
+  makes them ascending in presentation order and excludes frames refused for an unschedulable
+  timestamp or skipped after a seek. `generation` moves on every renderer flush, so entries recorded
+  before a seek are distinguishable from the ones after it even where the timestamps repeat (#311).
+- **`aetherctl play --frame-times`** installs that observer before `load()` and appends `ft`,
+  `ftLast`, `ftGen`, `ooo` and the timebase reading to the 1 Hz line.
+
+## [6.9.0] - 2026-08-07
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.9.0))
+
+### Added
+
+- **A software session reports its own network telemetry.** `LiveTelemetry` gains
+  `displayCushionSeconds` (decoded video queued past the clock, software path),
+  `readerWindowAheadBytes` (bytes fetched but not yet consumed by the demuxer, both paths) and
+  `accumulatedFrameDelaySeconds` (cumulative late-frame delay, software path). `droppedFrameCount`
+  is now populated on the software path as well, from the render synchronizer's own metrics rather
+  than an `AVPlayerItem` access log that path does not have. `forwardBufferSeconds` deliberately
+  stays nil there: the demux loop reads on renderer back-pressure, so no seconds-deep reservoir of
+  arrived-but-unplayed media exists to report, and publishing the sub-second cushion under that name
+  would read as a near-stall on a healthy session (#306).
+- **`aetherctl play` prints the network half of the snapshot** on its 1 Hz line (`net`, `rx`,
+  `ahead`, `cushion`, `fwd`, `drop`, `delay`), omitting whatever the running path has no answer for.
+
+### Fixed
+
+- **Byte-derived telemetry read zero for an entire software session.** The engine's pump byte
+  counter resolved through the native HLS session, which a software session does not own, so
+  instant bitrate, average bitrate, `networkThroughputMbps`, `networkTransferredBytes` and
+  `LiveTelemetry.demuxerBytesFetched` were a hard zero on the one path that carries VP9, AV1 without
+  hardware decode and MPEG-4 Part 2. It now reads software first and native second, the precedence
+  the memory probe has always used (#306).
+
+## [6.8.0] - 2026-08-07
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.8.0))
+
+### Added
+
+- **The subtitle-resolution statement says when determination reaches the playhead, instead of
+  leaving it to be noticed 30 s later.** The #250 line marked changes of the frontier's SOURCE, and
+  a frontier climbing past the rendered position is not one of those: after a far seek the
+  reconstruction line is `via=pump` by construction, the pump-to-prefetch line can still land short
+  of the target, and the next admissible line was then the 30 s cadence tick. A harness reading only
+  fenced coverage therefore saw a post-seek gap of ~29 s where the rendered state had in fact been
+  correct after ~1.4 s. The drain tick now emits `reason=coverage` on the first tick where a
+  prefetch- or EOF-bounded span reaches the playhead, once per decoded run. No claim changed: it
+  prints the statement the tick already builds, so `via=pump` still cannot state coverage, and on a
+  link that cannot feed both readers the line correctly stays absent (#318).
+
+### Changed
+
+- **The software path's rejected-SAR line names the axis the ratio came from.** A rejected sample
+  aspect ratio never latches, so the latch line that names frame / ctx / stream could not fire for
+  it and the rejection line was the only line a bad ratio produced. It now carries the same three
+  axes. On MPEG-TS, where no container ratio exists, `stream=` is the parser's reading of the SPS
+  VUI at open time and `frame=` is the SPS in force for that frame, so a disagreement between them
+  is the fingerprint of a declaration that moved between the join and the frame (#290).
+
+## [6.7.0] - 2026-08-04
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.7.0))
+
+### Added
+
+- **The software path reports its read-ahead, and what the display did with it.** A software
+  session left a trace with no cushion figure in it: `frameAhead` is the native producer-shift
+  fold and reads 0 here whatever the buffer holds, `bufferedSessionTime` is fed only on live
+  sessions so a VOD software session published its own playhead back as its frontier, and the
+  `isReadyForMoreMediaData=false` line is latched to one per session. The memprobe now carries
+  `swAhead=` (seconds of decoded video queued ahead of the clock), plus `swDropped=` and
+  `swDelay=` from the renderer's own accounting, which counts frames dropped for missing their
+  display deadline rather than only the ones we refuse ourselves. On a native session the fields
+  are absent rather than zero.
+
+### Changed
+
+- **`bufferedPosition` on a VOD software session reports the decoded cushion instead of the
+  playhead.** The AetherEngine#54 contract is unchanged (it never trails the playhead) and the live
+  frontier still wins where it is larger; what changes is that the VOD software case stops
+  publishing a frontier that was only ever a placeholder.
+
+### Fixed
+
+- **Ordinary remote custom readers can skip ISO/UDF disc-image recognition.**
+  `IOReader.discImageProbeEnabled` defaults to `true`, preserving automatic DVD
+  and Blu-ray image support. Readers that already know they expose a regular
+  media file can return `false`, avoiding the sparse remote seeks used only for
+  ISO9660 and UDF signature checks. The policy travels with independent readers,
+  so subtitle side demuxers, reloads, and frame extraction do not repeat those
+  unnecessary network reads. Contributed by @murderer1234.
+
+## [6.6.4] - 2026-08-04
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.6.4))
+
+### Fixed
+
+- **A bounded-range boundary no longer re-fetches bytes the origin already
+  delivered.** The #220 frontier refill opens the next range while data is still
+  resident ahead of the read position, so a range boundary is not a stall.
+  Starting that connection reset the window start to the frontier and dropped
+  the window with it, up to 8 MB of delivered but undrained bytes, and the next
+  read then sat below the window start, took the backward branch, and pulled
+  those same bytes back over the network in 4 MB detour blocks on the demux read
+  thread. A continuation now keeps its window. Visible on any paced consumer
+  (playback reads at media rate, so the transfer always wins the race), and
+  worst on a high-bitrate source, where the boundary comes around often enough
+  to be noticed. On the software path, whose read-ahead is whatever
+  `AVSampleBufferVideoRenderer` accepts and is not measured today (#303), the
+  blocked read reached the picture as a stutter.
+
+## [6.6.3] - 2026-08-04
+
+([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.6.3))
+
+### Added
+
+- **A software session says when its frames are decoding into nothing.** The
+  software path renders into an `AVSampleBufferDisplayLayer` the engine owns,
+  and that layer reaches the screen only once the host binds a surface with
+  `bind(view:)` or `AetherPlayerSurface`. A host that presents an
+  `AVPlayerViewController` for a software-routed source instead gets audio, a
+  completely healthy engine log and no picture, because this path has no
+  `AVPlayerItem` for AVKit to show, and a layer bound to a view that never got a
+  layout looks the same from the outside. Both are now named once per session,
+  about two seconds after frames start flowing, with the count of frames that
+  went nowhere. Nothing about the session changes; the report that prompted this
+  read a full render queue (`isReadyForMoreMediaData == false`, which is the
+  demux loop's back-pressure gate working) as a renderer that had stopped
+  accepting frames, and no line said otherwise. Reported by @akacores (#298).
+
+### Changed
+
+- **A frame whose presentation timestamp is not numeric no longer reaches the
+  display queue.** `AV_NOPTS_VALUE` arrives at the renderer as `CMTime.invalid`,
+  and CoreMedia builds a sample buffer from it without complaint, so the render
+  synchronizer was the first thing in the chain that could not schedule it; the
+  deinterlace path has dropped its own untimestamped output for that reason since
+  it was added. The gate sits before the B-frame reorder buffer, where such a
+  frame additionally reordered its neighbours (every comparison against NaN is
+  false), and it counts and names what it drops so a source that produces untimed
+  frames says so instead of showing a still picture (#298).
+
 ## [6.6.2] - 2026-08-04
 
 ([release notes](https://github.com/superuser404notfound/AetherEngine/releases/tag/6.6.2))

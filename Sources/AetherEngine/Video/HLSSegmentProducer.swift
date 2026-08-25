@@ -47,6 +47,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
         let colorOverride: MP4SegmentMuxer.ColorOverride?
         /// Optional replacement for `codecpar.extradata` before write_header.
         let extradataOverride: [UInt8]?
+        /// Framing measured on real packets (#365). Nil falls back to deriving it from the extradata,
+        /// which is only correct while the two agree; on a source where they do not, every walker
+        /// downstream (A53 captions, the DV P7 RPU rewrite) reads the packet at the wrong offsets.
+        let nalFramingOverride: VideoNALFraming?
 
         init(
             codecpar: UnsafePointer<AVCodecParameters>,
@@ -56,7 +60,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
             convertP7ToProfile81: Bool = false,
             rewriteDoviConfigTo81: Bool = false,
             colorOverride: MP4SegmentMuxer.ColorOverride? = nil,
-            extradataOverride: [UInt8]? = nil
+            extradataOverride: [UInt8]? = nil,
+            nalFramingOverride: VideoNALFraming? = nil
         ) {
             self.codecpar = codecpar
             self.timeBase = timeBase
@@ -66,6 +71,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             self.rewriteDoviConfigTo81 = rewriteDoviConfigTo81
             self.colorOverride = colorOverride
             self.extradataOverride = extradataOverride
+            self.nalFramingOverride = nalFramingOverride
         }
     }
 
@@ -164,6 +170,22 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Live mode: cuts at keyframes past targetSegmentDurationSeconds; ignores segmentBoundaries.
     private let isLive: Bool
 
+    /// #368: a sequential-origin VOD session folds timeline discontinuities the way live does.
+    /// IPTV timeshift archives are chunked recordings; each chunk restarts near PTS 0, and
+    /// libavformat's 33-bit wrap correction turns the backward seam into +2^33 (device: dts delta
+    /// 8226410192 ticks, 363524400 + 8226410192 = 2^33 exactly). Without a rebase that leap reaches
+    /// the cutter as item-axis time and walks its index to the plan tail, after which the session is
+    /// structurally dead (frozen playlist, permanent park, refused re-anchor). The SW host already
+    /// folds these seams for forward-only VOD (SoftwarePlaybackHost.shouldFoldTimeline); this is the
+    /// producer-path equivalent. `isSourceReplay` stays in the shared path untouched: it requires a
+    /// recent unplanned reconnect, which a sequential origin (single connection, no reconnect)
+    /// can never have.
+    private let foldsSequentialTimeline: Bool
+
+    /// The timeline-rebase gate for both stream rebases: live program boundaries and sequential
+    /// chunk seams share one definition of "discontinuity" (the thresholds below).
+    private var rebasesTimelineOnDiscontinuity: Bool { isLive || foldsSequentialTimeline }
+
     private var liveCurrentSegmentIndex: Int
     private var liveSegmentStartPtsSeconds: Double = 0
     private var liveFirstSegmentOpened = false
@@ -174,12 +196,83 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Fires synchronously on the pump thread per finalized live segment (index, duration, startSeconds, discontinuous).
     var onLiveSegmentFinalized: (@Sendable (Int, Double, Double, Bool) -> Void)?
 
+    /// Sequential-VOD twin of `onLiveSegmentFinalized` (index, real duration in seconds): feeds
+    /// the append playlist whose EXTINF must match the media actually muxed. Set only for
+    /// sequential-origin sessions; nil keeps the historical VOD behavior byte-identical.
+    var onSequentialSegmentFinalized: (@Sendable (Int, Double) -> Void)?
+    /// Fired once when the pump reaches true source EOF (not a stop/teardown): the append
+    /// playlist completes with ENDLIST.
+    var onSequentialSourceEnded: (@Sendable () -> Void)?
+    /// Item-axis start (seconds) per VOD segment, recorded at the #65 ledger site as each
+    /// segment opens. Pump-thread only.
+    private var vodSegmentStartByIndex: [Int: Double] = [:]
+    /// Capture and duration arrive in either order: the muxer rotation can fire off an AUDIO
+    /// packet crossing the boundary before the first video packet of the new segment has
+    /// recorded its start (the duration source). The report fires once BOTH are in. Pump-thread only.
+    private var seqCapturedAwaitingDuration: Set<Int> = []
+    private var seqDurationAwaitingCapture: [Int: Double] = [:]
+    /// The most recent segment index the ledger recorded a start for: a long GOP can SKIP plan
+    /// indices entirely (a 5.76 s cut spans two 4 s boundaries), so duration pairing runs against
+    /// the last RECORDED index, and the skipped holes report duration 0 (the playlist renderer
+    /// omits zero-duration entries). Pump-thread only.
+    private var lastSeqLedgerSeg = Int.min
+    /// The provider's append API is strictly contiguous; captures, holes and the EOF tail can
+    /// resolve out of order, so reports funnel through this small reorder buffer. Pump-thread only.
+    private var seqNextReportIndex: Int? = nil
+    private var seqReadyReports: [Int: Double] = [:]
+
+    /// #369: highest sequential index the append playlist can currently advertise (only entries
+    /// with a real duration get a URI). Pump-thread only; read by the advance park to detect a
+    /// release target beyond the advertisable frontier.
+    private var seqHighestAdvertisedIndex = Int.min
+
+    /// #369: one-shot latches for the containment logs. Pump-thread only.
+    private var loggedVideoWriteFailure = false
+    private var loggedSequentialParkSkip = false
+
+    /// Order-preserving funnel for sequential finalize reports.
+    private func emitSequentialReport(index: Int, duration: Double) {
+        let base = seqNextReportIndex ?? index
+        seqNextReportIndex = base
+        seqReadyReports[index] = duration
+        var next = base
+        while let d = seqReadyReports.removeValue(forKey: next) {
+            onSequentialSegmentFinalized?(next, d)
+            if d > 0 { seqHighestAdvertisedIndex = next }   // #369: zero-duration holes get no URI
+            next += 1
+        }
+        seqNextReportIndex = next
+    }
+
+    /// #369: the advance park releases on a consumer fetch of `target`, but a sequential append
+    /// playlist can only advertise up to the frontier this pump's OWN finalize reports have fed
+    /// it, so parking on an index beyond that is waiting for oneself (field case: a fold-to-tail
+    /// parked at target=364 while the playlist ended at seg61). A negative target releases
+    /// instantly, so it is no deadlock. Pure for the unit test.
+    static func sequentialParkWouldSelfDeadlock(target: Int, highestAdvertised: Int) -> Bool {
+        target >= 0 && target > highestAdvertised
+    }
+
     /// Forward discontinuity threshold. Distinct from NOPTS-dts repair (+1 tick scale); only fires on genuine multi-second leaps.
     static let discontinuityThresholdSeconds: Double = 10.0
 
     /// Tighter backward threshold (1.5 s) because any backward leap past the 0.5 s monotonic-glitch ceiling is a program boundary.
     /// 10 s symmetric threshold left a dead zone for short SSAI bumpers (~5 s reset); audio stutter resulted.
     static let discontinuityBackwardThresholdSeconds: Double = 1.5
+
+    /// #368: rebase math of the video-stream timeline rebase; pure so the 2^33 chunk-seam wrap can be
+    /// pinned in a unit test against the device trace. Output dts continues one fallback frame past
+    /// the last output, whatever the source leaped to.
+    static func rebasedVideoShift(
+        srcDts: Int64,
+        lastSrcDts: Int64,
+        oldShift: Int64,
+        fallbackDurationPts: Int64
+    ) -> (newShift: Int64, continuationDts: Int64) {
+        let lastOutputDts = lastSrcDts - oldShift
+        let continuationDts = lastOutputDts + max(fallbackDurationPts, 1)
+        return (srcDts - continuationDts, continuationDts)
+    }
 
     /// Derive audio shift so boundary packet lands exactly on the video seam regardless of source base.
     /// Fixes amux ad creatives (Pluto: video clock starts at 0, audio near 2^33); copying video shift directly hangs audio.
@@ -246,9 +339,22 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var loggedFirstDiscontinuity: Bool = false
 
     private let targetSegmentDurationSeconds: Double
-    /// AE#222: real audio frame handed to every muxer this producer builds, so moov (with its packet-derived
-    /// dec3/dac3/dmlp) is written at init instead of at the first cut. nil on a normal session.
-    private let audioMoovPrimeFrame: [UInt8]?
+    /// Real audio frame handed to every muxer this producer builds, so moov (with its packet-derived
+    /// dec3/dac3/dmlp) is written at init instead of at the first cut. Two origins, one field:
+    /// - AE#222 seeds it from the host, and only on a session that already proved its first segment
+    ///   carries no audio (nil on a normal session).
+    /// - Every audio frame a muxer accepts then replaces it, so a LATER allocation (same-PID
+    ///   parameter-set rotation, SSAI program switch) starts primed too. Video leads audio across a seam,
+    ///   so a rotated muxer's first cut can arrive before any post-seam audio packet exists; unprimed,
+    ///   that cut defers for a sample entry the bridge's encoder latency will never deliver in time and
+    ///   the pump dies with `muxerFailed`.
+    ///
+    /// Pump-thread confined: written only from the two audio write sites, read only from `allocateMuxer`,
+    /// and every muxer allocation goes through `ensureMuxer` on the pump thread.
+    private var audioMoovPrimeFrame: [UInt8]?
+    /// True when the session's audio codec derives its mp4 sample entry from a parsed packet
+    /// (AC-3/E-AC-3/TrueHD); only then is a per-frame prime copy worth the memcpy. AAC never copies.
+    private let capturesAudioPrimeFrames: Bool
     /// Latched when a cut deferred for want of an audio sample entry; the pump then scans forward for one
     /// real audio frame and exits with `.needsAudioSampleEntryPrime` so the host can rebuild primed.
     private var cutDeferredAwaitingAudioSampleEntry: Bool = false
@@ -259,6 +365,22 @@ final class HLSSegmentProducer: @unchecked Sendable {
         defer { stateLock.unlock() }
         return _capturedAudioMoovPrimeFrame
     }
+    private var _audioMoovPrimeUnobtainable = false
+    /// AE#366: the search finished everywhere it can look and this track yielded nothing, as opposed
+    /// to a read that failed on the way. Structural, so the session records it and later producers
+    /// skip the search instead of paying it again per revive attempt (~256 MiB of reads each).
+    var audioMoovPrimeUnobtainable: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _audioMoovPrimeUnobtainable
+    }
+    /// Set by the host from a previous producer's verdict; skips the search entirely.
+    private let audioMoovPrimeKnownUnobtainable: Bool
+
+    /// AE#396: the bridge's own account of what it did with the source, for the pump-finished handler.
+    /// Nil for a stream-copy session, which has no bridge and whose analogous verdict is
+    /// `audioMoovPrimeUnobtainable`.
+    var audioBridgeFeedStats: AudioBridge.FeedStats? { audioConfig?.bridge?.feedStats }
     private var currentMuxer: MP4SegmentMuxer?
     private var currentMuxerSegmentIndex: Int = .min
 
@@ -275,6 +397,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     private static let sourceReplayReconnectWindowSeconds: TimeInterval = 30
     private static let sourceReplayStartWindowSeconds: Double = 10
+
+    /// 2^33, the MPEG-TS 33-bit PTS/DTS clock. FFmpeg's wrap correction adds exactly this when the
+    /// raw timestamp jumps backward across the wrap, so a source that renumbers its clock from zero
+    /// reaches us as a dts of `2^33 + (small raw value)` rather than as a backward jump (#405).
+    static let mpegTSWrapTicks: Int64 = 8_589_934_592
 
     /// Fallback duration (source video TB) for the last fragment packet when matroska omits BlockDuration.
     /// mp4 muxer uses pkt->duration only for the last trun sample; duration=0 writes trun.last.sample_duration=0.
@@ -308,6 +435,23 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Gate uses AV_PKT_FLAG_KEY (not libavformat's keyframe index) because MKV SimpleBlock keyframe bit can be off.
     /// Audio gate waits for video: without this, a non-IDR-keyframe miss puts video 10+ s past audio ("asynchron").
     private let restartTargetVideoPts: Int64
+
+    /// AE#408: whether the plan promised that `restartTargetVideoPts` is a random-access point.
+    /// True only for the keyframe-aligned plan, whose boundaries ARE container index entries. The
+    /// uniform grid never claimed it, and a source-declared plan deliberately aims BELOW the segment's
+    /// IRAP (AE#268), so neither may be re-anchored for opening past its target.
+    private let boundaryClaimsRandomAccess: Bool
+
+    /// AE#408: the gate target actually in force. Starts at `restartTargetVideoPts` and moves BACK when
+    /// the boundary turns out not to be openable, so the segment covers its own advertised start
+    /// instead of carrying content from the far side of a keyframe drought.
+    private var effectiveGateTargetPts: Int64
+    private var gateBackoffAttempts = 0
+
+    /// AE#408: the lowest timestamp already proven to carry no sync sample up to the boundary. Starts
+    /// at the boundary itself and descends with each re-aim, so a deeper attempt escalates as soon as
+    /// it reaches known-empty ground instead of re-reading it to the boundary every time.
+    private var gateProvenEmptyFromPts: Int64
     private var restartTargetAudioDts: Int64
     private var audioWaitForVideo: Bool
     private var firstActualVideoDts: Int64 = Int64.min
@@ -375,6 +519,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Wall-clock of last finalized live segment; drives no-cut stall watchdog.
     private var lastLiveSegmentFinalizeAt: Date?
+    /// AE#406: the no-cut window, and the timer that judges it. Live pumps only. Pump-thread-owned
+    /// properties; the watchdog object itself is the only thing the timer touches.
+    private var noCutWatchdog: NoCutStallWatchdog?
+    private var noCutWatchdogTimer: DispatchSourceTimer?
+    private let noCutWatchdogQueue = DispatchQueue(label: "aether.nocut.watchdog", qos: .userInitiated)
+    /// Tick of the lifted watchdog: fine against both windows (10 s wedge, 35 s starvation) and
+    /// cheap, one lock and a subtraction unless it has something to say. A private queue rather
+    /// than the global pool, for the same reason `SlowServeSignal` uses one: a starving source is
+    /// exactly when the pool is busiest, and a late watchdog is the defect being fixed.
+    private static let noCutWatchdogTickSeconds: TimeInterval = 1
     /// Cutter-wedge timeout: pump reads at full rate but finalizes no segment (hostile SSAI ad pod).
     private static let liveSegmentStallTimeoutSeconds: TimeInterval = 10
     /// Source-starvation timeout: feed trickles (slow/flaky CDN). Ingest retries ~31 s then terminates;
@@ -382,7 +536,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private static let liveSourceStarvationTimeoutSeconds: TimeInterval = 35
     /// Read rate (pkt/s) threshold classifying a no-cut stall as cutter-wedge vs. source-starvation.
     /// Healthy 1080p25: ~60 pkt/s. Rate-based to avoid misreading a trickle that accumulated a high count (Alex Berlin: 137 pkts/13 s = 10.5 pkt/s).
-    private static let liveWedgeProgressRateThreshold: Double = 40
+    static let liveWedgeProgressRateThreshold: Double = 40
     /// #177: minimum video PTS advance (seconds) within a no-cut window for the stall to be
     /// reclassified as slow-but-healthy delivery (hold + re-arm) instead of a cutter wedge (retune).
     private static let liveSlowDeliveryPtsAdvanceSeconds: Double = 2
@@ -426,6 +580,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// far-away audio track.
     private static let moovPrimeScanByteCap = 128 * 1024 * 1024
     private static let moovPrimeScanTimeoutSeconds: TimeInterval = 30
+    /// AE#366 seek-based hunt, used only after the forward scan came back empty. Per-probe budget is
+    /// smaller than the forward scan's because a probe that lands inside the track's range finds a
+    /// packet within one cluster; it is the POSITION that decides, not the depth.
+    private static let moovPrimeHuntProbeByteCap = 32 * 1024 * 1024
+    private static let moovPrimeHuntTimeoutSeconds: TimeInterval = 20
+    private static let moovPrimeHuntFractions: [Double] = [0.5, 0.9, 0.25, 0.75]
 
     /// Desired tfdt for each stream: 0 for baseIndex==0; plan[baseIndex].startSeconds for restarts.
     private let desiredFirstVideoTfdtPts: Int64
@@ -583,6 +743,168 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return ts != Int64.min && ts >= targetPts
     }
 
+    // MARK: - AE#408: a boundary that is not a random-access point
+
+    /// How far below the boundary each successive re-aim attempt targets, in seconds.
+    ///
+    /// The first step is deliberately short: the point at-or-before the boundary is what the segment
+    /// needs, and aiming one segment back finds it whenever the source has any random access there at
+    /// all. Wider steps exist for a real drought, and the list is the whole budget.
+    static let gateBackoffStepsSeconds: [Double] = [4, 8, 16, 32]
+
+    /// Floor for the tolerance below; the reorder depth of the stream widens it (see
+    /// `boundaryOpenToleranceTicks`).
+    static let boundaryOpenToleranceSeconds: Double = 0.5
+
+    /// AE#408: how far past the boundary a sync sample may present before it is worth going back for.
+    ///
+    /// A container index entry is a DECODE timestamp while the gate judges presentation time
+    /// (AE#169 round 3), so even a perfectly formed index puts the keyframe's PTS a reorder delay
+    /// above the boundary it was indexed at. Charging that skew a second seek would re-aim on every
+    /// restart of a B-pyramid encode, so the tolerance covers the stream's own declared depth plus a
+    /// frame, and never falls below the floor.
+    static func boundaryOpenToleranceTicks(
+        reorderFrames: Int32, frameDurationPts: Int64, floorTicks: Int64
+    ) -> Int64 {
+        let frame = Swift.max(0, frameDurationPts)
+        let reorder = Int64(Swift.max(0, reorderFrames)) &* frame
+        return Swift.max(floorTicks, reorder &+ frame)
+    }
+
+    /// How far past the target the scan reads before calling the boundary unopenable. A seek can land
+    /// a reorder window early, and those frames present past the target while their own keyframe is
+    /// still to come, so a single non-key packet is not evidence on its own.
+    static let boundaryProbeGraceSeconds: Double = 1.0
+
+    /// AE#408: proof that a boundary the plan called a random-access point is not one.
+    ///
+    /// Matroska Cues are seek points, not sync points, and libavformat enters every one of them into
+    /// the index as `AVINDEX_KEYFRAME` regardless of the block's own keyframe flag
+    /// (`matroska_add_index_entries`). A plan built from that index therefore advertises boundaries
+    /// the producer cannot open on, and the reporting asset in AE#408 carried 11 s of them.
+    ///
+    /// `sawKeyframeBeforeTarget` is the veto: when the seek landed on a keyframe of its own BELOW the
+    /// target, the packets presenting past it are that keyframe's reorder window and say nothing about
+    /// the boundary.
+    static func boundaryProvenNotRandomAccess(
+        droppedPts: Int64, targetPts: Int64,
+        sawKeyframeBeforeTarget: Bool, graceTicks: Int64
+    ) -> Bool {
+        guard targetPts != Int64.min, droppedPts != Int64.min else { return false }
+        guard !sawKeyframeBeforeTarget else { return false }
+        // The packet the plan named IS the answer when it lands exactly: no random access here.
+        if droppedPts == targetPts { return true }
+        return droppedPts >= targetPts &+ graceTicks
+    }
+
+    /// AE#408: whether the gate must re-aim below the boundary instead of opening on this keyframe.
+    ///
+    /// Opening past the boundary does not just start late, it makes the segment carry content from the
+    /// far side of the gap while the playlist keeps claiming the boundary's own time. Every seek into
+    /// that segment then lands that far off, which is the 3 to 14 s the reporter measured.
+    static func shouldReanchorBeforeOpening(
+        keyframePts: Int64, boundaryPts: Int64, toleranceTicks: Int64,
+        attemptsUsed: Int, maxAttempts: Int
+    ) -> Bool {
+        guard boundaryPts != Int64.min, keyframePts != Int64.min else { return false }
+        guard attemptsUsed < maxAttempts else { return false }
+        return keyframePts > boundaryPts &+ toleranceTicks
+    }
+
+    /// AE#408: which item-axis timestamp the epoch's first frame is published at.
+    ///
+    /// A gate that opened LATE is pinned to the advertised start, because the alternative is a hole
+    /// at that time and AVPlayer waits on holes forever; the resulting shift is what moves the whole
+    /// item axis. A gate that opened EARLY (a re-aim went back for a sync sample covering the
+    /// boundary) keeps its own position instead: that publishes an overlap with the previous segment,
+    /// which AVPlayer absorbs, and it leaves the item axis where the plan puts it, so the seek that
+    /// caused the restart lands where it was aimed.
+    ///
+    /// Both operands must be on the ITEM axis. `actualFirstDts` is a source timestamp, and the two
+    /// differ by the plan anchor on every source whose content does not start at PTS 0 (a Blu-ray
+    /// beginning at 11.6 s, the restart-witness fixture at 0.083 s). Comparing them raw published
+    /// every restarted epoch a whole anchor early, which is what the fixture-backed restart-continuity
+    /// tests caught.
+    static func pinnedFirstTfdtPts(
+        actualFirstDts: Int64, desiredTfdtPts: Int64, planAnchorPts: Int64
+    ) -> Int64 {
+        guard actualFirstDts != Int64.min else { return desiredTfdtPts }
+        let actualItemPts = actualFirstDts &- planAnchorPts
+        return actualItemPts < desiredTfdtPts ? actualItemPts : desiredTfdtPts
+    }
+
+    /// AE#408: aim the gate below a boundary that cannot be opened on, so the segment covers its own
+    /// advertised start. Returns false when there is nothing left to try, in which case the caller
+    /// keeps the old behaviour (open at the next random-access point and carry the shift).
+    ///
+    /// Only for a plan whose boundaries CLAIM random access. The uniform grid never made that claim,
+    /// and a source-declared plan aims below its IRAP on purpose (AE#268); re-aiming either would move
+    /// the producer a segment back for no reason. Live is excluded because its target is a join point,
+    /// not a plan boundary, and there is nothing behind it to seek to.
+    private func reanchorGateBelowBoundary(reason: String) -> Bool {
+        guard boundaryClaimsRandomAccess, !isLive,
+              restartTargetVideoPts > Int64.min,
+              sourceVideoTbSeconds > 0,
+              gateBackoffAttempts < Self.gateBackoffStepsSeconds.count else { return false }
+        // A side audio demuxer is a second source the engine positions itself; seeking only the main
+        // one here would leave the merge reading from two different places.
+        guard sideAudioDemuxer == nil else { return false }
+
+        let step = Self.gateBackoffStepsSeconds[gateBackoffAttempts]
+        let aim = Swift.max(planAnchorVideoPts, restartTargetVideoPts &- Int64(step / sourceVideoTbSeconds))
+        guard aim < effectiveGateTargetPts else { return false }
+        gateBackoffAttempts += 1
+        // Everything from the abandoned aim up to the boundary has now been read without a sync
+        // sample, so the next attempt escalates when it reaches here rather than reading it again.
+        gateProvenEmptyFromPts = effectiveGateTargetPts
+
+        guard demuxer.seek(to: aim, streamIndex: videoStreamIndex) else {
+            EngineLog.emit(
+                "[HLSSegmentProducer] boundary re-aim to \(aim) failed to seek; "
+                + "opening at the next random-access point instead",
+                category: .session
+            )
+            return false
+        }
+        discardPregateScanState()
+        effectiveGateTargetPts = aim
+        EngineLog.emit(
+            "[HLSSegmentProducer] boundary \(restartTargetVideoPts) is not a random-access point "
+            + "(\(reason)); re-aimed the gate \(String(format: "%.0f", step))s below it at \(aim) "
+            + "so the segment covers its own start "
+            + "(attempt \(gateBackoffAttempts)/\(Self.gateBackoffStepsSeconds.count))",
+            category: .session
+        )
+        return true
+    }
+
+    /// Drop everything the closed gate accumulated, so a re-aimed scan starts clean. The pre-gate
+    /// audio belongs to the abandoned position, and the source-dts anchors would read the backward
+    /// seek as a timeline discontinuity.
+    private func discardPregateScanState() {
+        for entry in pregateAudioBuffer {
+            var pkt: UnsafeMutablePointer<AVPacket>? = entry.0
+            trackedPacketFree(&pkt)
+        }
+        pregateAudioBuffer.removeAll()
+        pregateAudioBufferBytes = 0
+        pregateAudioReplaySorted = false
+        pregateAudioOverflowLogged = false
+        pregateVideoDropCount = 0
+        pregateAudioDropCount = 0
+        lastPregateVideoLog = 0
+        lastPregateAudioLog = 0
+        pregateWaitStart = nil
+        firstSeenVideoSourceDts = Int64.min
+        firstSeenAudioSourceDts = Int64.min
+        lastVideoSourceDts = Int64.min
+        lastAudioSourceDts = Int64.min
+        freeMergeLookaheads()
+        packetCounterLock.lock()
+        _lastPregateDroppedKeyframePts = Int64.min
+        packetCounterLock.unlock()
+    }
+
     var muxerLifetimeFragmentBytes: Int {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -623,6 +945,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Fires at live program boundary with updated videoShiftPts and seamOutputSeconds (AVPlayer clock position of the seam).
     /// Distinct from onVideoShiftKnown: the new shift is at the producer edge, AVPlayer renders it buffer+holdback later.
+    /// #368: also fires at a sequential chunk-seam rebase too; the source-PTS consumers (A53 caption tap,
+    /// subtitle mapping) need the playlist axis moved the same way there.
     var onLiveTimelineRebase: (@Sendable (_ shiftPts: Int64, _ seamOutputSeconds: Double) -> Void)?
 
     enum PumpExitReason: Sendable, CustomStringConvertible {
@@ -737,25 +1061,87 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     private var hdr10PlusDetected = false
 
-    /// Replay-from-start check: backward jump + lands near first-seen dts + recent unplanned reconnect = server replay.
+    /// The two shapes a source restart reaches the producer in. Both mean the same thing (the
+    /// origin restarted its stream and is re-sending content this session has already played) and
+    /// both end the pump for a host retune; they differ only in how the timestamps arrive.
+    enum SourceRestartShape: Equatable {
+        /// Raw dts jumped BACKWARD to near where this session first joined: the server replayed
+        /// from its beginning on a connection we had just rebuilt.
+        case rewind
+        /// The source renumbered its 33-bit clock from zero mid-connection. FFmpeg reads that as a
+        /// wrap and adds 2^33, so it arrives as a large FORWARD jump whose wrap-corrected raw value
+        /// sits at the start of the axis (#405).
+        case axisReset
+    }
+
+    /// Pure classifier for both shapes, testable without a demuxer.
+    ///
+    /// #405: the old check opened with `jumpTicks < 0` and so could only ever see the rewind. The
+    /// field trace was the other shape: `srcDts=8589934592` (2^33 exactly, i.e. a raw dts of 0),
+    /// `jumpTicks=+8487014192`, eleven seconds of already-played content re-sent behind an
+    /// EXT-X-DISCONTINUITY while the viewer watched them twice.
+    ///
+    /// The anchor differs per shape and that matters: the rewind lands near `firstSeenDts` because
+    /// the server restarted the PROGRAM, but an axis reset lands near ZERO regardless of where this
+    /// session joined the ring. In the field trace those are 1121 s apart (`oldShift=100915200`),
+    /// so testing an axis reset against `firstSeenDts` would have missed it.
+    ///
+    /// The axis reset is live-only. A sequential origin's archive chunks legitimately open their
+    /// own axis at zero (#368), and reading that as a replay would end a healthy pump.
+    static func sourceRestartShape(newDts: Int64,
+                                   jumpTicks: Int64,
+                                   firstSeenDts: Int64,
+                                   tbSeconds: Double,
+                                   isLive: Bool) -> SourceRestartShape? {
+        guard firstSeenDts != Int64.min, tbSeconds > 0 else { return nil }
+        let windowTicks = Int64(Self.sourceReplayStartWindowSeconds / tbSeconds)
+        if jumpTicks < 0 {
+            return newDts <= firstSeenDts + windowTicks ? .rewind : nil
+        }
+        guard isLive, newDts >= Self.mpegTSWrapTicks else { return nil }
+        return newDts % Self.mpegTSWrapTicks <= windowTicks ? .axisReset : nil
+    }
+
+    /// Replay-from-start check. The rewind additionally requires a recent unplanned reconnect: on
+    /// that shape the discriminator against an ordinary programme boundary is that we had just
+    /// rebuilt the connection. The axis reset carries its own discriminator and must NOT require
+    /// one, because the origin renumbers on the connection it already holds (field trace: `gen=1->1`,
+    /// `reconnects=0`); a programme boundary inside one transport stream keeps its PCR axis running,
+    /// and a genuine 33-bit wrap after ~26.5 h is a continuous correction, not a jump over the
+    /// discontinuity threshold.
     private func isSourceReplay(newDts: Int64,
                                 jumpTicks: Int64,
                                 firstSeenDts: Int64,
                                 tbSeconds: Double,
                                 stream: String) -> Bool {
-        guard jumpTicks < 0, firstSeenDts != Int64.min, tbSeconds > 0 else { return false }
-        guard let reconnectAt = demuxer.lastUnplannedSourceReconnectAt,
-              Date().timeIntervalSince(reconnectAt) < Self.sourceReplayReconnectWindowSeconds
+        guard let shape = Self.sourceRestartShape(newDts: newDts,
+                                                  jumpTicks: jumpTicks,
+                                                  firstSeenDts: firstSeenDts,
+                                                  tbSeconds: tbSeconds,
+                                                  isLive: isLive)
         else { return false }
-        let windowTicks = Int64(Self.sourceReplayStartWindowSeconds / tbSeconds)
-        guard newDts <= firstSeenDts + windowTicks else { return false }
-        EngineLog.emit(
-            "[HLSSegmentProducer] live source REPLAY detected on \(stream): "
-            + "srcDts=\(newDts) firstSeenDts=\(firstSeenDts) jumpTicks=\(jumpTicks) "
-            + "reconnect \(String(format: "%.1f", Date().timeIntervalSince(reconnectAt)))s ago; "
-            + "server restarted the stream from its beginning, exiting pump for host retune",
-            category: .session
-        )
+        switch shape {
+        case .rewind:
+            guard let reconnectAt = demuxer.lastUnplannedSourceReconnectAt,
+                  Date().timeIntervalSince(reconnectAt) < Self.sourceReplayReconnectWindowSeconds
+            else { return false }
+            EngineLog.emit(
+                "[HLSSegmentProducer] live source REPLAY detected on \(stream): "
+                + "srcDts=\(newDts) firstSeenDts=\(firstSeenDts) jumpTicks=\(jumpTicks) "
+                + "reconnect \(String(format: "%.1f", Date().timeIntervalSince(reconnectAt)))s ago; "
+                + "server restarted the stream from its beginning, exiting pump for host retune",
+                category: .session
+            )
+        case .axisReset:
+            EngineLog.emit(
+                "[HLSSegmentProducer] live source AXIS RESET detected on \(stream): "
+                + "srcDts=\(newDts) (wrap-corrected raw=\(newDts % Self.mpegTSWrapTicks)) "
+                + "firstSeenDts=\(firstSeenDts) jumpTicks=+\(jumpTicks); "
+                + "source renumbered its 33-bit clock from zero and is re-sending content already "
+                + "played, exiting pump for host retune",
+                category: .session
+            )
+        }
         return true
     }
 
@@ -773,6 +1159,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         videoFallbackDurationPts: Int64,
         audioFallbackDurationPts: Int64 = 0,
         restartTargetVideoPts: Int64 = Int64.min,
+        boundaryClaimsRandomAccess: Bool = false,
         closedCaptionStreamIndex: Int32 = -1,
         subtitleTapStreamIndices: Set<Int32> = [],
         subtitlePacketStreamIndices: Set<Int32> = [],
@@ -781,15 +1168,20 @@ final class HLSSegmentProducer: @unchecked Sendable {
         segmentBoundaries: [Int64],
         planAnchorVideoPts: Int64 = 0,
         isLive: Bool = false,
+        foldsSequentialTimeline: Bool = false,
         packedSideAudioStartPts: Int64? = nil,
         packedSideAudioFallbackDurationPts: Int64 = 0,
         bufferAheadSegments: Int = 10,
         prefetchDiskBudgetBytes: Int = 0,
         audioMoovPrimeFrame: [UInt8]? = nil,
+        audioMoovPrimeKnownUnobtainable: Bool = false,
         epoch: UInt64 = 0
     ) throws {
         self.epoch = epoch
         self.audioMoovPrimeFrame = audioMoovPrimeFrame
+        self.audioMoovPrimeKnownUnobtainable = audioMoovPrimeKnownUnobtainable
+        self.capturesAudioPrimeFrames =
+            audio.map { MP4SegmentMuxer.audioNeedsParsedPacketForMoov($0.codecpar.pointee.codec_id) } ?? false
         self.bufferAheadSegments = bufferAheadSegments
         self.prefetchDiskBudgetBytes = prefetchDiskBudgetBytes
         self.demuxer = demuxer
@@ -811,7 +1203,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
         case AV_CODEC_ID_HEVC: a53CodecKind = .hevc
         default: a53CodecKind = nil
         }
-        a53NALFraming = A53SEIParser.nalFraming(
+        // #365: the measured framing wins when the session has one. Deriving it from the extradata is
+        // a guess that only holds while both ends agree, and a source where they disagree is exactly
+        // the one whose packets nobody can walk.
+        a53NALFraming = video.nalFramingOverride ?? A53SEIParser.nalFraming(
             codec: a53CodecKind ?? .h264,
             extradata: video.codecpar.pointee.extradata.map { UnsafePointer($0) },
             size: Int(video.codecpar.pointee.extradata_size))
@@ -833,10 +1228,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
             baseIndex: baseIndex
         )
         self.isLive = isLive
+        self.foldsSequentialTimeline = foldsSequentialTimeline
         self.liveCurrentSegmentIndex = baseIndex
         self.videoFallbackDurationPts = videoFallbackDurationPts
         self.audioFallbackDurationPts = audioFallbackDurationPts
         self.restartTargetVideoPts = restartTargetVideoPts
+        self.boundaryClaimsRandomAccess = boundaryClaimsRandomAccess
+        self.effectiveGateTargetPts = restartTargetVideoPts
+        self.gateProvenEmptyFromPts = restartTargetVideoPts
         // Audio target set dynamically once video gate opens (rescaled to audio TB).
         self.restartTargetAudioDts = Int64.min
         // Audio always waits for video: some MKV remuxes (Bluey BD) have a non-IDR first packet;
@@ -925,6 +1324,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
             pendingDiscontinuityFlag = false
         }
         return liveCurrentSegmentIndex
+    }
+
+    /// One stamp for both readers of "a live segment was finalized just now": the field the pump
+    /// reads on its way past, and the watchdog window a timer evaluates (AE#406).
+    private func stampLiveSegmentFinalize() {
+        let now = Date()
+        lastLiveSegmentFinalizeAt = now
+        noCutWatchdog?.noteFinalize(at: now)
     }
 
     private var sourceVideoTbSeconds: Double {
@@ -1160,6 +1567,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // #240: a parked pump is not using the link.
         sideReaderLinkGate?.videoFetchEnded()
         defer { sideReaderLinkGate?.videoFetchBegan() }
+        // AE#406: nor is it reading. Inline, the watchdog could not run here at all; on a timer it
+        // must not count a park as starvation, or a consumer that stopped polling would be reported
+        // as a source that stopped delivering. The window re-anchors when the park releases.
+        noCutWatchdog?.setReading(false, at: Date())
+        defer { noCutWatchdog?.setReading(true, at: Date()) }
         var parked = 0
         while !checkShouldStop() {
             if cache.count < Self.liveResidentSegmentCap {
@@ -1187,17 +1599,28 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// prefetch is the session retention budget, which `pruneOutsideWindow` cannot enforce because it
     /// never evicts the hard window. Parks the pump while the race-ahead has filled that budget AND the
     /// consumer still has a safe lead, so the footprint tracks the budget instead of the source length.
-    /// Deliberately has no wedge breaker: the park only ever holds with `PrefetchDiskBudget
+    /// Carries no wedge breaker of its own: the park only ever holds with `PrefetchDiskBudget
     /// .minAheadSegments` of produced content ahead of the consumer, and the extras eviction that
-    /// follows the advancing playhead releases it. Returns true on release, false when stop was
-    /// requested.
-    private func awaitPrefetchDiskBudgetRelease(head: Int, context: String) -> Bool {
+    /// follows the advancing playhead releases it. That rests on the advance park having caught a
+    /// consumer that stopped advancing first, so `detectWedge` (#369: the advance park was skipped
+    /// because its release target sat beyond the sequential playlist's frontier) arms the same #65
+    /// detector here. Its cadence matches: this loop polls once a second, like the advance park.
+    /// Returns true on release, false when stop was requested.
+    private func awaitPrefetchDiskBudgetRelease(head: Int, context: String,
+                                                detectWedge: Bool = false) -> Bool {
         guard prefetchDiskBudgetBytes > 0 else { return true }
         // #240: same release as the backpressure park; a parked pump is not using the link.
         sideReaderLinkGate?.videoFetchEnded()
         defer { sideReaderLinkGate?.videoFetchBegan() }
         var parked = 0
         var nextLogAt = Self.prefetchDiskParkLogThresholdSeconds
+        var wedgeDetector = detectWedge && !isLive
+            ? BackpressureWedgeDetector(
+                breakThresholdSeconds: Self.backpressureWedgeBreakThresholdSeconds,
+                fastBreakThresholdSeconds: Self.backpressureWedgeFastBreakThresholdSeconds,
+                initialTarget: cache.targetIndex,
+                initialRenderedPosition: playbackPositionProvider?())
+            : nil
         while !checkShouldStop() {
             if cache.awaitPrefetchDiskHeadroom(head: head,
                                                budgetBytes: prefetchDiskBudgetBytes,
@@ -1222,6 +1645,22 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     + "(opt-in prefetch full; resumes as playback advances)",
                     category: .session
                 )
+            }
+            if wedgeDetector != nil,
+               wedgeDetector!.observe(currentTarget: cache.targetIndex,
+                                      wantsToPlay: wantsToPlayProvider?() ?? true,
+                                      renderedPosition: playbackPositionProvider?(),
+                                      hasStartedRendering: hasStartedRenderingProvider?() ?? true) {
+                markBackpressureWedgeBroken()
+                EngineLog.emit(
+                    "[HLSSegmentProducer] #369 disk park WEDGE BROKEN (\(context)) head=\(head) "
+                    + "cacheTarget=\(cache.targetIndex) parked=\(parked)s"
+                    + (wedgeDetector!.lastTripFast ? " (fast path: fetch target + rendered clock both frozen)" : "")
+                    + "; the advance park was skipped, so this park was the last hold. "
+                    + "Exiting pump for host re-anchor on AVPlayer position",
+                    category: .session
+                )
+                return false
             }
         }
         return false
@@ -1320,7 +1759,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 // Floored at 8s (the historical 2 x 4s value): a sub-second fastZap cut target (AE#195)
                 // must not shrink the cap below typical TS A/V interleave skew.
                 maxBufferedFragmentSeconds: max(8.0, 2 * targetSegmentDurationSeconds),
-                // AE#222: only set on a session that already proved its first segment carries no audio.
+                // AE#222 + mid-session rotation: the last frame a muxer accepted, or the host's
+                // construction-time prime while no muxer has accepted one yet.
                 audioMoovPrimeFrame: audioMoovPrimeFrame,
                 onInitCaptured: { [weak self] initBytes in
                     guard let self = self else { return }
@@ -1389,56 +1829,155 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// leaves the host's fallbacks in charge instead of stalling the session on an unbounded read.
     private func scanForAudioMoovPrimeFrame() -> [UInt8]? {
         guard let audio = audioConfig, audio.bridge == nil, sideAudioDemuxer == nil else { return nil }
-        let deadline = Date().addingTimeInterval(Self.moovPrimeScanTimeoutSeconds)
+        // AE#366: a previous producer of this session already looked everywhere it can look. Paying
+        // the scan plus the hunt again on every revive attempt buys the same answer for a few hundred
+        // MiB of reads, which on a remote source is minutes of black screen before the host is told.
+        guard !audioMoovPrimeKnownUnobtainable else {
+            EngineLog.emit(
+                "[HLSSegmentProducer] AE#366 skipping the moov-prime search: this session already "
+                + "searched the whole source for an audio frame and found none",
+                category: .session
+            )
+            markAudioMoovPrimeUnobtainable()
+            return nil
+        }
+        let result = readForwardForAudioFrame(
+            streamIndex: audio.sourceStreamIndex,
+            byteCap: Self.moovPrimeScanByteCap,
+            deadline: Date().addingTimeInterval(Self.moovPrimeScanTimeoutSeconds),
+            label: "AE#222 prime scan"
+        )
+        if let frame = result.frame { return frame }
+        guard result.mayRetryElsewhere else { return nil }
+        return huntAudioMoovPrimeFrameBySeeking(streamIndex: audio.sourceStreamIndex)
+    }
+
+    /// AE#366: the forward scan assumes the audio is a few seconds behind the video in FILE order.
+    /// That holds for the #222 shape and fails completely for a track that is sparsely interleaved or
+    /// muxed in bulk somewhere else: the first packet of a legacy dub can sit hundreds of MiB in, and
+    /// no byte budget rescues that. Worse, the budget is a byte budget, so what it buys shrinks as the
+    /// bitrate grows: 128 MiB is five minutes of a 3 Mbps encode and ten seconds of a 97 Mbps UHD one.
+    ///
+    /// The frame does not have to be the FIRST one. AC-3 and E-AC-3 are one complete syncframe per
+    /// packet and movenc's `handle_eac3` builds the whole sample entry from whichever frame it gets
+    /// (AE#340), and the prime frame's timestamp is discarded anyway (the muxer truncates the prime
+    /// fragment and re-arms `frag_discont`). So instead of reading further and further forward, seek
+    /// to a handful of positions and take any frame the track yields there.
+    ///
+    /// The order is picked for the two shapes that produce this failure: a track present throughout
+    /// with wide gaps (the midpoint finds it immediately) and a track muxed in bulk near the end (the
+    /// 90 % probe does). Nothing in the container says which one it is: measured on a fixture whose
+    /// first audio packet sits at 211 MiB, `AVStream.start_time` for that track still reads 0.
+    /// Probe positions in seconds, midpoint first. Empty for a source whose duration is unknown or
+    /// too short to have anywhere else to look, which is also every live source.
+    static func moovPrimeHuntPositions(durationSeconds: Double) -> [Double] {
+        guard durationSeconds.isFinite, durationSeconds > 1 else { return [] }
+        return moovPrimeHuntFractions.map { durationSeconds * $0 }
+    }
+
+    private func huntAudioMoovPrimeFrameBySeeking(streamIndex: Int32) -> [UInt8]? {
+        // Live is forward-only: a seek would abandon the join point, and a live source that has not
+        // produced an audio packet yet will produce one on its own.
+        guard !isLive else { return nil }
+        let positions = Self.moovPrimeHuntPositions(durationSeconds: demuxer.duration)
+        guard !positions.isEmpty else { return nil }
+        let deadline = Date().addingTimeInterval(Self.moovPrimeHuntTimeoutSeconds)
+
+        for target in positions {
+            if checkShouldStop() || Date() > deadline { break }
+            guard demuxer.seek(to: target) else {
+                EngineLog.emit(
+                    "[HLSSegmentProducer] AE#366 prime hunt: seek to "
+                    + "\(String(format: "%.1f", target))s failed; source is not seekable, giving up",
+                    category: .session
+                )
+                markAudioMoovPrimeUnobtainable()
+                return nil
+            }
+            let result = readForwardForAudioFrame(
+                streamIndex: streamIndex,
+                byteCap: Self.moovPrimeHuntProbeByteCap,
+                deadline: deadline,
+                label: "AE#366 prime hunt at \(String(format: "%.1f", target))s"
+            )
+            if let frame = result.frame { return frame }
+            if !result.mayRetryElsewhere { return nil }
+        }
+        EngineLog.emit(
+            "[HLSSegmentProducer] AE#366 prime hunt: no audio packet at any probe position; "
+            + "the selected track cannot prime the moov in this session",
+            category: .session
+        )
+        markAudioMoovPrimeUnobtainable()
+        return nil
+    }
+
+    /// Records the structural verdict. Deliberately NOT set when a read threw or the pump was asked
+    /// to stop: those say nothing about the track, and treating them as final would turn a transient
+    /// I/O hiccup into a dead session.
+    private func markAudioMoovPrimeUnobtainable() {
+        stateLock.lock()
+        _audioMoovPrimeUnobtainable = true
+        stateLock.unlock()
+    }
+
+    /// One bounded forward read for a packet on `streamIndex`, copying its bytes.
+    ///
+    /// `mayRetryElsewhere` is false when the read itself failed or the caller was told to stop: those
+    /// are reasons to abandon the hunt, unlike "this region carries no audio", which is a reason to
+    /// look somewhere else.
+    private func readForwardForAudioFrame(
+        streamIndex: Int32, byteCap: Int, deadline: Date, label: String
+    ) -> (frame: [UInt8]?, mayRetryElsewhere: Bool) {
         var bytesRead = 0
         var packetsRead = 0
 
         while true {
-            if checkShouldStop() { return nil }
-            if bytesRead >= Self.moovPrimeScanByteCap || Date() > deadline {
+            if checkShouldStop() { return (nil, false) }
+            if bytesRead >= byteCap || Date() > deadline {
                 EngineLog.emit(
-                    "[HLSSegmentProducer] AE#222 prime scan gave up after \(packetsRead) packet(s) / "
+                    "[HLSSegmentProducer] \(label) gave up after \(packetsRead) packet(s) / "
                     + "\(bytesRead / (1024 * 1024)) MiB without an audio packet",
                     category: .session
                 )
-                return nil
+                return (nil, true)
             }
             let pkt: UnsafeMutablePointer<AVPacket>?
             do {
                 pkt = try demuxer.readPacket()
             } catch {
                 EngineLog.emit(
-                    "[HLSSegmentProducer] AE#222 prime scan read failed: \(error)",
+                    "[HLSSegmentProducer] \(label) read failed: \(error)",
                     category: .session
                 )
-                return nil
+                return (nil, false)
             }
             guard let packet = pkt else {
                 EngineLog.emit(
-                    "[HLSSegmentProducer] AE#222 prime scan hit EOF after \(packetsRead) packet(s) "
+                    "[HLSSegmentProducer] \(label) hit EOF after \(packetsRead) packet(s) "
                     + "without an audio packet",
                     category: .session
                 )
-                return nil
+                return (nil, true)
             }
             var owned: UnsafeMutablePointer<AVPacket>? = packet
             defer { trackedPacketFree(&owned) }
             packetsRead += 1
             bytesRead += Int(max(packet.pointee.size, 0))
 
-            guard packet.pointee.stream_index == audio.sourceStreamIndex,
+            guard packet.pointee.stream_index == streamIndex,
                   packet.pointee.size > 0,
                   let data = packet.pointee.data
             else { continue }
 
             let frame = [UInt8](UnsafeBufferPointer(start: data, count: Int(packet.pointee.size)))
             EngineLog.emit(
-                "[HLSSegmentProducer] AE#222 prime scan captured a \(frame.count) B audio frame after "
+                "[HLSSegmentProducer] \(label) captured a \(frame.count) B audio frame after "
                 + "\(packetsRead) packet(s) / \(bytesRead / (1024 * 1024)) MiB "
                 + "(srcDts=\(packet.pointee.dts))",
                 category: .session
             )
-            return frame
+            return (frame, true)
         }
     }
 
@@ -1460,6 +1999,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
             if isLive {
                 reportLiveSegmentFinalized(index: currentMuxerSegmentIndex,
                                            nextIndex: newIdx)
+            } else if onSequentialSegmentFinalized != nil {
+                reportSequentialSegmentFinalized(index: currentMuxerSegmentIndex, isFinal: false)
             }
             // Cut succeeded but muxer failed to open the next staging fd: silently discards every subsequent byte.
             if muxer.isWedged {
@@ -1476,11 +2017,26 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // order). Nothing was written, so the pump exits to let the host rebuild with a prime frame; the
             // scan for that frame happens on the way out.
             cutDeferredAwaitingAudioSampleEntry = true
-            EngineLog.emit(
-                "[HLSSegmentProducer] AE#222 seg-\(currentMuxerSegmentIndex).m4s cut deferred: audio sample "
-                + "entry needs a parsed packet and none has been muxed; scanning forward for a prime frame",
-                category: .session
-            )
+            // AE#396: the two ways to arrive here are not the same defect and must not read the same.
+            // Stream-copy audio is missing a SOURCE packet, which the prime scan goes looking for. A
+            // bridged session's muxed frames come from the encoder, so there is nothing in the source
+            // to scan for and `scanForAudioMoovPrimeFrame` returns without looking: announcing a scan
+            // there described an action that never happened, on the one path where the interesting
+            // question ("why has the bridge emitted nothing?") had no line at all.
+            if let bridge = audioConfig?.bridge {
+                EngineLog.emit(
+                    "[HLSSegmentProducer] AE#396 seg-\(currentMuxerSegmentIndex).m4s cut deferred: the "
+                    + "audio sample entry is built from a BRIDGED packet and the bridge has muxed none. "
+                    + "Bridge: \(bridge.feedStats.summary)",
+                    category: .session
+                )
+            } else {
+                EngineLog.emit(
+                    "[HLSSegmentProducer] AE#222 seg-\(currentMuxerSegmentIndex).m4s cut deferred: audio sample "
+                    + "entry needs a parsed packet and none has been muxed; scanning forward for a prime frame",
+                    category: .session
+                )
+            }
             return nil
         case .failed:
             // Failed cut: muxer has no open staging fd, every byte is silently discarded. Fatal.
@@ -1490,6 +2046,26 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 category: .session
             )
             return nil
+        }
+        // #358: the cut jumped over plan indices, so no keyframe reached their boundaries and no
+        // segment will ever open there. The VOD playlist still offers them, which is what turns the
+        // gap into a consumer that waits forever, so record them for the wedge handler.
+        if !isLive, newIdx > currentMuxerSegmentIndex + 1 {
+            let folded = (currentMuxerSegmentIndex + 1)..<newIdx
+            cache.noteFolded(folded)
+            if folded.count > SegmentCache.maxFoldRunLength {
+                // #369: a leap this wide is not a long GOP, a timeline jump escaped the rebase.
+                EngineLog.emit(
+                    "[HLSSegmentProducer] #369 cut leap of \(folded.count) plan indices "
+                    + "(discontinuity-scale; a timeline jump escaped the rebase)",
+                    category: .session
+                )
+            }
+            EngineLog.emit(
+                "[HLSSegmentProducer] #358 plan indices \(folded.lowerBound)...\(folded.upperBound - 1) "
+                + "folded into seg-\(newIdx) (no IRAP reached their boundary)",
+                category: .session
+            )
         }
         currentMuxerSegmentIndex = newIdx
         if isLive {
@@ -1502,13 +2078,70 @@ final class HLSSegmentProducer: @unchecked Sendable {
             if !awaitLiveWindowHeadroom(head: newIdx) { return nil }
         } else {
             let backpressureTarget = newIdx - bufferAheadSegments
-            if !awaitBackpressureRelease(target: backpressureTarget, head: newIdx, context: "advance") { return nil }
-            if !awaitPrefetchDiskBudgetRelease(head: newIdx, context: "advance") { return nil }
+            let parkSkipped = onSequentialSegmentFinalized != nil
+                && Self.sequentialParkWouldSelfDeadlock(target: backpressureTarget,
+                                                        highestAdvertised: seqHighestAdvertisedIndex)
+            if parkSkipped {
+                // #369: skip the self-deadlocking park; the disk budget below stays the resource
+                // bound, and normal parking resumes as soon as the frontier catches back up.
+                if !loggedSequentialParkSkip {
+                    loggedSequentialParkSkip = true
+                    EngineLog.emit(
+                        "[HLSSegmentProducer] #369 backpressure park skipped: "
+                        + "target=\(backpressureTarget) is beyond the advertisable "
+                        + "frontier=\(seqHighestAdvertisedIndex); the frontier only advances "
+                        + "while this pump runs",
+                        category: .session
+                    )
+                }
+            } else if !awaitBackpressureRelease(target: backpressureTarget, head: newIdx, context: "advance") {
+                return nil
+            }
+            // #369 follow-up: a skipped advance park hands the only remaining hold to the disk park,
+            // whose "no wedge breaker needed" rests on the advance park having caught a frozen
+            // consumer first. Carry the detector across, or the pump races to the budget and then
+            // parks there forever on a consumer that will never move again.
+            if !awaitPrefetchDiskBudgetRelease(head: newIdx, context: "advance",
+                                               detectWedge: parkSkipped) { return nil }
         }
         if checkShouldStop() { return nil }
 
         return muxer
     }
+
+    /// Sequential-VOD duration became known (next segment's start recorded at the ledger).
+    /// Reports immediately when the segment is already captured; otherwise parks until the
+    /// capture side arrives.
+    private func noteSequentialDurationKnown(index: Int, duration: Double) {
+        if seqCapturedAwaitingDuration.remove(index) != nil {
+            emitSequentialReport(index: index, duration: duration)
+        } else {
+            seqDurationAwaitingCapture[index] = duration
+        }
+    }
+
+    /// Sequential-VOD capture side of the pairing. `isFinal` (EOF finalize) reports with the cut
+    /// target when no next ledger entry will ever supply the real duration - one estimated tail
+    /// EXTINF beats a playlist that never completes.
+    private func reportSequentialSegmentFinalized(index: Int, isFinal: Bool) {
+        if let dur = seqDurationAwaitingCapture.removeValue(forKey: index) {
+            emitSequentialReport(index: index, duration: dur)
+        } else if isFinal {
+            let dur: Double
+            if let start = vodSegmentStartByIndex[index], lastMuxedItemAxisSeconds > start {
+                dur = lastMuxedItemAxisSeconds - start
+            } else {
+                dur = targetSegmentDurationSeconds
+            }
+            emitSequentialReport(index: index, duration: dur)
+        } else {
+            seqCapturedAwaitingDuration.insert(index)
+        }
+    }
+
+    /// Newest item-axis video segment start muxed (seconds); floors the final segment's EXTINF
+    /// estimate at EOF. Pump-thread only.
+    private var lastMuxedItemAxisSeconds: Double = 0
 
     private func reportLiveSegmentFinalized(index: Int, nextIndex: Int?) {
         guard let startSeconds = liveSegmentStartByIndex[index] else {
@@ -1528,7 +2161,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         let discontinuous = liveSegmentDiscontinuousByIndex[index] ?? false
         liveSegmentStartByIndex.removeValue(forKey: index)
         liveSegmentDiscontinuousByIndex.removeValue(forKey: index)
-        lastLiveSegmentFinalizeAt = Date()
+        stampLiveSegmentFinalize()
         EngineLog.emit(
             "[HLSSegmentProducer] live seg-\(index) finalized: start=\(String(format: "%.3f", startSeconds))s "
             + "dur=\(String(format: "%.3f", duration))s"
@@ -1550,6 +2183,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         byteCount: result.bytesWritten)
             if isLive {
                 reportLiveSegmentFinalized(index: idx, nextIndex: nil)
+            } else if onSequentialSegmentFinalized != nil {
+                reportSequentialSegmentFinalized(index: idx, isFinal: true)
             }
         } else {
             EngineLog.emit(
@@ -1777,6 +2412,68 @@ final class HLSSegmentProducer: @unchecked Sendable {
         trackedPacketFree(&mergeSideLookahead)
     }
 
+    // MARK: - No-cut watchdog (AE#406)
+
+    /// Arm the watchdog and the timer that reads it. Live only: a sequential source finalizes on
+    /// its own plan and has no live edge to fall behind.
+    private func startNoCutWatchdog() {
+        let watchdog = NoCutStallWatchdog(videoTimeBaseSeconds: sourceVideoTbSeconds)
+        if let already = lastLiveSegmentFinalizeAt { watchdog.noteFinalize(at: already) }
+        noCutWatchdog = watchdog
+        let timer = DispatchSource.makeTimerSource(queue: noCutWatchdogQueue)
+        timer.schedule(deadline: .now() + Self.noCutWatchdogTickSeconds,
+                       repeating: Self.noCutWatchdogTickSeconds,
+                       leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in self?.tickNoCutWatchdog(watchdog) }
+        noCutWatchdogTimer = timer
+        timer.resume()
+    }
+
+    private func stopNoCutWatchdog() {
+        noCutWatchdogTimer?.cancel()
+        noCutWatchdogTimer = nil
+    }
+
+    /// One tick, off the read thread. The hold logs and re-arms; the exit logs, latches, and aborts
+    /// the read the pump is parked in, because a cancel flag alone cannot reach a thread inside
+    /// `av_read_frame` (which is what `HLSVideoEngine`'s own teardown already pairs `stop()` with).
+    /// The abort costs nothing this exit was going to keep: `.segmentStall` delegates to a host
+    /// retune, which tears the demuxer down.
+    private func tickNoCutWatchdog(_ watchdog: NoCutStallWatchdog) {
+        guard let decision = watchdog.evaluate(now: Date()) else { return }
+        switch decision {
+        case .holdForSlowDelivery(let w):
+            EngineLog.emit(
+                "[HLSSegmentProducer] slow live delivery hold "
+                + "\(w.consecutiveHolds)/\(Self.liveSlowDeliveryMaxHolds): video PTS "
+                + "+\(String(format: "%.1f", w.videoPtsAdvanceSeconds))s in \(Int(w.stalledFor))s "
+                + "(rate=\(String(format: "%.1f", w.readRate))pkt/s); not a wedge, "
+                + "re-arming watchdog instead of retuning",
+                category: .session
+            )
+        case .exitForRetune(let w):
+            EngineLog.emit(
+                "[HLSSegmentProducer] no-cut stall: no segment finalized for "
+                + "\(Int(w.stalledFor))s (packetsRead=\(w.packetsRead), "
+                + "sinceFinalize=\(w.progress), "
+                + "rate=\(String(format: "%.1f", w.readRate))pkt/s, "
+                + "\(w.isWedge ? "cutter wedge" : "source starvation")); "
+                + "window video=\(w.videoPackets) key=\(w.videoKeyframes) "
+                + "audio=\(w.audioPackets) foreign=\(w.foreignPackets)"
+                + (w.lastForeignStreamIndex >= 0
+                    ? " lastForeignIdx=\(w.lastForeignStreamIndex)" : "")
+                + (w.videoPtsAdvanceSeconds >= 0
+                    ? " videoPtsAdvance=\(String(format: "%.1f", w.videoPtsAdvanceSeconds))s" : "")
+                + (w.consecutiveHolds > 0
+                    ? " holdsExhausted=\(w.consecutiveHolds)" : "")
+                + "; aborting the source read and exiting for host retune",
+                category: .session
+            )
+            demuxer.markClosed()
+            sideAudioDemuxer?.markClosed()
+        }
+    }
+
     // MARK: - Pump
 
     private func runPumpLoop() {
@@ -1802,18 +2499,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
         var packetsRead = 0
         var lastError: Int32 = 0
         var exitReason: PumpExitReason = .eof
-        var packetsReadAtLastFinalize = 0
-        var lastFinalizeSeen: Date? = lastLiveSegmentFinalizeAt
-        var videoPktsSinceFinalize = 0
-        var audioPktsSinceFinalize = 0
-        var videoKeyframesSinceFinalize = 0
-        var foreignPktsSinceFinalize = 0
-        var lastForeignStreamIndexSinceFinalize: Int32 = -1
-        var firstVideoPtsSinceFinalize: Int64 = Int64.min
-        var lastVideoPtsSinceFinalize: Int64 = Int64.min
-        // #177 slow-delivery holds: a hold re-arms the watchdog window without a finalize.
-        var noCutHoldRearmedAt: Date? = nil
-        var consecutiveNoCutHolds = 0
+        // AE#406: the no-cut window used to live in this loop's locals, which is what tied the
+        // decision to the read the loop is parked in. It lives in the watchdog now, and a timer
+        // reads it; this loop only reports what it read and observes the verdict.
+        if isLive { startNoCutWatchdog() }
+        defer { stopNoCutWatchdog() }
         var vodLedgerLastRoutedSeg = Int.min  // #65 ledger: last VOD segment index logged at the routing site
 
         do {
@@ -1826,77 +2516,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     break readLoop
                 }
 
-                if lastLiveSegmentFinalizeAt != lastFinalizeSeen {
-                    lastFinalizeSeen = lastLiveSegmentFinalizeAt
-                    packetsReadAtLastFinalize = packetsRead
-                    videoPktsSinceFinalize = 0
-                    audioPktsSinceFinalize = 0
-                    videoKeyframesSinceFinalize = 0
-                    foreignPktsSinceFinalize = 0
-                    lastForeignStreamIndexSinceFinalize = -1
-                    firstVideoPtsSinceFinalize = Int64.min
-                    lastVideoPtsSinceFinalize = Int64.min
-                    noCutHoldRearmedAt = nil
-                    consecutiveNoCutHolds = 0
-                }
-                if isLive, let lastFinalize = lastLiveSegmentFinalizeAt {
-                    // #177: a hold re-arms the window; the watchdog measures from the later anchor.
-                    let stalledFor = Date().timeIntervalSince(noCutHoldRearmedAt ?? lastFinalize)
-                    let progress = packetsRead - packetsReadAtLastFinalize
-                    let readRate = stalledFor > 0 ? Double(progress) / stalledFor : 0
-                    let ptsAdvance = (lastVideoPtsSinceFinalize != Int64.min
-                        && firstVideoPtsSinceFinalize != Int64.min && sourceVideoTbSeconds > 0)
-                        ? Double(lastVideoPtsSinceFinalize - firstVideoPtsSinceFinalize) * sourceVideoTbSeconds
-                        : -1
-                    switch Self.noCutStallAction(
-                        stalledFor: stalledFor,
-                        readRate: readRate,
-                        videoPtsAdvanceSeconds: ptsAdvance,
-                        consecutiveHolds: consecutiveNoCutHolds
-                    ) {
-                    case .keepReading:
-                        break
-                    case .holdForSlowDelivery:
-                        consecutiveNoCutHolds += 1
-                        EngineLog.emit(
-                            "[HLSSegmentProducer] slow live delivery hold "
-                            + "\(consecutiveNoCutHolds)/\(Self.liveSlowDeliveryMaxHolds): video PTS "
-                            + "+\(String(format: "%.1f", ptsAdvance))s in \(Int(stalledFor))s "
-                            + "(rate=\(String(format: "%.1f", readRate))pkt/s); not a wedge, "
-                            + "re-arming watchdog instead of retuning",
-                            category: .session
-                        )
-                        noCutHoldRearmedAt = Date()
-                        packetsReadAtLastFinalize = packetsRead
-                        videoPktsSinceFinalize = 0
-                        audioPktsSinceFinalize = 0
-                        videoKeyframesSinceFinalize = 0
-                        foreignPktsSinceFinalize = 0
-                        lastForeignStreamIndexSinceFinalize = -1
-                        firstVideoPtsSinceFinalize = Int64.min
-                        lastVideoPtsSinceFinalize = Int64.min
-                    case .exitForRetune:
-                        let isWedge = readRate >= Self.liveWedgeProgressRateThreshold
-                        EngineLog.emit(
-                            "[HLSSegmentProducer] no-cut stall: no segment finalized for "
-                            + "\(Int(stalledFor))s (packetsRead=\(packetsRead), "
-                            + "sinceFinalize=\(progress), "
-                            + "rate=\(String(format: "%.1f", readRate))pkt/s, "
-                            + "\(isWedge ? "cutter wedge" : "source starvation")); "
-                            + "window video=\(videoPktsSinceFinalize) key=\(videoKeyframesSinceFinalize) "
-                            + "audio=\(audioPktsSinceFinalize) foreign=\(foreignPktsSinceFinalize)"
-                            + (lastForeignStreamIndexSinceFinalize >= 0
-                                ? " lastForeignIdx=\(lastForeignStreamIndexSinceFinalize)" : "")
-                            + (ptsAdvance >= 0
-                                ? " videoPtsAdvance=\(String(format: "%.1f", ptsAdvance))s" : "")
-                            + (consecutiveNoCutHolds > 0
-                                ? " holdsExhausted=\(consecutiveNoCutHolds)" : "")
-                            + "; exiting for host retune",
-                            category: .session
-                        )
-                        exitReason = .segmentStall
-                        break readLoop
-                    }
+                if noCutWatchdog?.hasLatchedExit == true {
+                    exitReason = .segmentStall
+                    break readLoop
                 }
 
                 let packet: UnsafeMutablePointer<AVPacket>
@@ -1920,6 +2542,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     packet = read.packet
                     origin = read.origin
                     packetsRead += 1
+                    noCutWatchdog?.notePacketRead()
                 }
                 var pktPtr: UnsafeMutablePointer<AVPacket>? = packet
                 defer { trackedPacketFree(&pktPtr) }
@@ -1984,7 +2607,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     pendingAdVideoConfig = adConfig
                     activeMuxerVideoExtradata = adConfig.extradata  // #133 follow-up: rebaseline for same-PID PS-change detection
                     convertP7Active = false  // ad creatives are H.264
-                    if lastLiveSegmentFinalizeAt != nil { lastLiveSegmentFinalizeAt = Date() }
+                    if lastLiveSegmentFinalizeAt != nil { stampLiveSegmentFinalize() }
                     // pendingDiscontinuityFlag / pendingForceCutFlag set by the rebase below.
                 }
 
@@ -2073,10 +2696,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         category: .session
                     )
                 }
-                // Live timeline rebase: a program boundary resets source dts to a small value.
-                // Per-frame monotonic gate would bump to lastValid+1, exceed reset pts, and DROP every subsequent packet.
-                // Correct repair: rebase OUTPUT dts to one frame past last output; add #EXT-X-DISCONTINUITY at seam.
-                if isLive, isVideoPkt, lastVideoSourceDts != Int64.min,
+                // Timeline rebase: a live program boundary (or, #368, a sequential-origin archive
+                // chunk seam) resets source dts to a distant value. Per-frame monotonic gate would
+                // bump to lastValid+1, exceed reset pts, and DROP every subsequent packet.
+                // Correct repair: rebase OUTPUT dts to one frame past last output; live additionally
+                // adds #EXT-X-DISCONTINUITY at the seam.
+                if rebasesTimelineOnDiscontinuity, isVideoPkt, lastVideoSourceDts != Int64.min,
                    videoShiftPts != Int64.min, packet.pointee.dts != Int64.min {
                     let jumpTicks = packet.pointee.dts - lastVideoSourceDts
                     let thresholdSeconds = jumpTicks < 0
@@ -2094,14 +2719,17 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             exitReason = .sourceReplay
                             break readLoop
                         }
-                        let lastOutputDts = lastVideoSourceDts - videoShiftPts
-                        let continuationDts = lastOutputDts + max(videoFallbackDurationPts, 1)
-                        let newShift = packet.pointee.dts - continuationDts
+                        let (newShift, continuationDts) = Self.rebasedVideoShift(
+                            srcDts: packet.pointee.dts,
+                            lastSrcDts: lastVideoSourceDts,
+                            oldShift: videoShiftPts,
+                            fallbackDurationPts: videoFallbackDurationPts
+                        )
                         EngineLog.emit(
-                            "[HLSSegmentProducer] live video timeline rebase: "
+                            "[HLSSegmentProducer] video timeline rebase (\(isLive ? "live" : "sequential")): "
                             + "jumpTicks=\(jumpTicks) srcDts=\(packet.pointee.dts) "
                             + "lastSrcDts=\(lastVideoSourceDts) oldShift=\(videoShiftPts) "
-                            + "newShift=\(newShift) lastOutDts=\(lastOutputDts)",
+                            + "newShift=\(newShift) continuationDts=\(continuationDts)",
                             category: .session
                         )
                         if packedSideAudioClock != nil {
@@ -2121,8 +2749,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             firstActualVideoPts = packet.pointee.pts
                         }
                         lastRawVideoPts = Int64.min
-                        pendingDiscontinuityFlag = true
-                        pendingForceCutFlag = true
+                        if isLive {
+                            // Live consumers get #EXT-X-DISCONTINUITY plus a forced cut. A sequential
+                            // chunk seam (#368) wants neither: the archive is content-continuous, the
+                            // output timeline stays continuous after the rebase, and the append
+                            // playlist's EXTINF comes from real muxed durations. (Both flags feed
+                            // only the live segment bookkeeping.)
+                            pendingDiscontinuityFlag = true
+                            pendingForceCutFlag = true
+                        }
                         // Hand seam OUTPUT dts (not video shift) to audio: audio derives its own shift from its OWN srcDts,
                         // so differing audio source bases (Pluto amux: audio near 2^33) are absorbed.
                         if let audio = audioConfig {
@@ -2145,7 +2780,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         onLiveTimelineRebase?(newShift, seamOutputSeconds)
                     }
                 }
-                if isLive, isAudioPkt, lastAudioSourceDts != Int64.min,
+                if rebasesTimelineOnDiscontinuity, isAudioPkt, lastAudioSourceDts != Int64.min,
                    audioShiftPts != Int64.min, packet.pointee.dts != Int64.min,
                    let audio = audioConfig {
                     let jumpTicks = packet.pointee.dts - lastAudioSourceDts
@@ -2224,7 +2859,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         }
                         pendingAudioInheritSeamOut = nil
                         EngineLog.emit(
-                            "[HLSSegmentProducer] live audio timeline rebase: "
+                            "[HLSSegmentProducer] audio timeline rebase (\(isLive ? "live" : "sequential")): "
                             + "jumpTicks=\(jumpTicks) srcDts=\(packet.pointee.dts) "
                             + "lastSrcDts=\(lastAudioSourceDts) oldShift=\(audioShiftPts) "
                             + "newShift=\(newShift) "
@@ -2346,22 +2981,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 }
 
                 if isVideoPkt {
-                    videoPktsSinceFinalize += 1
-                    if (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0 {
-                        videoKeyframesSinceFinalize += 1
-                    }
-                    if packet.pointee.pts != Int64.min {
-                        if firstVideoPtsSinceFinalize == Int64.min {
-                            firstVideoPtsSinceFinalize = packet.pointee.pts
-                        }
-                        lastVideoPtsSinceFinalize = packet.pointee.pts
-                    }
+                    noCutWatchdog?.noteVideoPacket(
+                        pts: packet.pointee.pts,
+                        isKeyframe: (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
+                    )
                     if firstSeenVideoSourceDts == Int64.min {
                         firstSeenVideoSourceDts = packet.pointee.dts
                     }
                     lastVideoSourceDts = packet.pointee.dts
                 } else if isAudioPkt {
-                    audioPktsSinceFinalize += 1
+                    noCutWatchdog?.noteAudioPacket()
                     if firstSeenAudioSourceDts == Int64.min {
                         firstSeenAudioSourceDts = packet.pointee.dts
                     }
@@ -2369,8 +2998,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 }
 
                 if !isVideoPkt && !isAudioPkt {
-                    foreignPktsSinceFinalize += 1
-                    lastForeignStreamIndexSinceFinalize = pktStreamIdx
+                    noCutWatchdog?.noteForeignPacket(streamIndex: pktStreamIdx)
                     continue
                 }
 
@@ -2386,7 +3014,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         let isKey = (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
                         let targetSatisfied = Self.videoGateTargetSatisfied(
                             pts: packet.pointee.pts, dts: packet.pointee.dts,
-                            targetPts: restartTargetVideoPts)
+                            targetPts: effectiveGateTargetPts)
                         // #133: on a live H.264 Annex-B mid-stream join, opening on a bare keyframe flag is not
                         // enough. A join packet must carry a decodable IDR access unit (in-band SPS+PPS+IDR);
                         // otherwise the decoder renders references it never received (green frames) or, when the
@@ -2402,6 +3030,23 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                     ? packet.pointee.pts : packet.pointee.dts
                                 if ts != Int64.min { notePregateDroppedKeyframe(pts: ts) }
                             }
+                            // AE#408: the scan has reached ground already known to carry no sync
+                            // sample (the boundary itself on the first pass, the abandoned aim after
+                            // that) on a packet that cannot open a segment, so nothing between the
+                            // current aim and the boundary can cover it. Re-aim now rather than read
+                            // the whole drought to find that out. The comparison is never against the
+                            // current aim: an aim is a probe position and claims nothing, so a non-key
+                            // packet sitting on one is not evidence.
+                            if !isKey, sourceVideoTbSeconds > 0,
+                               Self.boundaryProvenNotRandomAccess(
+                                   droppedPts: packet.pointee.pts != Int64.min
+                                       ? packet.pointee.pts : packet.pointee.dts,
+                                   targetPts: gateProvenEmptyFromPts,
+                                   sawKeyframeBeforeTarget: lastPregateDroppedKeyframePts != Int64.min,
+                                   graceTicks: Int64(Self.boundaryProbeGraceSeconds / sourceVideoTbSeconds)),
+                               reanchorGateBelowBoundary(reason: "no sync sample covers it") {
+                                continue
+                            }
                             pregateVideoDropCount += 1
                             if pregateVideoDropCount == 1 {
                                 pregateWaitStart = Date()
@@ -2415,8 +3060,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                     + "dropped=\(pregateVideoDropCount) "
                                     + "lastDts=\(packet.pointee.dts) lastPts=\(packet.pointee.pts) "
                                     + "isKey=\(isKey) "
-                                    + "target=\(restartTargetVideoPts) "
-                                    + "baseIndex=\(baseIndex)",
+                                    + "target=\(effectiveGateTargetPts)"
+                                    + (effectiveGateTargetPts != restartTargetVideoPts
+                                        ? " (re-aimed from boundary \(restartTargetVideoPts))" : "")
+                                    + " baseIndex=\(baseIndex)",
                                     category: .session
                                 )
                             }
@@ -2432,6 +3079,25 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 exitReason = .keyframeStarvation
                                 break readLoop
                             }
+                            continue
+                        }
+                        // AE#408: this keyframe opens a segment whose playlist entry starts at the
+                        // boundary. Opening it well past that makes the segment carry content from the
+                        // far side of the gap under the boundary's own name, and every seek into it
+                        // lands that far off. Go back for a sync sample that covers the start instead.
+                        if sourceVideoTbSeconds > 0,
+                           Self.shouldReanchorBeforeOpening(
+                               keyframePts: packet.pointee.pts != Int64.min
+                                   ? packet.pointee.pts : packet.pointee.dts,
+                               boundaryPts: restartTargetVideoPts,
+                               toleranceTicks: Self.boundaryOpenToleranceTicks(
+                                   reorderFrames: videoConfig.codecpar.pointee.video_delay,
+                                   frameDurationPts: videoFallbackDurationPts,
+                                   floorTicks: Int64(Self.boundaryOpenToleranceSeconds / sourceVideoTbSeconds)),
+                               attemptsUsed: gateBackoffAttempts,
+                               maxAttempts: Self.gateBackoffStepsSeconds.count),
+                           reanchorGateBelowBoundary(reason: "its first sync sample presents "
+                               + "\(String(format: "%.2f", Double((packet.pointee.pts != Int64.min ? packet.pointee.pts : packet.pointee.dts) &- restartTargetVideoPts) * sourceVideoTbSeconds))s later") {
                             continue
                         }
                         // #133: probe joined before any SPS (codecpar 0x0). Backfill the first muxer's video
@@ -2453,9 +3119,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             ? packet.pointee.pts
                             : packet.pointee.dts
                         if isLive, lastLiveSegmentFinalizeAt == nil {
-                            lastLiveSegmentFinalizeAt = Date()
+                            stampLiveSegmentFinalize()
                         }
-                        videoShiftPts = firstActualVideoDts - desiredFirstVideoTfdtPts
+                        // AE#408: a re-aimed gate opens BELOW the segment's advertised start. Pinning
+                        // that frame to the advertised start would relabel the whole item axis by the
+                        // backoff, trading a late landing for an early one; keeping its own timestamp
+                        // costs an overlap with the previous segment instead, which is the direction
+                        // AVPlayer absorbs (a HOLE at the advertised start is what stalls it, and that
+                        // is what the pin exists for when the gate opens late).
+                        let pinnedTfdtPts = Self.pinnedFirstTfdtPts(
+                            actualFirstDts: firstActualVideoDts,
+                            desiredTfdtPts: desiredFirstVideoTfdtPts,
+                            planAnchorPts: planAnchorVideoPts)
+                        videoShiftPts = firstActualVideoDts - pinnedTfdtPts
                         if audioWaitForVideo, let audio = audioConfig {
                             // Rescale into SOURCE audio TB (not encoder TB): FLAC bridge exposes this mismatch;
                             // using inputTimeBase landed the target 48x too far for bridged DTS sources.
@@ -2471,7 +3147,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             + "actual=\(firstActualVideoDts) "
                             + "anchorPts=\(firstActualVideoPts) "
                             + "target=\(restartTargetVideoPts) "
+                            + (effectiveGateTargetPts != restartTargetVideoPts
+                                ? "reaimedTo=\(effectiveGateTargetPts) " : "")
                             + "desired=\(desiredFirstVideoTfdtPts) "
+                            + (pinnedTfdtPts != desiredFirstVideoTfdtPts
+                                ? "pinnedTo=\(pinnedTfdtPts) " : "")
                             + "shift=\(videoShiftPts) "
                             // #133 follow-up diag: PID + reconstruct state per epoch, so retest logs separate a
                             // same-PID mid-stream parameter-set change from a reopen storm (each reopen is a fresh
@@ -2479,7 +3159,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             + "videoPID=\(videoStreamIndex) reconstructed=\(pendingJoinVideoConfig != nil)",
                             category: .session
                         )
-                        onVideoShiftKnown?(videoShiftPts, desiredFirstVideoTfdtPts)
+                        onVideoShiftKnown?(videoShiftPts, pinnedTfdtPts)
                         // #133 follow-up: the gating IDR's in-band SPS/PPS back this epoch's muxer avcC. Establish
                         // the baseline so a later same-PID parameter-set change (encoder restart / regional splice)
                         // is detected against it. joinConfig is non-nil only in the liveH264AnnexBJoin scope.
@@ -2712,7 +3392,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         // Probe the enhancement-layer type once (latching on the first RPU seen, before
                         // conversion strips it); a FEL source loses refinement in the P8.1 conversion.
                         if !loggedEnhancementLayerType,
-                           let elType = DoviRpuConverter.enhancementLayerType(packet) {
+                           let elType = DoviRpuConverter.enhancementLayerType(
+                               packet, framing: a53NALFraming) {
                             loggedEnhancementLayerType = true
                             if elType == "FEL" {
                                 EngineLog.emit(
@@ -2723,7 +3404,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 )
                             }
                         }
-                        if !DoviRpuConverter.convertPacketToProfile81(packet) {
+                        if !DoviRpuConverter.convertPacketToProfile81(
+                            packet, framing: a53NALFraming) {
                             if !loggedP7ConversionFailure {
                                 loggedP7ConversionFailure = true
                                 EngineLog.emit(
@@ -2740,15 +3422,33 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     // at the IRAP that reaches its plan boundary, so the IRAP is the segment's first sample
                     // and its open-GOP RASL leading pictures stay with it (#92). Routing by DTS against PTS
                     // boundaries used to drop the IRAP (dts < pts) into the previous segment.
+                    // #358: the VOD plan's boundaries are the mov/mp4 index's sync-sample timestamps,
+                    // which are DECODE times, so the gate compares decode times too. Comparing the
+                    // presentation time against them let a keyframe reach boundaries beyond its own
+                    // by its composition offset (3 s on the field report's remux), consuming plan
+                    // indices that then never opened a segment. Keyframe gating is unchanged, so
+                    // #92 holds: the IRAP is still the segment's first sample and its RASL pictures
+                    // still follow it in decode order.
                     let thisVideoSeg = isLive
                         ? liveVideoSegmentIndex(pts: packet.pointee.pts, isKeyframe: isVideoKeyframe)
-                        : vodCutter.index(pts: packet.pointee.pts, isKeyframe: isVideoKeyframe)
+                        : vodCutter.index(pts: packet.pointee.dts != Int64.min
+                                               ? packet.pointee.dts : packet.pointee.pts,
+                                          isKeyframe: isVideoKeyframe)
                     if thisVideoSeg != pumpQoSLastSeg {
                         pumpQoSLastSeg = thisVideoSeg
                         retunePumpQoS()
                     }
                     if let prev = pendingVideoPkt {
                         let prevSeg = pendingVideoSegIndex
+                        // Newest muxed frame time, recorded per PACKET. Recording it at the ledger
+                        // site below (which only fires when a segment opens) left it equal to the
+                        // last segment's start, so the EOF tail EXTINF's "real span" branch could
+                        // never be true and every archive's final segment was advertised at the
+                        // full cut target no matter how little media it held.
+                        if onSequentialSegmentFinalized != nil, prev.pointee.dts != Int64.min,
+                           sourceVideoTbSeconds > 0 {
+                            lastMuxedItemAxisSeconds = Double(prev.pointee.dts) * sourceVideoTbSeconds
+                        }
                         // #65 ledger: at each VOD segment open, map the segment's item-axis start (what AVPlayer and
                         // currentTime see) to the TRUE source content muxed there. drift = actual source - planned
                         // source for this index; non-zero means the presented frame leads the clock (Root B positively
@@ -2759,6 +3459,24 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             vodLedgerLastRoutedSeg = prevSeg
                             let shiftTicks = videoShiftPts == Int64.min ? 0 : videoShiftPts
                             let outDts = prev.pointee.dts
+                            if onSequentialSegmentFinalized != nil {
+                                let startSec = Double(outDts) * sourceVideoTbSeconds
+                                vodSegmentStartByIndex[prevSeg] = startSec
+                                // The previous segment's REAL duration is final the moment this
+                                // one's start is known; the report pairs with its capture. Plan
+                                // indices a long GOP skipped report as zero-duration holes.
+                                if lastSeqLedgerSeg != Int.min, lastSeqLedgerSeg < prevSeg,
+                                   let priorStart = vodSegmentStartByIndex[lastSeqLedgerSeg],
+                                   startSec > priorStart {
+                                    vodSegmentStartByIndex.removeValue(forKey: lastSeqLedgerSeg)
+                                    noteSequentialDurationKnown(index: lastSeqLedgerSeg,
+                                                                duration: startSec - priorStart)
+                                    for hole in (lastSeqLedgerSeg + 1)..<prevSeg {
+                                        emitSequentialReport(index: hole, duration: 0)
+                                    }
+                                }
+                                lastSeqLedgerSeg = prevSeg
+                            }
                             let srcDts = outDts &+ shiftTicks
                             let localI = prevSeg - baseIndex
                             let planSrc: Int64? = (localI >= 0 && localI < segmentBoundaries.count)
@@ -2831,7 +3549,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             }
                             fp.pointee.stream_index = muxer.audioOutputStreamIndex
                             av_packet_rescale_ts(fp, audio.inputTimeBase, muxer.muxerAudioTimeBase)
-                            _ = muxer.writePacket(fp)
+                            let prime = copyAudioPrimeCandidate(fp)
+                            if muxer.writePacket(fp).rc >= 0, let prime {
+                                audioMoovPrimeFrame = prime
+                            }
                             trackedPacketFree(&fpVar)
                         }
                         if bridgedMuxerGone {
@@ -2882,6 +3603,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 "[HLSSegmentProducer] demuxer.readPacket threw: \(error)",
                 category: .session
             )
+        }
+
+        // AE#406: the watchdog decides off this thread, so its verdict lands while the loop is
+        // parked in a read that has no upper bound of its own. The abort that lets the loop observe
+        // the verdict surfaces here as a read error, and `.readError` sends a reopenable source into
+        // a URL reopen of the very origin that starved. The verdict is what the exit means.
+        if noCutWatchdog?.hasLatchedExit == true {
+            if case .stopRequested = exitReason {} else { exitReason = .segmentStall }
         }
 
         // muxerFailed from a backpressure break is a wedge (host re-anchors) or a stop (teardown), not a real failure.
@@ -3010,17 +3739,35 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// (`Packet duration: -N ... out of range` -> DTS clamp + `pts has no value` -> wrong trun timing,
     /// the #92 transient blocky glitch). Falls back to the source packet's own positive duration, then
     /// `fallback`, only when no usable forward delta exists (EOF tail, NOPTS, or a non-increasing next).
+    /// #369: `capTicks` bounds the inferred delta (a sample longer than a discontinuity is
+    /// definitionally invalid). Across a 33-bit PTS wrap the look-behind delta IS the wrap
+    /// (device: 8226410192 ticks, ~91404 s; movenc rejects it as "Application provided duration
+    /// ... is invalid" and the packet is lost), so an over-cap delta falls back like a
+    /// non-forward one. The cap holds for the source's DECLARED duration too: movenc rejects the
+    /// sample whatever produced its number, and a container that carries a wrap-scale duration
+    /// (a corrupt DefaultDuration, a duration derived from the same wrapped clock) reaches the
+    /// muxer through exactly this branch whenever there is no usable forward delta, which is the
+    /// EOF tail of the very stream the cap exists for.
     static func resolveVideoSampleDuration(
         existingDuration: Int64,
         dts: Int64,
         nextDts: Int64?,
-        fallback: Int64
+        fallback: Int64,
+        capTicks: Int64
     ) -> Int64 {
         if let next = nextDts, dts != Int64.min, next != Int64.min {
             let inferred = next - dts
-            if inferred > 0 { return inferred }
+            if inferred > 0, inferred <= capTicks { return inferred }
         }
-        return existingDuration > 0 ? existingDuration : fallback
+        return existingDuration > 0 && existingDuration <= capTicks ? existingDuration : fallback
+    }
+
+    /// #369: the sample-duration cap in source-video ticks (`discontinuityThresholdSeconds`, so
+    /// live rebases and the duration cap share one definition of "discontinuity").
+    private var videoSampleDurationCapTicks: Int64 {
+        sourceVideoTbSeconds > 0
+            ? Int64(Self.discontinuityThresholdSeconds / sourceVideoTbSeconds)
+            : Int64.max
     }
 
     private func finalizeAndWriteVideo(
@@ -3032,7 +3779,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
             existingDuration: packet.pointee.duration,
             dts: packet.pointee.dts,
             nextDts: nextDts,
-            fallback: videoFallbackDurationPts
+            fallback: videoFallbackDurationPts,
+            capTicks: videoSampleDurationCapTicks
         )
 
         packet.pointee.stream_index = muxer.videoOutputStreamIndex
@@ -3083,7 +3831,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
         let frameSegmentIndex = currentMuxerSegmentIndex
 
         av_packet_rescale_ts(packet, sourceVideoTimeBase, muxer.muxerVideoTimeBase)
-        let written = muxer.writePacket(packet).written
+        let write = muxer.writePacket(packet)
+        if write.rc < 0, !loggedVideoWriteFailure {
+            // #369: this rc used to be dropped on the floor; the field failure (movenc rejecting a
+            // wrap-scale sample duration) was only findable through libav's own stderr line.
+            loggedVideoWriteFailure = true
+            EngineLog.emit(
+                "[HLSSegmentProducer] #369 video packet write failed rc=\(write.rc) "
+                + "dts=\(packet.pointee.dts) duration=\(packet.pointee.duration) (muxer TB; "
+                + "first occurrence only)",
+                category: .session
+            )
+        }
+        let written = write.written
 
         if let frameObserver,
            let source = Self.cmTime(ticks: frameSourcePts, timeBase: sourceVideoTimeBase),
@@ -3120,6 +3880,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
         packet.pointee.size -= headerLen
     }
 
+    /// Copies the payload of an audio packet about to be muxed, BEFORE the write: movenc consumes the
+    /// packet's data reference, so afterwards there is nothing left to copy. The caller commits the copy
+    /// into `audioMoovPrimeFrame` only when the write succeeded.
+    private func copyAudioPrimeCandidate(_ packet: UnsafeMutablePointer<AVPacket>) -> [UInt8]? {
+        guard capturesAudioPrimeFrames, let data = packet.pointee.data, packet.pointee.size > 0 else {
+            return nil
+        }
+        return [UInt8](UnsafeBufferPointer(start: data, count: Int(packet.pointee.size)))
+    }
+
     /// Stream-copy audio only; bridge audio bypasses this (FLAC encoder sets durations correctly).
     private func finalizeAndWriteAudio(
         _ packet: UnsafeMutablePointer<AVPacket>,
@@ -3138,7 +3908,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
         packet.pointee.stream_index = muxer.audioOutputStreamIndex
         av_packet_rescale_ts(packet, audio.inputTimeBase, muxer.muxerAudioTimeBase)
-        _ = muxer.writePacket(packet)
+        let prime = copyAudioPrimeCandidate(packet)
+        if muxer.writePacket(packet).rc >= 0, let prime {
+            audioMoovPrimeFrame = prime
+        }
 
         var pkt: UnsafeMutablePointer<AVPacket>? = packet
         trackedPacketFree(&pkt)

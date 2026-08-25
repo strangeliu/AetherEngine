@@ -21,12 +21,26 @@ final class NativeAVPlayerHost {
     @Published private(set) var renderedTime: Double = 0
     @Published private(set) var duration: Double = 0
     @Published private(set) var rate: Float = 0
-    @Published private(set) var failureMessage: String?
+    /// #376: the failure a host classifies on, message included. Published instead of a bare string so
+    /// the AVFoundation domain and code survive the hop into `state`.
+    @Published private(set) var failure: PlaybackErrorInfo?
     /// #50: monotonic token; bumped on each deferred .failed so a superseding failure or item swap cancels the in-flight confirmation.
     private var failureConfirmToken: Int = 0
     /// #50: latched on first .playing; discriminates startup failures (never played) from mid-playback transients. .failed and timeControlStatus KVOs are unsynchronized, so instantaneous status is unreliable. Reset with the item on a reused host.
     private var hasEverPlayed = false
     @Published private(set) var didReachEnd: Bool = false
+
+    /// #315: `AVPlayerLayer.isReadyForDisplay` for the item this host holds, which is the only
+    /// signal on this path for "there is a picture". `isReady` is the item's `readyToPlay`, which
+    /// AVFoundation reaches before the layer has presented anything and which stays true across a
+    /// seek, so a host lifting a black cover on it lifts it onto black.
+    ///
+    /// A LEVEL, not a latch: it falls whenever the layer loses its picture, which every item swap
+    /// does, including the in-place handover (measured: ~40 ms of false around a
+    /// `replaceCurrentItem`, even when the swap is meant to be invisible). The engine folds it into
+    /// the load-scoped `AetherEngine.hasFirstFrameReadyForDisplay`, which is what a host should
+    /// consume; nothing here is worth reacting to on its own.
+    @Published private(set) var isVideoReadyForDisplay: Bool = false
 
     /// Set per load; gates the AE#287 premature-end recovery, which only makes sense for a fixed-length
     /// presentation. A live session has no advertised end to fall short of.
@@ -69,14 +83,25 @@ final class NativeAVPlayerHost {
     /// AetherEngine#168: the same-read nominal frame rate, so the engine's remote-HLS criteria also carry
     /// Match Frame Rate (the reporter's 4K item is 50 fps). nil when no video track / rate resolves.
     @Published private(set) var detectedVideoFrameRate: Double?
+    /// Codec name read back from the item's video sample type on the probe-free bypass, in the libavcodec
+    /// spelling the engine publishes elsewhere. Set beside `detectedVideoFormat`, which the engine's sink
+    /// reads it with; nil while no video track resolves.
+    @Published private(set) var detectedVideoCodecName: String?
 
     /// AetherEngine#168 follow-up: fires once when the armed carriage watchdog concludes the master
     /// advertises a video rendition but AVPlayer never built a video track past the grace window
     /// (HEVC-in-MPEG-TS carriage, which AVFoundation's HLS demuxer does not support). The engine's
     /// remote-HLS load subscribes and reroutes the session onto the loopback live-ingest path.
     @Published private(set) var remoteHLSVideoCarriageRejected = false
-    /// Set per load; the watchdog itself starts at readyToPlay (a dead origin never reaches it).
-    private var carriageWatchdogArmed = false
+    /// AE#363: fires once when the origin refused the native mount outright (HTTP 401 / 403, measured as
+    /// NSURLError -1013 / -1102). The engine subscribes and hands the session to the live ingest, whose
+    /// fetcher is a different client: headers on every request, four concurrent fetches at most, no
+    /// AVFoundation user agent. Separate from the carriage signal because the evidence is different;
+    /// a refusal is the origin's decision, not a verdict about what AVFoundation can demux.
+    @Published private(set) var remoteHLSOriginRefused = false
+    /// Set per load; arms both live-ingest fallbacks. The carriage watchdog itself starts at
+    /// readyToPlay (a dead origin never reaches it), the refusal path fires before readiness.
+    private var ingestFallbackArmed = false
     private var carriageWatchdogTask: Task<Void, Never>?
     /// Watchdog poll cadence. The pure `Watchdog`'s grace is expressed in ticks of this length, so the
     /// grace a probe verdict removes is reported in the same unit.
@@ -91,6 +116,11 @@ final class NativeAVPlayerHost {
     /// readyToPlay. 20 s is well past the point where a mount that has not become ready is going to.
     static let carriageProbeReadinessTickSeconds = 0.05
     static let carriageProbeReadinessTicks = 400
+
+    /// #334: budget for the bypass's readiness deadline, nil on every path that has its own terminal
+    /// state (the loopback's live-reload watchdog, VOD). Set per load from `load(readinessDeadline:)`.
+    private var readinessDeadlineSeconds: Double?
+    private var readinessDeadlineTask: Task<Void, Never>?
 
     /// #35 (Sodalite) cold-DV-master startup-readiness gate. While the engine drives the bounded
     /// retry loop this is true, so a startup failure (`.failed` with any code, including a
@@ -251,11 +281,12 @@ final class NativeAVPlayerHost {
     /// after an in-PiP recovery reload) and the pause bounces transport for nothing. The swap
     /// keeps transport intent, clocks and the old item alive until replaceCurrentItem hands
     /// AVPlayer the fresh one.
-    func load(url: URL, startPosition: Double?, perFrameHDR: Bool = true, skipInitialSeek: Bool = false, forwardBufferDuration: Double = 4.0, surfaceEndFailures: Bool = false, inPlaceSwap: Bool = false, httpHeaders: [String: String] = [:], armVideoCarriageWatchdog: Bool = false, isLive: Bool = false) {
+    func load(url: URL, startPosition: Double?, perFrameHDR: Bool = true, skipInitialSeek: Bool = false, forwardBufferDuration: Double = 4.0, surfaceEndFailures: Bool = false, inPlaceSwap: Bool = false, httpHeaders: [String: String] = [:], armIngestFallback: Bool = false, readinessDeadline: Double? = nil, isLive: Bool = false) {
         unloadCurrentItem(inPlaceSwap: inPlaceSwap)
 
         self.surfaceEndFailures = surfaceEndFailures
-        self.carriageWatchdogArmed = armVideoCarriageWatchdog
+        self.ingestFallbackArmed = armIngestFallback
+        self.readinessDeadlineSeconds = readinessDeadline
         self.isLiveSession = isLive
         Self.nextSessionID += 1
         sessionID = Self.nextSessionID
@@ -265,15 +296,28 @@ final class NativeAVPlayerHost {
 
         EngineLog.emit("[NativeAVPlayerHost] #\(sid) load url=\(url.absoluteString) startPos=\(startPosition.map { String(format: "%.2fs", $0) } ?? "nil") headers=\(httpHeaders.isEmpty ? "none" : "\(httpHeaders.count)")", category: .engine)
 
-        // First-frame-visible diagnostic (see `layerReadyObservation`).
+        // First frame on screen, published as `isVideoReadyForDisplay` and stamped for the
+        // audio-leads-black-video gap (see `layerReadyObservation`).
+        //
+        // The install-time value is logged separately rather than taken through `.initial`, and it
+        // is deliberately not published: on a reused host the layer still reads true here, for the
+        // item this load is replacing. AVFoundation clears it ~40 ms later and raises it again for
+        // the new item, so only CHANGES observed from here on describe this session's picture
+        // (`unloadCurrentItem` has already published false).
+        EngineLog.emit(
+            "[NativeAVPlayerHost] #\(sid) layer.isReadyForDisplay=\(playerLayer.isReadyForDisplay) t+0.00s (carried in from the previous item when true)",
+            category: .engine
+        )
         layerReadyObservation = playerLayer.observe(
-            \.isReadyForDisplay, options: [.new, .initial]
-        ) { layer, change in
+            \.isReadyForDisplay, options: [.new]
+        ) { [weak self] layer, change in
+            let ready = change.newValue ?? layer.isReadyForDisplay
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - loadStart.uptimeNanoseconds) / 1_000_000_000
             EngineLog.emit(
-                "[NativeAVPlayerHost] #\(sid) layer.isReadyForDisplay=\(change.newValue ?? layer.isReadyForDisplay) t+\(String(format: "%.2f", elapsed))s",
+                "[NativeAVPlayerHost] #\(sid) layer.isReadyForDisplay=\(ready) t+\(String(format: "%.2f", elapsed))s",
                 category: .engine
             )
+            Task { @MainActor in self?.isVideoReadyForDisplay = ready }
         }
 
         let asset = AVURLAsset(url: url, options: Self.assetCreationOptions(httpHeaders: httpHeaders))
@@ -302,16 +346,21 @@ final class NativeAVPlayerHost {
         // #293: run the carriage probe alongside the mount. Nothing is serialized in front of first
         // frame; a healthy stream's watchdog disarms and cancels it, an unjudgeable one has its verdict
         // ready by the time the watchdog arms.
-        if armVideoCarriageWatchdog {
+        if armIngestFallback {
             startCarriageProbe(asset: asset, url: url, httpHeaders: httpHeaders)
         }
         playerItem = item
         accessLogCount = 0
-        failureMessage = nil
+        failure = nil
         pendingDisplayRejection = nil
         lastSuppressedStartupFailure = nil
         isReady = false
         seekableEnd = 0
+        // #334: the bypass's ceiling on silence. Started with the mount rather than at readyToPlay,
+        // because the session it exists for is exactly the one that never gets there.
+        if let budget = readinessDeadline {
+            startReadinessDeadline(item: item, budgetSeconds: budget)
+        }
 
         // #134: mirror seekableTimeRanges instead of reading it per call. The callback runs on
         // the item's queue where the re-read is a harmless off-main XPC; live playlist refreshes
@@ -402,7 +451,7 @@ final class NativeAVPlayerHost {
                     await self.publishDetectedVideoFormat(from: item)
                     // #168 follow-up: watch for an advertised video rendition that never builds a track
                     // (HEVC-in-MPEG-TS carriage); anchored at readyToPlay so dead origins never arm it.
-                    if self.carriageWatchdogArmed, self.carriageWatchdogTask == nil {
+                    if self.ingestFallbackArmed, self.carriageWatchdogTask == nil {
                         self.startVideoCarriageWatchdog(item: item)
                     }
                 case .failed:
@@ -672,15 +721,31 @@ final class NativeAVPlayerHost {
                     category: .engine)
                 return
             }
+            // AE#363: the origin refused this client. Publishing a terminal failure here ends a live
+            // session the engine's own fetcher may well be allowed to serve, so signal the reroute
+            // instead of surfacing, the same way a master rejection is handed to the engine below.
+            if let nsError = item.error as NSError?,
+               RemoteHLSIngestFallback.shouldRerouteOnOriginRefusal(
+                   domain: nsError.domain, code: nsError.code,
+                   armed: ingestFallbackArmed, alreadyRerouted: remoteHLSOriginRefused) {
+                EngineLog.emit(
+                    "[NativeAVPlayerHost] #\(sessionID) origin refused the native mount "
+                    + "(\(nsError.domain)/\(nsError.code)); handing the session to the live ingest (AE#363)",
+                    category: .engine)
+                remoteHLSOriginRefused = true
+                return
+            }
             if let code, MasterFallbackDecision.isMasterRejectionCode(code) {
                 EngineLog.emit(
                     "[NativeAVPlayerHost] #\(sessionID) startup .failed is a master rejection "
                     + "(code=\(code)); signalling engine for media fallback instead of surfacing",
                     category: .engine)
-                pendingDisplayRejection = DisplayRejection(code: code, message: desc)
+                pendingDisplayRejection = DisplayRejection(code: code,
+                                                           message: desc,
+                                                           domain: (item.error as NSError?)?.domain)
                 return
             }
-            failureMessage = desc
+            failure = PlaybackErrorInfo(kind: .nativeItemFailed, message: desc, underlying: item.error)
             return
         }
 
@@ -708,7 +773,7 @@ final class NativeAVPlayerHost {
                     + "clock=\(String(format: "%.2f", self.renderedTime)))",
                     category: .engine
                 )
-                self.failureMessage = desc
+                self.failure = PlaybackErrorInfo(kind: .nativeItemFailed, message: desc, underlying: item.error)
             } else {
                 EngineLog.emit(
                     "[NativeAVPlayerHost] #\(self.sessionID) deferred failure cleared: player recovered "
@@ -835,6 +900,14 @@ final class NativeAVPlayerHost {
 
     /// Pure part of `bufferedSecondsAtTarget(_:tolerance:window:excludeAtOrAbove:)`: total loaded seconds
     /// intersecting the target window, with the optional exclusion bound applied.
+    ///
+    /// AE#408: the target itself must be covered before any of the window counts. The window reaches
+    /// `window` seconds PAST the target, so without that gate a band loaded 20 s downstream reads as
+    /// "the producer is serving the target" at full weight: the reporter's `island=7.30s at target`
+    /// sat next to `rendered == bufferedEnd` and a seek that never landed, which is only possible if
+    /// nothing was loaded at the target at all (media there would have landed the seek). The window
+    /// stays as wide as it was, because its job is measuring how DEEP the served region runs; it is
+    /// only the licence to read it that now requires the target to be inside it.
     nonisolated static func bufferedSecondsInWindow(
         ranges: [(start: Double, end: Double)],
         target: Double,
@@ -849,14 +922,19 @@ final class NativeAVPlayerHost {
             upperBound = Swift.min(upperBound, excludeAtOrAbove - tolerance)
         }
         guard upperBound > lowerBound else { return 0 }
+        // Coverage is judged inside the same clamped window, so the exclusion bound cannot be walked
+        // around by a range that merely reaches down across the target from above it.
+        let coverageHigh = Swift.min(target + tolerance, upperBound)
+        var covered = false
         var total = 0.0
         for range in ranges {
             guard range.start.isFinite, range.end.isFinite, range.end > range.start else { continue }
+            if range.start < coverageHigh, range.end > lowerBound { covered = true }
             let lo = Swift.max(range.start, lowerBound)
             let hi = Swift.min(range.end, upperBound)
             if hi > lo { total += hi - lo }
         }
-        return total
+        return covered ? total : 0
     }
 
     func play() {
@@ -1135,9 +1213,13 @@ final class NativeAVPlayerHost {
         }
         notificationObservers.removeAll()
         accessLogCount = 0
-        // Clear terminal flags: keepNativeHost reload reuses the host and @Published replays on subscribe; stale failureMessage/didReachEnd corrupt the new session (issue #15).
-        failureMessage = nil
+        // Clear terminal flags: keepNativeHost reload reuses the host and @Published replays on subscribe; stale failure/didReachEnd corrupt the new session (issue #15).
+        failure = nil
         didReachEnd = false
+        // #315: same reason. The layer itself still reads true for a few tens of ms past this point
+        // (AVFoundation clears it after the swap), so the published value leads the layer here on
+        // purpose: the outgoing item's picture is not this session's.
+        isVideoReadyForDisplay = false
         // AE#287: the recovery budget is per item, not per host.
         prematureEndRecoveryAttempts = 0
         lastPrematureEndRecoveryPlayhead = nil
@@ -1146,14 +1228,20 @@ final class NativeAVPlayerHost {
         // #168: a reused host must not report the prior session's dynamic range before the new item resolves.
         detectedVideoFormat = nil
         detectedVideoFrameRate = nil
+        detectedVideoCodecName = nil
         // #168 follow-up: the carriage verdict belongs to the outgoing item.
         carriageWatchdogTask?.cancel()
         carriageWatchdogTask = nil
-        carriageWatchdogArmed = false
+        ingestFallbackArmed = false
         remoteHLSVideoCarriageRejected = false
+        remoteHLSOriginRefused = false
         carriageProbeTask?.cancel()
         carriageProbeTask = nil
         carriageProbeEvidence = .pending
+        // #334: the deadline belongs to the outgoing item too.
+        readinessDeadlineTask?.cancel()
+        readinessDeadlineTask = nil
+        readinessDeadlineSeconds = nil
         // Re-arm #50 hasEverPlayed: reused host must not inherit prior session's established state.
         hasEverPlayed = false
         // #93 recovery reload: same content, same position, playback must continue. Skip the
@@ -1283,7 +1371,21 @@ final class NativeAVPlayerHost {
                     + "so the segment head waits for readyToPlay rather than compete with the mount (#296)",
                     category: .engine
                 )
-                guard await self.awaitReadyForDeferredProbe(sid: sid) else { return }
+                switch await self.awaitReadyForDeferredProbe(sid: sid) {
+                case .abandoned:
+                    return
+                case .ceilingExpired:
+                    // #334: readiness is not coming. Deferring existed so the read would not compete
+                    // with the mount, and a mount that has not settled in 20 s is not competing for
+                    // anything; giving up here is what left the source unjudged and the session silent.
+                    EngineLog.emit(
+                        "[NativeAVPlayerHost] #\(sid) carriage probe: readyToPlay never arrived, "
+                        + "reading the segment head anyway rather than leaving the source unjudged (#334)",
+                        category: .engine
+                    )
+                case .ready:
+                    break
+                }
                 let verdict = await HLSCarriageProbe.classifyDeferredSegmentHead(
                     url: segmentURL, httpHeaders: httpHeaders)
                 guard !Task.isCancelled, self.sessionID == sid else { return }
@@ -1297,30 +1399,97 @@ final class NativeAVPlayerHost {
         _ verdict: MPEGTransportStreamCodecProbe.Verdict, sid: Int, from source: String
     ) {
         carriageProbeEvidence = verdict == .hevcInMPEGTS ? .transportStreamHEVC : .nativeCapable
+        // #334: a settled verdict is conclusive without the grace, so it must not wait for the timing
+        // loop that arms at readyToPlay. A source with no audio track either never reaches readiness at
+        // all, and that is precisely the session this verdict is the only fix for.
+        if RemoteHLSIngestFallback.shouldRerouteOnSettledEvidence(
+            carriageEvidence: carriageProbeEvidence,
+            videoTrackCount: currentVideoTrackCount(),
+            armed: ingestFallbackArmed,
+            alreadyRejected: remoteHLSVideoCarriageRejected
+        ) {
+            EngineLog.emit(
+                "[NativeAVPlayerHost] #\(sid) carriage probe: \(verdict) from \(source) evidence; "
+                + "rerouting without waiting for readyToPlay (#334)",
+                category: .engine
+            )
+            carriageWatchdogTask?.cancel()
+            carriageWatchdogTask = nil
+            remoteHLSVideoCarriageRejected = true
+            return
+        }
         EngineLog.emit(
             "[NativeAVPlayerHost] #\(sid) carriage probe: \(verdict) from \(source) evidence (#293)",
             category: .engine
         )
     }
 
-    /// AE#296: hold the deferred segment-head read until the item is ready. The verdict cannot be acted on
-    /// before then anyway (the watchdog arms at readyToPlay), so waiting costs nothing and removes the one
-    /// window where the read is expensive: a connection lost while the mount is establishing its own can
-    /// cost the mount, one lost here can only cost the verdict, on a session that is already black. A
-    /// session that never reaches readyToPlay, or whose watchdog disarms first, spends no media byte at
-    /// all. Returns false when the wait was overtaken by cancellation, a new session or the ceiling.
+    /// #334: the wait has three outcomes, because "readiness never came" and "this session is gone" no
+    /// longer lead to the same place. Only the second abandons the probe.
+    private enum DeferredProbeWait { case ready, ceilingExpired, abandoned }
+
+    /// AE#296: hold the deferred segment-head read until the item is ready. It removes the one window
+    /// where the read is expensive: a connection lost while the mount is establishing its own can cost
+    /// the mount, one lost afterwards can only cost the verdict, on a session that is already black. A
+    /// session whose watchdog disarms first spends no media byte at all.
+    ///
+    /// #334 corrected the other half of that rationale. Waiting was said to cost nothing because the
+    /// verdict could not be acted on before readyToPlay anyway; it can now, and a source AVFoundation
+    /// builds no track at all for never reaches readiness, so the ceiling reports itself rather than
+    /// silently ending the probe.
     @MainActor
-    private func awaitReadyForDeferredProbe(sid: Int) async -> Bool {
+    private func awaitReadyForDeferredProbe(sid: Int) async -> DeferredProbeWait {
         var ticksWaited = 0
         while !isReady {
-            guard !Task.isCancelled,
-                  sessionID == sid,
-                  ticksWaited < Self.carriageProbeReadinessTicks else { return false }
+            guard !Task.isCancelled, sessionID == sid else { return .abandoned }
+            guard ticksWaited < Self.carriageProbeReadinessTicks else { return .ceilingExpired }
             ticksWaited += 1
             try? await Task.sleep(
                 nanoseconds: UInt64(Self.carriageProbeReadinessTickSeconds * 1_000_000_000))
         }
-        return !Task.isCancelled && sessionID == sid
+        return (!Task.isCancelled && sessionID == sid) ? .ready : .abandoned
+    }
+
+    /// Video tracks AVPlayer has actually built for the current item. Shared by the watchdog tick and
+    /// the #334 pre-readiness reroute so both judge the same thing.
+    @MainActor
+    private func currentVideoTrackCount() -> Int {
+        playerItem?.tracks.filter { $0.assetTrack?.mediaType == .video }.count ?? 0
+    }
+
+    /// #334: fail a bypass session that neither becomes ready nor fails. Runs from the mount rather than
+    /// from readyToPlay for the obvious reason. Everything that resolves the session disarms it, so the
+    /// budget is only ever spent by a session that was going to sit in `.loading` indefinitely.
+    @MainActor
+    private func startReadinessDeadline(item: AVPlayerItem, budgetSeconds: Double) {
+        let sid = sessionID
+        readinessDeadlineTask = Task { @MainActor [weak self] in
+            var deadline = RemoteHLSReadinessDeadline(
+                budgetSeconds: budgetSeconds, tickSeconds: Self.carriageWatchdogTickSeconds)
+            while !Task.isCancelled {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(Self.carriageWatchdogTickSeconds * 1_000_000_000))
+                guard let self, !Task.isCancelled, self.sessionID == sid,
+                      self.playerItem === item else { return }
+                switch deadline.tick(isReady: self.isReady,
+                                     carriageRerouted: self.remoteHLSVideoCarriageRejected,
+                                     hasFailed: self.failure != nil) {
+                case .keepWaiting:
+                    continue
+                case .disarm:
+                    return
+                case .fail:
+                    let message = RemoteHLSReadinessDeadline.failureMessage(budgetSeconds: budgetSeconds)
+                    EngineLog.emit(
+                        "[NativeAVPlayerHost] #\(sid) readiness deadline: no track, no readiness and no "
+                        + "failure in \(Int(budgetSeconds.rounded()))s; surfacing a terminal state (#334)",
+                        category: .engine
+                    )
+                    self.failure = PlaybackErrorInfo(kind: .noPlayableTrackWithinBudget, message: message)
+                    return
+                }
+            }
+        }
     }
 
     /// AetherEngine#168 follow-up: after readyToPlay, poll `item.tracks` at the tick cadence against the
@@ -1344,7 +1513,7 @@ final class NativeAVPlayerHost {
                 variantHasVideoAttributes: variants.map { $0.videoAttributes != nil })
             while !Task.isCancelled {
                 guard let self, self.playerItem === item else { return }
-                let videoTrackCount = item.tracks.filter { $0.assetTrack?.mediaType == .video }.count
+                let videoTrackCount = self.currentVideoTrackCount()
                 let evidence = self.carriageProbeEvidence
                 switch watchdog.tick(
                     videoTrackCount: videoTrackCount,
@@ -1405,8 +1574,9 @@ final class NativeAVPlayerHost {
             let ext = CMFormatDescriptionGetExtensions(cm) as? [String: Any] ?? [:]
             let transfer = ext[kCMFormatDescriptionExtension_TransferFunction as String] as? String
             let fmt = RemoteHLSFormatDetection.videoFormat(transferFunction: transfer, videoSubType: subType)
-            // Rate before format: the engine's format sink reads detectedVideoFrameRate when it fires.
+            // Rate and codec before format: the engine's format sink reads both when it fires.
             if let rate, rate > 0 { detectedVideoFrameRate = rate }
+            detectedVideoCodecName = RemoteHLSFormatDetection.codecName(videoSubType: subType)
             if detectedVideoFormat != fmt {
                 detectedVideoFormat = fmt
                 EngineLog.emit(
