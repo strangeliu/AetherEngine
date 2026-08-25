@@ -131,6 +131,9 @@ public typealias PlatformBaseView = UIView
 public typealias PlatformBaseView = NSView
 #endif
 
+/// Host-facing name that does not collide with a host type also named `AetherPlayerView`.
+public typealias AetherRenderView = AetherPlayerView
+
 // MARK: - SwiftUI wrapper
 
 #if canImport(UIKit)
